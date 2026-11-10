@@ -381,7 +381,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     extended_pan_id: self.state.extended_pan_id,
                     extended_address: entry.extended_address,
                     network_address: entry.network_address,
+                    // Entries learned from Link Status default to Router; 0x0000 is
+                    // always the coordinator (SPIKE #84 bench fix)
                     device_type: match entry.device_type {
+                        _ if entry.network_address == Nwk(0x0000) => ZdpDeviceType::Coordinator,
                         NwkDeviceType::Coordinator => ZdpDeviceType::Coordinator,
                         NwkDeviceType::Router => ZdpDeviceType::Router,
                         NwkDeviceType::EndDevice => ZdpDeviceType::EndDevice,
