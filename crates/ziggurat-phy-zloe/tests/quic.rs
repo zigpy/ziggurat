@@ -128,6 +128,7 @@ async fn secure_node(
                 code_file: None,
             }),
             deny: DenyList::default(),
+            backbone_link_cost: 1,
         },
     )
     .await
@@ -228,6 +229,7 @@ async fn enrollment_with_code() {
                     code_file: Some(code_file.clone()),
                 }),
                 deny: DenyList::default(),
+                backbone_link_cost: 1,
             },
         )
         .await

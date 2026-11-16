@@ -11,7 +11,8 @@
 //!   absorbs the duplicates);
 //! * frames received over the backbone carry LQI 255, as TREL treats a peer that is
 //!   heard from, so NWK link costs to backbone peers are low and routing prefers the
-//!   backbone without NWK changes. Unanswered sends only drive retries, address
+//!   backbone without NWK changes (`backbone_link_cost` can raise the cost: the LQI is
+//!   then the top of that cost's band). Unanswered sends only drive retries, address
 //!   rotation and the fall back to the air: a score kept from them would stick, since a
 //!   costly link is no longer used and never earns a success back. Over-the-air copies of a
 //!   live backbone peer's frames are dropped (they also come over the backbone), so the
@@ -123,6 +124,26 @@ pub struct ZloeConfig {
     /// the unauthenticated settings hand-out are off
     pub quic: Option<QuicConfig>,
     pub deny: DenyList,
+    /// NWK link cost (1-7) of a backbone hop: frames from a peer report the highest LQI
+    /// that maps to it. 1, the default, makes the backbone win over any radio path, as
+    /// TREL does; a higher cost lets a good direct radio link win a close race. Every
+    /// node on a backbone should use the same cost.
+    pub backbone_link_cost: u8,
+}
+
+/// The LQI that frames from a backbone peer report for a link cost: the top of the
+/// cost's LQI band (Ziggurat's `lqi_to_link_cost`), or `None` outside 1-7.
+const fn backbone_lqi(link_cost: u8) -> Option<u8> {
+    match link_cost {
+        1 => Some(255),
+        2 => Some(192),
+        3 => Some(128),
+        4 => Some(96),
+        5 => Some(64),
+        6 => Some(32),
+        7 => Some(16),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -256,11 +277,6 @@ impl Peer {
         !was_live && self.live()
     }
 
-    /// What frames from this peer report: a datagram arrived, so the link works.
-    const fn lqi(&self) -> u8 {
-        255
-    }
-
     fn record(&mut self, acked: bool) {
         let sample = if acked { 1.0 } else { 0.0 };
         self.health += HEALTH_ALPHA * (sample - self.health);
@@ -327,9 +343,18 @@ struct Shared {
     probes: VecDeque<(u32, usize)>,
     /// Peers that became live again, by NWK address; created by the first subscriber
     recovered: Option<broadcast::Sender<Nwk>>,
+    /// LQI of frames from backbone peers, from the configured link cost (default 255)
+    backbone_lqi: Option<u8>,
 }
 
 impl Shared {
+    /// What frames from a backbone peer report: a datagram arrived, so the link works,
+    /// at the configured cost. Unanswered sends do not lower it: a score kept from them
+    /// would stick, as a costly link is no longer used and never earns a success back.
+    fn backbone_lqi(&self) -> u8 {
+        self.backbone_lqi.unwrap_or(255)
+    }
+
     fn subscribe_recovered(&mut self) -> broadcast::Receiver<Nwk> {
         self.recovered
             .get_or_insert_with(|| broadcast::channel(16).0)
@@ -401,7 +426,19 @@ impl Receiver<RxFrame> for ZloeRx {
 impl<P: RadioPhy> ZloePhy<P> {
     /// Must be called from within a Tokio runtime.
     pub async fn new(inner: P, config: ZloeConfig) -> std::io::Result<Self> {
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let lqi = backbone_lqi(config.backbone_link_cost).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "ZLOE backbone link cost must be 1-7, not {}",
+                    config.backbone_link_cost
+                ),
+            )
+        })?;
+        let shared = Arc::new(Mutex::new(Shared {
+            backbone_lqi: Some(lqi),
+            ..Shared::default()
+        }));
 
         let backbone = if config.port == 0 {
             None
@@ -752,6 +789,7 @@ fn process_datagram(
             return None;
         }
 
+        let lqi = shared.backbone_lqi();
         // Learn (or refresh) the peer from its own traffic
         let peer = shared.peers.entry(header.eui64).or_insert_with(|| {
             tracing::info!(
@@ -762,7 +800,6 @@ fn process_datagram(
             Peer::new(from, None, PeerSource::Learned)
         });
         let recovered = peer.heard(from, header.nwk);
-        let lqi = peer.lqi();
         if recovered {
             shared.notify_recovered(Some(header.nwk));
         }
@@ -1715,17 +1752,19 @@ impl<P: RadioPhy> ZloePhy<P> {
 
     /// Peers currently known, for diagnostics.
     pub fn peers(&self) -> Vec<String> {
-        self.shared
-            .lock()
+        let shared = self.shared.lock();
+        let lqi = shared.backbone_lqi();
+        shared
             .peers
             .iter()
             .map(|(eui64, p)| {
                 format!(
-                    "{eui64:?} nwk={:?} addr={} via={:?} lqi={} mc={} last_rx={:?}",
+                    "{eui64:?} nwk={:?} addr={} via={:?} live={} unanswered={} lqi={lqi} mc={} last_rx={:?}",
                     p.nwk,
                     p.addr,
                     p.source,
-                    p.lqi(),
+                    p.live(),
+                    p.unanswered,
                     [V6, V4]
                         .into_iter()
                         .filter_map(|f| p.mcast[f].addr.map(|a| (a, p.mcast[f].confirmed())))
@@ -1994,7 +2033,29 @@ mod peer_tests {
         for _ in 0..50 {
             peer.record(false);
         }
-        assert_eq!(peer.lqi(), 255);
+        assert_eq!(Shared::default().backbone_lqi(), 255);
+    }
+
+    #[test]
+    fn backbone_lqi_is_the_top_of_each_link_costs_band() {
+        let expected = [
+            (1, 255),
+            (2, 192),
+            (3, 128),
+            (4, 96),
+            (5, 64),
+            (6, 32),
+            (7, 16),
+        ];
+        for (cost, lqi) in expected {
+            assert_eq!(backbone_lqi(cost), Some(lqi), "cost {cost}");
+        }
+    }
+
+    #[test]
+    fn backbone_lqi_rejects_link_costs_outside_1_to_7() {
+        assert_eq!(backbone_lqi(0), None);
+        assert_eq!(backbone_lqi(8), None);
     }
 
     #[test]

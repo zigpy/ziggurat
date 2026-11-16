@@ -107,31 +107,76 @@ async fn node(
     nwk: u16,
     mdns: bool,
 ) -> (ZloePhy<FakeRadio>, Arc<FakeState>) {
+    node_with_cost(port, peer, eui, nwk, mdns, 1).await
+}
+
+fn zloe_config(port: u16, peer: u16, mdns: bool, backbone_link_cost: u8) -> ZloeConfig {
+    ZloeConfig {
+        port,
+        static_peers: if mdns {
+            vec![]
+        } else {
+            vec![([127, 0, 0, 1], peer).into()]
+        },
+        mdns,
+        interface: None,
+        prefer_ipv4: false,
+        mcast_port: 0,
+        mcast_block_file: None,
+        ipv4_only: false,
+        quic: None,
+        deny: DenyList::default(),
+        backbone_link_cost,
+    }
+}
+
+async fn node_with_cost(
+    port: u16,
+    peer: u16,
+    eui: u8,
+    nwk: u16,
+    mdns: bool,
+    backbone_link_cost: u8,
+) -> (ZloePhy<FakeRadio>, Arc<FakeState>) {
     let radio = Arc::new(FakeState::default());
     let phy = ZloePhy::new(
         FakeRadio(Arc::clone(&radio)),
-        ZloeConfig {
-            port,
-            static_peers: if mdns {
-                vec![]
-            } else {
-                vec![([127, 0, 0, 1], peer).into()]
-            },
-            mdns,
-            interface: None,
-            prefer_ipv4: false,
-            mcast_port: 0,
-            mcast_block_file: None,
-            ipv4_only: false,
-            quic: None,
-            deny: DenyList::default(),
-        },
+        zloe_config(port, peer, mdns, backbone_link_cost),
     )
     .await
     .unwrap();
     phy.reconfigure(&config(eui, nwk)).await.unwrap();
     phy.set_extended_pan_id(Eui64([0x5A; 8]));
     (phy, radio)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backbone_frames_report_the_lqi_of_the_configured_link_cost() {
+    let (a, _radio_a) = node_with_cost(47111, 47112, 0xAA, 0x0000, false, 2).await;
+    let (b, _radio_b) = node(47112, 47111, 0xBB, 0x1111, false).await;
+    let mut rx_a = a.subscribe_rx();
+
+    b.transmit(data_frame(0xFFFF, 0x1111, false)).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(1), rx_a.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.lqi, 192);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backbone_link_cost_outside_1_to_7_fails_startup() {
+    for cost in [0, 8] {
+        let result = ZloePhy::new(
+            FakeRadio(Arc::new(FakeState::default())),
+            zloe_config(47113, 47114, false, cost),
+        )
+        .await;
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

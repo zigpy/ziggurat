@@ -1197,6 +1197,11 @@ struct Args {
     #[arg(long, default_value = "none")]
     zloe_security: String,
 
+    /// SPIKE: NWK link cost (1-7) of a ZLOE backbone hop. 1 makes the backbone win
+    /// over any radio path; use the same value on every node of a backbone
+    #[arg(long, default_value_t = 1)]
+    zloe_link_cost: u8,
+
     /// SPIKE: UDP port of the ZLOE QUIC endpoint (default: --zloe-port + 1)
     #[arg(long, default_value_t = 0)]
     zloe_quic_port: u16,
@@ -1330,6 +1335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 },
                 deny,
+                backbone_link_cost: args.zloe_link_cost,
             },
         ));
 
