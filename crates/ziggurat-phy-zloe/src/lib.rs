@@ -255,6 +255,14 @@ impl Peer {
             && self.last_rx.is_some_and(|t| t.elapsed() < BACKBONE_LIVE)
     }
 
+    /// The peer still sends us datagrams but left our unicasts unanswered: it may have
+    /// restarted, or hear nothing from us. With routes moved off it, no unicast would
+    /// tell which, so the prober asks it directly.
+    fn awaits_answer(&self) -> bool {
+        self.unanswered >= UNANSWERED_LIMIT
+            && self.last_rx.is_some_and(|t| t.elapsed() < BACKBONE_LIVE)
+    }
+
     /// A unicast to this peer went unanswered after all attempts.
     const fn unicast_unanswered(&mut self) {
         self.unanswered = self.unanswered.saturating_add(1);
@@ -1386,12 +1394,20 @@ impl Backbone {
                             }
                         }
                     }
-                    if groups.is_empty() {
+                    // Peers heard from but not answering get a unicast probe: its ack
+                    // makes them live again
+                    let unanswered: Vec<SocketAddr> = shared
+                        .peers
+                        .values()
+                        .filter(|p| p.awaits_answer())
+                        .map(|p| p.addr)
+                        .collect();
+                    if groups.is_empty() && unanswered.is_empty() {
                         continue;
                     }
 
                     // One probe per group, so an ack tells which family works
-                    let probes: Vec<(SocketAddr, Vec<u8>)> = groups
+                    let mut probes: Vec<(SocketAddr, Vec<u8>)> = groups
                         .into_iter()
                         .map(|(family, group)| {
                             let seq = seq.fetch_add(1, Ordering::Relaxed);
@@ -1410,6 +1426,18 @@ impl Backbone {
                         .collect();
                     while shared.probes.len() > 8 {
                         shared.probes.pop_front();
+                    }
+                    for addr in unanswered {
+                        let probe = WireHeader {
+                            kind: KIND_PROBE,
+                            flags: FLAG_ACK_REQUEST,
+                            seq: seq.fetch_add(1, Ordering::Relaxed),
+                            eui64: identity.eui64,
+                            nwk: identity.nwk,
+                            epan: identity.epan,
+                        }
+                        .to_bytes();
+                        probes.push((addr, probe));
                     }
                     probes
                 };
@@ -2120,6 +2148,30 @@ mod peer_tests {
             peer,
         );
         shared
+    }
+
+    #[test]
+    fn heard_peer_with_unanswered_unicasts_awaits_an_answer() {
+        let mut peer = heard_peer();
+        for _ in 0..UNANSWERED_LIMIT {
+            peer.unicast_unanswered();
+        }
+        assert!(peer.awaits_answer());
+    }
+
+    #[test]
+    fn answering_peer_awaits_nothing() {
+        assert!(!heard_peer().awaits_answer());
+    }
+
+    #[test]
+    fn silent_unanswered_peer_awaits_nothing() {
+        let mut peer = heard_peer();
+        for _ in 0..UNANSWERED_LIMIT {
+            peer.unicast_unanswered();
+        }
+        peer.last_rx = Instant::now().checked_sub(BACKBONE_LIVE + Duration::from_secs(1));
+        assert!(!peer.awaits_answer());
     }
 
     #[test]
