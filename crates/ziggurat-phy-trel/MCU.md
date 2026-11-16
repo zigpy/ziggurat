@@ -24,7 +24,7 @@ chip, reaching the ZLOE backbone by one of four transports, and a comparison of 
               ┌───────────┴───────────┐
               │  ZloeCore (no_std)     │  peer table, link selection, ack/retry,
               │  wraps OtLinkPhy       │  dedup, LQI from backbone health
-              └───────────┬───────────┘  (TrelPhy's logic, without tokio/std)
+              └───────────┬───────────┘  (ZloePhy's logic, without tokio/std)
                           │ BackboneTransport trait
           ┌───────────────┴────────────────┐
    UART relay (Spinel tunnel)          lwIP on the chip (C glue: UDP + ESP mDNS)
@@ -32,9 +32,9 @@ chip, reaching the ZLOE backbone by one of four transports, and a comparison of 
    datagrams on ZLOE                         | esp-hosted (second ESP32 over SPI)
 ```
 
-- **ZloeCore** is the part of `TrelPhy` that is not I/O: identity, peer table,
+- **ZloeCore** is the part of `ZloePhy` that is not I/O: identity, peer table,
   "backbone first, radio on failure", per-frame ack with retries, duplicate drop,
-  backbone health → LQI. It moves into a `no_std` crate, and `TrelPhy` on the host is
+  backbone health → LQI. It moves into a `no_std` crate, and `ZloePhy` on the host is
   rebuilt on top of it, so both sides keep one implementation.
 - **BackboneTransport** is what the core needs from below: send a datagram to a peer
   address, deliver received datagrams, report peers found by discovery, report link
@@ -60,8 +60,8 @@ chip, reaching the ZLOE backbone by one of four transports, and a comparison of 
 
 ## Phases
 
-1. **ZloeCore extraction** (host-tested): move the logic out of `TrelPhy` into a
-   `no_std` crate with the transport behind a trait; `TrelPhy` uses it, the existing
+1. **ZloeCore extraction** (host-tested): move the logic out of `ZloePhy` into a
+   `no_std` crate with the transport behind a trait; `ZloePhy` uses it, the existing
    loopback and QUIC tests stay green.
 2. **UART relay:** a Spinel vendor command pair carries ZLOE datagrams between the
    chip and the host; the host relay is `ziggurat-phy-trel` in "relay" mode (mDNS and

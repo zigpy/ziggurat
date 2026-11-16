@@ -329,7 +329,7 @@ struct Backbone {
     quic: Option<Arc<quic::QuicLink>>,
 }
 
-pub struct TrelPhy<P: RadioPhy> {
+pub struct ZloePhy<P: RadioPhy> {
     inner: P,
     backbone: Option<Backbone>,
     deny: DenyList,
@@ -345,7 +345,7 @@ impl Receiver<RxFrame> for TrelRx {
     }
 }
 
-impl<P: RadioPhy> TrelPhy<P> {
+impl<P: RadioPhy> ZloePhy<P> {
     /// Must be called from within a Tokio runtime.
     pub async fn new(inner: P, config: TrelConfig) -> std::io::Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::default()));
@@ -1490,7 +1490,7 @@ impl Backbone {
     }
 }
 
-impl<P: RadioPhy> RadioPhy for TrelPhy<P> {
+impl<P: RadioPhy> RadioPhy for ZloePhy<P> {
     type Exclusive<'a> = P::Exclusive<'a>;
     type RxStream = TrelRx;
     type ResetStream = P::ResetStream;
@@ -1638,7 +1638,7 @@ impl<P: RadioPhy> RadioPhy for TrelPhy<P> {
     }
 }
 
-impl<P: RadioPhy> TrelPhy<P> {
+impl<P: RadioPhy> ZloePhy<P> {
     /// Datagram counters since start, for diagnostics.
     pub fn stats(&self) -> Option<String> {
         let stats = &self.backbone.as_ref()?.stats;

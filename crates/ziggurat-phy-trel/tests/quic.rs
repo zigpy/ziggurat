@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_phy::*;
-use ziggurat_phy_trel::{DenyList, TrelConfig, TrelPhy};
+use ziggurat_phy_trel::{DenyList, TrelConfig, ZloePhy};
 
 #[derive(Default)]
 struct FakeState {
@@ -110,9 +110,9 @@ async fn secure_node(
     eui: u8,
     nwk: u16,
     key: Option<[u8; 16]>,
-) -> (TrelPhy<FakeRadio>, Arc<FakeState>) {
+) -> (ZloePhy<FakeRadio>, Arc<FakeState>) {
     let radio = Arc::new(FakeState::default());
-    let phy = TrelPhy::new(
+    let phy = ZloePhy::new(
         FakeRadio(Arc::clone(&radio)),
         TrelConfig {
             port,
@@ -142,7 +142,7 @@ async fn secure_node(
 }
 
 /// Send until acked over QUIC (the link needs mDNS discovery plus a handshake first).
-async fn send_until_acked(phy: &TrelPhy<FakeRadio>, radio: &FakeState, dst: u16) -> bool {
+async fn send_until_acked(phy: &ZloePhy<FakeRadio>, radio: &FakeState, dst: u16) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < deadline {
         let before = radio.sent.lock().len();
@@ -199,7 +199,7 @@ async fn other_network_key_is_refused() {
     }
 }
 
-async fn coordinator_with_settings(epan: Eui64, port: u16, eui: u8) -> TrelPhy<FakeRadio> {
+async fn coordinator_with_settings(epan: Eui64, port: u16, eui: u8) -> ZloePhy<FakeRadio> {
     let (coord, _) = secure_node(epan, port, eui, 0x0000, Some(NWK_KEY)).await;
     coord.set_netinfo_provider(Arc::new(|| Some(b"network settings".to_vec())));
     coord
@@ -212,7 +212,7 @@ async fn enrollment_with_code() {
     let code_file = dir.with_extension("code");
     let coord = {
         let radio = Arc::new(FakeState::default());
-        let phy = TrelPhy::new(
+        let phy = ZloePhy::new(
             FakeRadio(radio),
             TrelConfig {
                 port: 47321,

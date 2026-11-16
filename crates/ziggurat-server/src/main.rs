@@ -25,7 +25,7 @@ use ziggurat_driver::zigbee_stack::{SendHandle, Tunables, ZigbeeNotification, Zi
 use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_phy::{RadioConfig, RadioPhy, Receiver};
 use ziggurat_phy_spinel::SpinelPhy;
-use ziggurat_phy_trel::{DenyList, TrelConfig, TrelPhy};
+use ziggurat_phy_trel::{DenyList, TrelConfig, ZloePhy};
 
 use ziggurat_protocol::{self as proto};
 use ziggurat_zigbee::zcl::application::Application;
@@ -35,7 +35,7 @@ use reconnect::{Outage, ReconnectPolicy};
 mod satellite;
 
 /// SPIKE: every radio is wrapped in the (optionally disabled) TREL-like backbone.
-pub type Phy = TrelPhy<SpinelPhy<TokioRuntime>>;
+pub type Phy = ZloePhy<SpinelPhy<TokioRuntime>>;
 pub type Stack = ZigbeeStack<Phy, TokioRuntime>;
 
 /// Outbound frames a connection can queue before it is considered too slow and
@@ -188,7 +188,7 @@ impl ZigguratServer {
         }
 
         let transport = open_transport(&self.serial).await?;
-        let new_phy = Arc::new(TrelPhy::new(SpinelPhy::new(), self.trel.clone()).await?);
+        let new_phy = Arc::new(ZloePhy::new(SpinelPhy::new(), self.trel.clone()).await?);
         new_phy
             .inner()
             .set_close_when_unresponsive(self.serial.reconnect_on_unresponsive);

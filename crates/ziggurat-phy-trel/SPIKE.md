@@ -5,7 +5,7 @@ coordinator over IP, extend coverage without any NWK changes?
 
 ## How it works
 
-- `TrelPhy<P>` wraps any `RadioPhy`. The backbone is a second "radio" that only
+- `ZloePhy<P>` wraps any `RadioPhy`. The backbone is a second "radio" that only
   reaches other Ziggurat nodes: raw 802.15.4 frames in UDP datagrams.
 - Unicast to a backbone peer → UDP only, ack + 3×50 ms retries, falls back to the air.
   Broadcast → air **and** every peer (NWK broadcast dedup absorbs duplicates).

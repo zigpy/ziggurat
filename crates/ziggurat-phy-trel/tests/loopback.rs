@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_phy::*;
-use ziggurat_phy_trel::{DenyList, TrelConfig, TrelPhy};
+use ziggurat_phy_trel::{DenyList, TrelConfig, ZloePhy};
 
 #[derive(Default)]
 struct FakeState {
@@ -106,9 +106,9 @@ async fn node(
     eui: u8,
     nwk: u16,
     mdns: bool,
-) -> (TrelPhy<FakeRadio>, Arc<FakeState>) {
+) -> (ZloePhy<FakeRadio>, Arc<FakeState>) {
     let radio = Arc::new(FakeState::default());
-    let phy = TrelPhy::new(
+    let phy = ZloePhy::new(
         FakeRadio(Arc::clone(&radio)),
         TrelConfig {
             port,
