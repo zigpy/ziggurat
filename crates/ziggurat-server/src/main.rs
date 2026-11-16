@@ -773,6 +773,28 @@ impl ZigguratServer {
             arc_self.run().await;
         });
 
+        // SPIKE: a ZLOE backbone peer that is live again may offer cheaper routes than
+        // those that moved off it while it was down. A peer that just restarted drops our
+        // route requests until our link status gives it a cost toward us, so the refresh
+        // waits one link status period, plus a second, first.
+        let mut recovered = stack.radio.subscribe_recovered();
+        stack.spawn_tracked(|arc_self| async move {
+            loop {
+                match recovered.recv().await {
+                    Ok(nwk) => {
+                        let wait = arc_self.tunables.link_status_period()
+                            + std::time::Duration::from_secs(1);
+                        arc_self.spawn_tracked(move |arc_self| async move {
+                            tokio::time::sleep(wait).await;
+                            arc_self.note_hop_recovered(nwk);
+                        });
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
         // SPIKE: secure ZLOE accepts enrollment without a code while joins are open
         let pairing_stack = Arc::downgrade(&stack);
         stack.radio.set_pairing_open(Arc::new(move || {
