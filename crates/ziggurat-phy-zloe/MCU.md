@@ -64,7 +64,7 @@ chip, reaching the ZLOE backbone by one of four transports, and a comparison of 
    `no_std` crate with the transport behind a trait; `ZloePhy` uses it, the existing
    loopback and QUIC tests stay green.
 2. **UART relay:** a Spinel vendor command pair carries ZLOE datagrams between the
-   chip and the host; the host relay is `ziggurat-phy-trel` in "relay" mode (mDNS and
+   chip and the host; the host relay is `ziggurat-phy-zloe` in "relay" mode (mDNS and
    UDP on behalf of the chip, no Zigbee stack). Firmware: ZloeCore around `OtLinkPhy`
    in `ziggurat-ot`.
 3. **lwIP glue:** C glue for UDP sockets, ESP mDNS (`_zloe._udp` announce and browse),

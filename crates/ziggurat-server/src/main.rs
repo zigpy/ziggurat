@@ -25,7 +25,7 @@ use ziggurat_driver::zigbee_stack::{SendHandle, Tunables, ZigbeeNotification, Zi
 use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_phy::{RadioConfig, RadioPhy, Receiver};
 use ziggurat_phy_spinel::SpinelPhy;
-use ziggurat_phy_trel::{DenyList, TrelConfig, ZloePhy};
+use ziggurat_phy_zloe::{DenyList, ZloeConfig, ZloePhy};
 
 use ziggurat_protocol::{self as proto};
 use ziggurat_zigbee::zcl::application::Application;
@@ -92,7 +92,7 @@ pub struct ZigguratServer {
     /// with `EBUSY`, or a second concurrent connection to the same TCP endpoint
     phy: AsyncMutex<Option<Arc<Phy>>>,
     stack: Mutex<Option<Arc<Stack>>>,
-    trel: TrelConfig,
+    trel: ZloeConfig,
     started: AtomicBool,
     notification_tx: broadcast::Sender<ZigbeeNotification>,
     notification_forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -101,7 +101,7 @@ pub struct ZigguratServer {
 impl ZigguratServer {
     /// The RCP transport is not opened and the Zigbee stack is not created until a
     /// client sends a command that needs them.
-    pub fn new(serial: SerialConfig, trel: TrelConfig) -> Self {
+    pub fn new(serial: SerialConfig, trel: ZloeConfig) -> Self {
         let (notification_tx, _) = broadcast::channel(NOTIFICATION_HUB_DEPTH);
 
         Self {
@@ -1304,7 +1304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reconnect_timeout: Duration::from_secs(args.reconnect_timeout),
                 reconnect_on_unresponsive: args.reconnect_on_unresponsive,
             },
-            TrelConfig {
+            ZloeConfig {
                 port: args.zloe_port,
                 static_peers: args.zloe_peer,
                 mdns: !args.zloe_no_mdns,
@@ -1314,7 +1314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mcast_block_file: args.zloe_test_mcast_block_file,
                 ipv4_only: args.zloe_test_ipv4_only,
                 quic: match args.zloe_security.as_str() {
-                    "quic" => Some(ziggurat_phy_trel::QuicConfig {
+                    "quic" => Some(ziggurat_phy_zloe::QuicConfig {
                         port: if args.zloe_quic_port != 0 {
                             args.zloe_quic_port
                         } else {

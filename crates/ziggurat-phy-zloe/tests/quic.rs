@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_phy::*;
-use ziggurat_phy_trel::{DenyList, TrelConfig, ZloePhy};
+use ziggurat_phy_zloe::{DenyList, ZloeConfig, ZloePhy};
 
 #[derive(Default)]
 struct FakeState {
@@ -100,7 +100,7 @@ fn data_frame(dst: u16, src: u16, ack: bool) -> TxFrame {
     }
 }
 
-use ziggurat_phy_trel::QuicConfig;
+use ziggurat_phy_zloe::QuicConfig;
 
 const NWK_KEY: [u8; 16] = [0x11; 16];
 
@@ -114,7 +114,7 @@ async fn secure_node(
     let radio = Arc::new(FakeState::default());
     let phy = ZloePhy::new(
         FakeRadio(Arc::clone(&radio)),
-        TrelConfig {
+        ZloeConfig {
             port,
             static_peers: vec![],
             mdns: true,
@@ -214,7 +214,7 @@ async fn enrollment_with_code() {
         let radio = Arc::new(FakeState::default());
         let phy = ZloePhy::new(
             FakeRadio(radio),
-            TrelConfig {
+            ZloeConfig {
                 port: 47321,
                 static_peers: vec![],
                 mdns: true,

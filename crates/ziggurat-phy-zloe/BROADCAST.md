@@ -208,7 +208,7 @@ Bench (coordinator and satellite, `enp4s0f0`, IPv6 link-local):
 ## Behaviour
 
 ```
-Backbone (ziggurat-phy-trel)
+Backbone (ziggurat-phy-zloe)
     send_broadcast
         Every known peer has acknowledged a recent multicast probe
             - sends one datagram to the network's multicast group
@@ -326,7 +326,7 @@ Status: design (2026-11-10). Nothing built yet.
 
 Styleguide: as above (`.pre-commit-config.yaml`: `cargo fmt`, clippy with
 `-D warnings -Dclippy::all -Dclippy::nursery`). New code lives in
-`crates/ziggurat-phy-trel` (`security` module) with the server flags in
+`crates/ziggurat-phy-zloe` (`security` module) with the server flags in
 `crates/ziggurat-server`.
 
 ## Goal
@@ -404,13 +404,13 @@ without breaking the transports above (unicast, multicast, fallback).
 | Q11 | mDNS stays unauthenticated: an attacker can announce fake peers or addresses. | covered | Announcements only trigger connection attempts; a peer is accepted only after mutual TLS. Bad addresses cost retries (address rotation exists). |
 | Q12 | Mixed networks (some nodes `none`, some `quic`). | minor | `quic` nodes ignore `none` peers; the coordinator decides which mode the network uses and satellites follow its TXT `sec`. |
 | Q13 | Datagram size: 802.15.4 frame ≤127 B + ZLOE header + QUIC/UDP/IPv6 overhead. | covered | Well under the 1200 B minimum QUIC path MTU. |
-| Q14 | Dependencies (quinn, rustls, ring/aws-lc, rcgen) for the host build; the `no_std` crates are untouched. | minor | Feature-gated in `ziggurat-phy-trel` and `ziggurat-server`. |
+| Q14 | Dependencies (quinn, rustls, ring/aws-lc, rcgen) for the host build; the `no_std` crates are untouched. | minor | Feature-gated in `ziggurat-phy-zloe` and `ziggurat-server`. |
 | Q15 | The unauthenticated bootstrap (`NETINFO_REQ`) still hands out the network key in `none` mode. | accepted | `quic` mode disables it; enrollment replaces it. |
 
 ## Behaviour
 
 ```
-Security (ziggurat-phy-trel::security)
+Security (ziggurat-phy-zloe::security)
     derive_keys
         Network key and extended PAN ID known
             - derives the same CA key and multicast key on every node

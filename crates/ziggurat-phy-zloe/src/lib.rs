@@ -93,7 +93,7 @@ impl DenyList {
 }
 
 #[derive(Debug, Clone)]
-pub struct TrelConfig {
+pub struct ZloeConfig {
     /// UDP port to listen on (0 disables the backbone entirely)
     pub port: u16,
     /// Peers reachable without discovery; their identity is learned from traffic
@@ -337,9 +337,9 @@ pub struct ZloePhy<P: RadioPhy> {
 }
 
 /// The merged received-frame stream.
-pub struct TrelRx(mpsc::Receiver<RxFrame>);
+pub struct ZloeRx(mpsc::Receiver<RxFrame>);
 
-impl Receiver<RxFrame> for TrelRx {
+impl Receiver<RxFrame> for ZloeRx {
     async fn recv(&mut self) -> Option<RxFrame> {
         self.0.recv().await
     }
@@ -347,7 +347,7 @@ impl Receiver<RxFrame> for TrelRx {
 
 impl<P: RadioPhy> ZloePhy<P> {
     /// Must be called from within a Tokio runtime.
-    pub async fn new(inner: P, config: TrelConfig) -> std::io::Result<Self> {
+    pub async fn new(inner: P, config: ZloeConfig) -> std::io::Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::default()));
 
         let backbone = if config.port == 0 {
@@ -1492,7 +1492,7 @@ impl Backbone {
 
 impl<P: RadioPhy> RadioPhy for ZloePhy<P> {
     type Exclusive<'a> = P::Exclusive<'a>;
-    type RxStream = TrelRx;
+    type RxStream = ZloeRx;
     type ResetStream = P::ResetStream;
 
     async fn reset(&self) -> Result<(), RadioError> {
@@ -1586,7 +1586,7 @@ impl<P: RadioPhy> RadioPhy for ZloePhy<P> {
         self.inner.lock().await
     }
 
-    fn subscribe_rx(&self) -> TrelRx {
+    fn subscribe_rx(&self) -> ZloeRx {
         let (tx, rx) = mpsc::channel(64);
         self.shared.lock().rx_tx = Some(tx.clone());
 
@@ -1630,7 +1630,7 @@ impl<P: RadioPhy> RadioPhy for ZloePhy<P> {
             }
         });
 
-        TrelRx(rx)
+        ZloeRx(rx)
     }
 
     fn subscribe_reset(&self) -> Self::ResetStream {

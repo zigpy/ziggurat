@@ -1,5 +1,5 @@
 [package]
-name = "ziggurat-phy-trel"
+name = "ziggurat-phy-zloe"
 version.workspace = true
 description = "SPIKE: TREL-like IP backbone link wrapped around a ziggurat-phy RadioPhy"
 edition.workspace = true

@@ -53,7 +53,7 @@ Experiment:
 5. Drop the deny list; observe which routes win and whether real routers'
    Link Status handling of two "coordinator-ish" neighbours causes trouble.
 
-Loopback smoke tests (no hardware): `cargo test -p ziggurat-phy-trel`.
+Loopback smoke tests (no hardware): `cargo test -p ziggurat-phy-zloe`.
 
 ## Known gaps (by design for a spike)
 

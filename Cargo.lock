@@ -2129,7 +2129,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ziggurat-phy-trel"
+name = "ziggurat-phy-zloe"
 version = "0.1.0"
 dependencies = [
  "if-addrs",
@@ -2195,7 +2195,7 @@ dependencies = [
  "ziggurat-driver",
  "ziggurat-phy",
  "ziggurat-phy-spinel",
- "ziggurat-phy-trel",
+ "ziggurat-phy-zloe",
  "ziggurat-protocol",
  "ziggurat-zigbee",
 ]

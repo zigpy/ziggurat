@@ -45,7 +45,7 @@ pub async fn bootstrap_enroll(
     code: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let code = if code == "auto" {
-        ziggurat_phy_trel::quic::AUTO_CODE
+        ziggurat_phy_zloe::quic::AUTO_CODE
     } else {
         code
     };
