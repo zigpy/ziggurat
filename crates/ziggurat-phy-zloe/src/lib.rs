@@ -16,6 +16,8 @@
 //!   costly link is no longer used and never earns a success back. Over-the-air copies of a
 //!   live backbone peer's frames are dropped (they also come over the backbone), so the
 //!   peer's link quality is not mixed with the radio's.
+//!   A peer is live while it sends us datagrams *and* answers ours: one that leaves
+//!   unicasts unanswered may not hear the backbone, so its air frames are let through.
 //!
 //! Peers are discovered with mDNS/DNS-SD (`_zloe._udp`, TXT `xa`/`xp` as in TREL),
 //! configured statically, or learned from the first datagram they send us. Transport
@@ -73,6 +75,11 @@ const BACKBONE_RSSI: i8 = -20;
 /// A peer whose datagrams arrived this recently has a live backbone link: its
 /// over-the-air frames are duplicates (two Link Status periods).
 const BACKBONE_LIVE: Duration = Duration::from_secs(35);
+/// A peer that left this many unicasts in a row unanswered (each after all
+/// [`ATTEMPTS`]) is not live, however recently it sent us something: it may hear
+/// nothing while it still sends (a one-way backbone link), and its over-the-air frames
+/// are then the only way to reach the stack.
+const UNANSWERED_LIMIT: u8 = 2;
 /// Weight of the newest sample in the backbone ack-success average.
 const HEALTH_ALPHA: f32 = 0.125;
 
@@ -163,6 +170,8 @@ struct Peer {
     nwk: Option<Nwk>,
     source: PeerSource,
     last_rx: Option<Instant>,
+    /// Unicasts in a row this peer left unanswered after all attempts
+    unanswered: u8,
     /// Backbone ack success, exponentially averaged (1.0 = clean); diagnostics only
     health: f32,
     /// Every usable address mDNS gave, best first: tried in turn when sends fail
@@ -183,6 +192,7 @@ impl Peer {
             nwk,
             source,
             last_rx: None,
+            unanswered: 0,
             health: 1.0,
             alternates: Vec::new(),
             mcast: [Group::default(), Group::default()],
@@ -220,7 +230,18 @@ impl Peer {
     }
 
     fn live(&self) -> bool {
-        self.last_rx.is_some_and(|t| t.elapsed() < BACKBONE_LIVE)
+        self.unanswered < UNANSWERED_LIMIT
+            && self.last_rx.is_some_and(|t| t.elapsed() < BACKBONE_LIVE)
+    }
+
+    /// A unicast to this peer went unanswered after all attempts.
+    const fn unicast_unanswered(&mut self) {
+        self.unanswered = self.unanswered.saturating_add(1);
+    }
+
+    /// The peer acked something of ours: a unicast or a probe.
+    const fn answered(&mut self) {
+        self.unanswered = 0;
     }
 
     /// What frames from this peer report: a datagram arrived, so the link works.
@@ -628,6 +649,9 @@ fn process_datagram(
     };
 
     if header.kind == KIND_ACK {
+        if let Some(peer) = shared.lock().peers.get_mut(&header.eui64) {
+            peer.answered();
+        }
         let waiter = pending.lock().remove(&header.seq);
         if let Some(waiter) = waiter {
             let _ = waiter.send(());
@@ -1435,6 +1459,9 @@ impl Backbone {
             }
         }
         self.pending.lock().remove(&seq);
+        if let Some(peer) = self.shared.lock().peers.get_mut(&peer) {
+            peer.unicast_unanswered();
+        }
         false
     }
 
@@ -1484,6 +1511,7 @@ impl Backbone {
         self.pending.lock().remove(&seq);
         tracing::debug!("ZLOE: unicast to {to} not acked");
         if let Some(peer) = self.shared.lock().peers.values_mut().find(|p| p.addr == to) {
+            peer.unicast_unanswered();
             peer.rotate();
         }
         false
@@ -1605,19 +1633,7 @@ impl<P: RadioPhy> RadioPhy for ZloePhy<P> {
                         continue;
                     }
                     if has_backbone {
-                        let live_peer = {
-                            let shared = shared.lock();
-                            match &mac.source {
-                                MacAddress::Extended(eui64) => {
-                                    shared.peers.get(eui64).is_some_and(Peer::live)
-                                }
-                                MacAddress::Short(nwk) => shared
-                                    .peers
-                                    .values()
-                                    .any(|p| p.nwk == Some(*nwk) && p.live()),
-                                MacAddress::None => false,
-                            }
-                        };
+                        let live_peer = is_air_copy(&shared.lock(), &mac.source);
                         if live_peer {
                             tracing::trace!("ZLOE: dropping air copy from {:?}", mac.source);
                             continue;
@@ -1843,6 +1859,19 @@ fn candidate_addresses(
     ranked
 }
 
+/// An over-the-air frame from `source` duplicates what a live backbone peer also sent
+/// over the backbone.
+fn is_air_copy(shared: &Shared, source: &MacAddress) -> bool {
+    match source {
+        MacAddress::Extended(eui64) => shared.peers.get(eui64).is_some_and(Peer::live),
+        MacAddress::Short(nwk) => shared
+            .peers
+            .values()
+            .any(|p| p.nwk == Some(*nwk) && p.live()),
+        MacAddress::None => false,
+    }
+}
+
 /// The network's multicast group: transient (`ff1x`), link-local scope (`ffx2`), with
 /// the low 32 bits of the extended PAN ID: `ff12::5a4c:hhhh:hhhh`.
 fn multicast_group(epan: Eui64) -> Ipv6Addr {
@@ -1927,5 +1956,82 @@ mod peer_tests {
         let mut peer = Peer::new(([127, 0, 0, 1], 1).into(), None, PeerSource::Learned);
         peer.record(false);
         assert!(peer.health < 1.0);
+    }
+
+    fn heard_peer() -> Peer {
+        let mut peer = Peer::new(
+            ([127, 0, 0, 1], 1).into(),
+            Some(Nwk(0xb006)),
+            PeerSource::Learned,
+        );
+        peer.last_rx = Some(Instant::now());
+        peer
+    }
+
+    #[test]
+    fn recently_heard_peer_with_answered_unicasts_is_live() {
+        assert!(heard_peer().live());
+    }
+
+    #[test]
+    fn recently_heard_peer_with_unanswered_unicasts_is_not_live() {
+        let mut peer = heard_peer();
+        for _ in 0..UNANSWERED_LIMIT {
+            peer.unicast_unanswered();
+        }
+        assert!(!peer.live());
+    }
+
+    #[test]
+    fn one_unanswered_unicast_below_the_limit_keeps_the_peer_live() {
+        let mut peer = heard_peer();
+        peer.unicast_unanswered();
+        assert!(peer.live());
+    }
+
+    #[test]
+    fn unanswered_peer_that_acks_again_is_live() {
+        let mut peer = heard_peer();
+        for _ in 0..UNANSWERED_LIMIT {
+            peer.unicast_unanswered();
+        }
+        peer.answered();
+        assert!(peer.live());
+    }
+
+    #[test]
+    fn peer_not_heard_within_the_live_window_is_not_live() {
+        let mut peer = heard_peer();
+        peer.last_rx = Instant::now().checked_sub(BACKBONE_LIVE + Duration::from_secs(1));
+        assert!(!peer.live());
+    }
+
+    fn shared_with(peer: Peer) -> Shared {
+        let mut shared = Shared::default();
+        shared.peers.insert(
+            Eui64([0x09, 0x3a, 0x2e, 0x2a, 0x00, 0x4b, 0x12, 0x00]),
+            peer,
+        );
+        shared
+    }
+
+    #[test]
+    fn air_frame_from_a_live_peer_is_dropped() {
+        let shared = shared_with(heard_peer());
+        assert!(is_air_copy(&shared, &MacAddress::Short(Nwk(0xb006))));
+        assert!(is_air_copy(
+            &shared,
+            &MacAddress::Extended(Eui64([0x09, 0x3a, 0x2e, 0x2a, 0x00, 0x4b, 0x12, 0x00]))
+        ));
+    }
+
+    #[test]
+    fn air_frame_from_a_peer_that_stopped_answering_is_delivered() {
+        let mut peer = heard_peer();
+        for _ in 0..UNANSWERED_LIMIT {
+            peer.unicast_unanswered();
+        }
+        let shared = shared_with(peer);
+        assert!(!is_air_copy(&shared, &MacAddress::Short(Nwk(0xb006))));
     }
 }
