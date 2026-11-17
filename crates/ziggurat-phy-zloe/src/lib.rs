@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use ziggurat_ieee_802154::Psdu;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::{RadioConfig, RadioError, RadioPhy, Receiver, RxFrame, TxFrame, TxResult};
@@ -239,9 +239,21 @@ impl Peer {
         self.unanswered = self.unanswered.saturating_add(1);
     }
 
-    /// The peer acked something of ours: a unicast or a probe.
-    const fn answered(&mut self) {
+    /// The peer acked something of ours: a unicast or a probe. Returns whether that
+    /// made it live again.
+    fn answered(&mut self) -> bool {
+        let was_live = self.live();
         self.unanswered = 0;
+        !was_live && self.live()
+    }
+
+    /// A datagram from the peer arrived. Returns whether that made it live again.
+    fn heard(&mut self, from: SocketAddr, nwk: Nwk) -> bool {
+        let was_live = self.live();
+        self.addr = from;
+        self.nwk = Some(nwk);
+        self.last_rx = Some(Instant::now());
+        !was_live && self.live()
     }
 
     /// What frames from this peer report: a datagram arrived, so the link works.
@@ -313,6 +325,26 @@ struct Shared {
     netinfo_waiter: Option<oneshot::Sender<Vec<u8>>>,
     /// Packet numbers of our latest multicast probes, with their family
     probes: VecDeque<(u32, usize)>,
+    /// Peers that became live again, by NWK address; created by the first subscriber
+    recovered: Option<broadcast::Sender<Nwk>>,
+}
+
+impl Shared {
+    fn subscribe_recovered(&mut self) -> broadcast::Receiver<Nwk> {
+        self.recovered
+            .get_or_insert_with(|| broadcast::channel(16).0)
+            .subscribe()
+    }
+
+    /// A peer became live again; a peer whose NWK address is unknown has no routes to
+    /// give back.
+    fn notify_recovered(&self, nwk: Option<Nwk>) {
+        let Some(nwk) = nwk else { return };
+        tracing::info!("ZLOE: backbone peer {nwk:?} is live again");
+        if let Some(tx) = &self.recovered {
+            let _ = tx.send(nwk);
+        }
+    }
 }
 
 /// Datagram counters, for the bench.
@@ -575,6 +607,13 @@ impl<P: RadioPhy> ZloePhy<P> {
     }
 
     /// Coordinator side: hand these settings to satellites that ask over the backbone.
+    /// Backbone peers that became live again (after silence, or after leaving unicasts
+    /// unanswered), by NWK address: routes that failed through them may be cheaper
+    /// through them again.
+    pub fn subscribe_recovered(&self) -> broadcast::Receiver<Nwk> {
+        self.shared.lock().subscribe_recovered()
+    }
+
     pub fn set_netinfo_provider(&self, provider: NetInfoProvider) {
         self.shared.lock().netinfo_provider = Some(provider);
     }
@@ -649,8 +688,14 @@ fn process_datagram(
     };
 
     if header.kind == KIND_ACK {
-        if let Some(peer) = shared.lock().peers.get_mut(&header.eui64) {
-            peer.answered();
+        {
+            let mut shared = shared.lock();
+            if let Some(peer) = shared.peers.get_mut(&header.eui64)
+                && peer.answered()
+            {
+                let nwk = peer.nwk;
+                shared.notify_recovered(nwk);
+            }
         }
         let waiter = pending.lock().remove(&header.seq);
         if let Some(waiter) = waiter {
@@ -716,10 +761,11 @@ fn process_datagram(
             );
             Peer::new(from, None, PeerSource::Learned)
         });
-        peer.addr = from;
-        peer.nwk = Some(header.nwk);
-        peer.last_rx = Some(Instant::now());
+        let recovered = peer.heard(from, header.nwk);
         let lqi = peer.lqi();
+        if recovered {
+            shared.notify_recovered(Some(header.nwk));
+        }
 
         // A probe only refreshes the peer and gets its ack
         let seen = shared.seen.entry(header.eui64).or_default();
@@ -2013,6 +2059,44 @@ mod peer_tests {
             peer,
         );
         shared
+    }
+
+    #[test]
+    fn silent_peer_heard_again_reports_recovery() {
+        let mut peer = Peer::new(([127, 0, 0, 1], 1).into(), None, PeerSource::Learned);
+        assert!(peer.heard(([127, 0, 0, 1], 1).into(), Nwk(0xb006)));
+    }
+
+    #[test]
+    fn live_peer_heard_again_reports_nothing() {
+        let mut peer = heard_peer();
+        assert!(!peer.heard(([127, 0, 0, 1], 1).into(), Nwk(0xb006)));
+    }
+
+    #[test]
+    fn unanswered_peer_that_acks_reports_recovery_once() {
+        let mut peer = heard_peer();
+        for _ in 0..UNANSWERED_LIMIT {
+            peer.unicast_unanswered();
+        }
+        assert!(peer.answered());
+        assert!(!peer.answered());
+    }
+
+    #[test]
+    fn recovery_is_sent_to_subscribers() {
+        let mut shared = Shared::default();
+        let mut rx = shared.subscribe_recovered();
+        shared.notify_recovered(Some(Nwk(0xb006)));
+        assert_eq!(rx.try_recv().ok(), Some(Nwk(0xb006)));
+    }
+
+    #[test]
+    fn recovery_of_a_peer_with_unknown_nwk_is_not_sent() {
+        let mut shared = Shared::default();
+        let mut rx = shared.subscribe_recovered();
+        shared.notify_recovered(None);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
