@@ -1364,7 +1364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "[diag] neighbor {:?} {:?} lqa={:?} in_cost={} out_cost={}",
                             n.network_address,
                             n.extended_address,
-                            n.lqa(),
+                            n.lqas.median(),
                             n.incoming_link_cost(),
                             n.outgoing_cost
                         );
