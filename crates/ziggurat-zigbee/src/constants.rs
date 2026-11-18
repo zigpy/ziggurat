@@ -477,6 +477,14 @@ tunables! {
     /// reset their routes to a device that announces itself, so every coordinator
     /// restart would reset routing across the network.
     hack_skip_coordinator_device_annce: bool = true,
+
+    /// Hold every early link status until one link status period after the start.
+    /// The stack starts with no sibling routers, so an early link status lists only
+    /// the routers heard so far. A router that has not spoken yet takes that list as
+    /// "I do not hear you" and zeroes its cost toward us, which makes it drop our
+    /// route requests and replies until our next link status. When false, early link
+    /// statuses go out as soon as they are asked for.
+    hold_early_link_status_after_start: bool = true,
 }
 
 #[cfg(test)]
