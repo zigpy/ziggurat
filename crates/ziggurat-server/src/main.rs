@@ -27,12 +27,12 @@ use ziggurat_zigbee::zcl::application::Application;
 
 use reconnect::{Outage, ReconnectPolicy};
 
-type Phy = SpinelPhy<TokioRuntime>;
+type Radio = SpinelPhy<TokioRuntime>;
 
 /// How long to wait before asking a starting RCP again.
 const STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-type HostServer = Server<Phy, TokioRuntime, VirtualNvram>;
+type HostServer = Server<Radio, TokioRuntime, VirtualNvram>;
 
 async fn listen(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     match listen_addr.strip_prefix("unix:") {
@@ -242,7 +242,7 @@ pub struct SerialConfig {
 ///
 /// Once the link cannot be reopened the whole process exits: the supervisor (Docker)
 /// restarts us. A half-dead process with a deaf radio is the worst failure mode.
-async fn run_link(phy: Arc<Phy>, serial: SerialConfig, transport: Box<dyn RcpTransport>) {
+async fn run_link(phy: Arc<Radio>, serial: SerialConfig, transport: Box<dyn RcpTransport>) {
     let policy = ReconnectPolicy {
         give_up_after: serial.reconnect_timeout,
         ..ReconnectPolicy::default()
@@ -430,7 +430,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // replaced, the link is reopened only after it was lost
         let transport = open_transport(&serial).await?;
         let ready_deadline = tokio::time::Instant::now() + serial.reconnect_timeout;
-        let phy = Arc::new(Phy::new());
+        let phy = Arc::new(Radio::new());
         phy.set_close_when_unresponsive(serial.reconnect_on_unresponsive);
         tokio::spawn(run_link(phy.clone(), serial, transport));
 
