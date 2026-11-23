@@ -15,7 +15,7 @@ use super::TrafficClass;
 use super::authorization::Authorization;
 
 use super::{
-    Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode,
+    Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode, PhyIndex,
     SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
@@ -43,8 +43,13 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         }
     }
 
-    pub(super) fn maybe_recompute_lqa(&self, sender_nwk: Nwk, lqi: u8, _rssi: i8) {
-        let link_status_due = self.core().nib.neighbors.record_lqa(sender_nwk, lqi);
+    pub(super) fn maybe_recompute_lqa(&self, sender_nwk: Nwk, phy: PhyIndex, lqi: u8, _rssi: i8) {
+        let now = self.core_now();
+        let link_status_due = self
+            .core()
+            .nib
+            .neighbors
+            .record_lqa(sender_nwk, phy, lqi, now);
 
         if link_status_due {
             self.request_link_status_for_new_router();
@@ -151,6 +156,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         &self,
         nwk_frame: &NwkFrame,
         link_status_cmd: NwkLinkStatusCommand,
+        phy: PhyIndex,
         lqi: u8,
     ) {
         tracing::debug!("Link status command frame: {link_status_cmd:?}");
@@ -169,6 +175,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 network_address,
                 source_ieee,
                 nwk_frame.nwk_header.source,
+                phy,
                 lqi,
                 &link_status_cmd,
                 self.core_now(),
@@ -205,8 +212,8 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         self.link_status_received.notify_one();
     }
 
-    /// Broadcast the link status notification. The returned handle tracks the last
-    /// frame of the batch.
+    /// Broadcast the link status notification on every PHY, each listing the
+    /// neighbors on that PHY. The returned handle tracks the last frame of the batch.
     pub fn send_link_status_broadcast(&self, empty: bool) -> Result<SendHandle, EnqueueError> {
         tracing::debug!("Sending periodic link status broadcast");
 
@@ -218,10 +225,29 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
 
         self.maybe_age_neighbors();
 
+        let handles = self
+            .phys()
+            .map(|phy| self.send_link_status_on(phy, network_address, empty))
+            .collect::<Result<Vec<SendHandle>, EnqueueError>>()?;
+
+        // The single sender drains in admission order, so the last frame's handoff
+        // implies every PHY's batch was transmitted
+        Ok(handles
+            .into_iter()
+            .last()
+            .expect("the radio is always present"))
+    }
+
+    fn send_link_status_on(
+        &self,
+        phy: PhyIndex,
+        network_address: Nwk,
+        empty: bool,
+    ) -> Result<SendHandle, EnqueueError> {
         let mut link_statuses = if empty {
             Vec::new()
         } else {
-            self.core().nib.neighbors.link_status_entries()
+            self.core().nib.neighbors.link_status_entries(phy)
         };
 
         // Link statuses are sorted in ascending order
@@ -281,7 +307,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 },
             };
 
-            let sent = self.send_oneshot_broadcast(send)?;
+            let sent = self.send_oneshot_broadcast(send, Some(phy))?;
             if is_last {
                 return Ok(sent);
             }
@@ -385,14 +411,17 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             )
             .with_radius(1);
 
-        let sent = self.send_oneshot_broadcast(Broadcast {
-            frame,
-            security: NwkSecurityMode::NetworkKey,
-            policy: TxPolicy {
-                priority: TxPriority::StackCritical,
-                class: TrafficClass::Critical,
+        let sent = self.send_oneshot_broadcast(
+            Broadcast {
+                frame,
+                security: NwkSecurityMode::NetworkKey,
+                policy: TxPolicy {
+                    priority: TxPriority::StackCritical,
+                    class: TrafficClass::Critical,
+                },
             },
-        })?;
+            None,
+        )?;
         sent.handed_off().await?;
         Ok(())
     }

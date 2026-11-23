@@ -386,12 +386,19 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         self.authenticate_child(&authenticated, source_nwk, lqi);
 
         if is_transit {
-            self.relay_unicast_nwk_frame(decrypted_nwk_frame, source_nwk, lqi, rssi);
+            self.relay_unicast_nwk_frame(decrypted_nwk_frame, source_nwk, phy, lqi, rssi);
             return None;
         }
 
-        self.handle_decrypted_frame(&decrypted_nwk_frame, &authenticated, source_nwk, lqi, rssi)
-            .then_some((decrypted_nwk_frame, authenticated))
+        self.handle_decrypted_frame(
+            &decrypted_nwk_frame,
+            &authenticated,
+            source_nwk,
+            phy,
+            lqi,
+            rssi,
+        )
+        .then_some((decrypted_nwk_frame, authenticated))
     }
 
     pub(super) fn assign_mac_sequence_number<Payload: ziggurat_ieee_802154::FramePayload>(
