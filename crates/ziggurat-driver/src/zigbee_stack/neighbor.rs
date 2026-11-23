@@ -15,8 +15,8 @@ use super::TrafficClass;
 use super::authorization::Authorization;
 
 use super::{
-    Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode, PhyIndex, PhySet,
-    SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
+    Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode, PhyIndex,
+    PhySet, SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
@@ -226,7 +226,8 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         self.maybe_age_neighbors();
 
         let handles = self
-            .phys()
+            .all_phys()
+            .iter()
             .map(|phy| self.send_link_status_on(phy, network_address, empty))
             .collect::<Result<Vec<SendHandle>, EnqueueError>>()?;
 
@@ -307,7 +308,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 },
             };
 
-            let sent =  self.send_oneshot_broadcast(send, PhySet::only(phy))?;
+            let sent = self.send_oneshot_broadcast(send, PhySet::only(phy))?;
             if is_last {
                 return Ok(sent);
             }
@@ -420,7 +421,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                     class: TrafficClass::Critical,
                 },
             },
-            None,
+            self.all_phys(),
         )?;
         sent.handed_off().await?;
         Ok(())

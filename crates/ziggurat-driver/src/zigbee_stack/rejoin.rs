@@ -137,7 +137,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Back on our network after a trip: what waited in the queue goes out.
     fn end_trip(&self) {
         self.away.store(false, AtomicOrdering::Release);
-        self.send_wake.notify_one();
+        self.wake_senders();
     }
 
     #[allow(clippy::significant_drop_tightening)] // the rejoin is built under the core lock

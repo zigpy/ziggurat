@@ -134,11 +134,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     ) -> SendId {
         self.enqueue_broadcast_in(
             core,
-            Frame::Nwk {
-                nwk_frame,
-                security: NwkSecurityMode::NetworkKey,
-                phys,
-            },
+            Frame::nwk(nwk_frame, NwkSecurityMode::NetworkKey),
             TxPolicy {
                 priority: TxPriority::UserNormal,
                 class: TrafficClass::Critical,
@@ -148,6 +144,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 copies_remaining: attempts,
                 next_attempt: self.core_now() + initial_delay,
             },
+            phys,
         )
         .id()
     }
@@ -683,23 +680,17 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         })
     }
 
-    /// One transmit attempt for a unicast: assign the frame counter, encrypt, and send
-    /// once. The send table decides what a failure means (a retry, or the verdict).
+    /// One transmit attempt for a unicast over `phy`: assign the frame counter,
+    /// encrypt, and send once. The send table decides what a failure means (a retry,
+    /// or the verdict).
     pub(super) async fn transmit_unicast(
         &self,
         nwk_frame: &mut NwkFrame,
         next_hop_address: Nwk,
         security: NwkSecurityMode,
         frame_pending: bool,
+        phy: PhyIndex,
     ) -> Result<(), DeliveryError> {
-        // A device we have no link to is tried over the radio
-        let phy = self
-            .core()
-            .nib
-            .neighbors
-            .link(next_hop_address)
-            .map_or(PhyIndex::Radio, |link| link.phy);
-
         let key = self.secure_nwk_frame(nwk_frame, security).await;
         let mut ieee802154_frame = self.build_unicast_802154_data_frame(
             next_hop_address,
@@ -913,6 +904,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 copies_remaining: self.tunables.max_broadcast_retries().saturating_add(1),
                 next_attempt: self.core_now(),
             },
+            self.all_phys(),
         );
 
         // Sleepy children never hear the over-the-air broadcast; queue a unicast copy
@@ -930,7 +922,11 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
 
     /// Send a single-copy broadcast on `phys`: assign its sequence number and queue one
     /// copy for the sender. The transmit result is the verdict.
-    pub(super) fn send_oneshot_broadcast(&self, send: Broadcast, phys: PhySet) -> Result<SendHandle, EnqueueError> {
+    pub(super) fn send_oneshot_broadcast(
+        &self,
+        send: Broadcast,
+        phys: PhySet,
+    ) -> Result<SendHandle, EnqueueError> {
         let Broadcast {
             frame: mut nwk_frame,
             security,
@@ -938,12 +934,12 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         } = send;
         nwk_frame.nwk_header.sequence_number = self.next_nwk_sequence_number();
 
-        let frame = Frame::Nwk {
-            nwk_frame,
-            security,
+        Ok(self.enqueue_broadcast(
+            Frame::nwk(nwk_frame, security),
+            policy,
+            Schedule::Once,
             phys,
-        };
-        Ok(self.enqueue_broadcast(frame, policy, Schedule::Once))
+        ))
     }
 
     /// Whether we are on the network: not during a trip of our rejoin. Frames we
@@ -952,16 +948,15 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         !self.away.load(AtomicOrdering::Acquire)
     }
 
-    /// Encrypt and broadcast a single copy of a frame on every PHY in `phys`, then
-    /// leave in `phys` only the PHYs that have yet to confirm it. A secondary PHY
-    /// confirms it with [`TxResult::Acked`]; the radio is confirmed by its passive-ack
-    /// quorum, which the send table tracks. The copy fails only if no PHY sent it.
+    /// Secure a frame for `phy` and broadcast one copy of it there.
     pub(super) async fn transmit_broadcast(
         &self,
         nwk_frame: &mut NwkFrame,
         security: NwkSecurityMode,
-        phys: &mut PhySet,
-    ) -> Result<(), DeliveryError> {
+        phy: PhyIndex,
+    ) -> Result<TxResult, DeliveryError> {
+        self.increment_tx_total();
+
         let key = self.secure_nwk_frame(nwk_frame, security).await;
 
         let (pan_id, network_address) = {
@@ -1001,32 +996,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             fcs: 0x0000, // It'll be replaced
         });
 
-        self.increment_tx_total();
-
-        let mut unconfirmed = PhySet::EMPTY;
-        let mut sent = false;
-        let mut first_error = None;
-
-        for phy in self.phys().filter(|&phy| phys.contains(phy)) {
-            match self.send_802154_frame(&mut ieee802154_frame, phy).await {
-                Ok(TxResult::Acked) if phy != PhyIndex::Radio => sent = true,
-                Ok(_) => {
-                    sent = true;
-                    unconfirmed.insert(phy);
-                }
-                Err(err) => {
-                    unconfirmed.insert(phy);
-                    first_error.get_or_insert(err);
-                }
-            }
-        }
-
-        *phys = unconfirmed;
-
-        match first_error {
-            Some(err) if !sent => Err(err),
-            _ => Ok(()),
-        }
+        self.send_802154_frame(&mut ieee802154_frame, phy).await
     }
 
     /// Zigbee spec 3.6.4.3: relay a unicast frame addressed to another device.
@@ -1327,11 +1297,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         // when we received the frame, so the timer's quorum check already covers
         // relayed broadcasts.
         self.enqueue_broadcast(
-            Frame::Nwk {
-                nwk_frame: relayed_frame,
-                security: NwkSecurityMode::NetworkKey,
-                phys: PhySet::relaying_from(arrival),
-            },
+            Frame::nwk(relayed_frame, NwkSecurityMode::NetworkKey),
             TxPolicy {
                 priority: TxPriority::UserNormal,
                 class: TrafficClass::Forwarding,
@@ -1341,6 +1307,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 copies_remaining: self.tunables.max_broadcast_retries().saturating_add(1),
                 next_attempt: self.core_now() + self.broadcast_jitter(),
             },
+            self.relay_phys(arrival),
         );
     }
 }
