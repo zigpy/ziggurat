@@ -15,7 +15,7 @@ use super::TrafficClass;
 use super::authorization::Authorization;
 
 use super::{
-    Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode, PhyIndex,
+    Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode, PhyIndex, PhySet,
     SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
@@ -307,7 +307,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 },
             };
 
-            let sent = self.send_oneshot_broadcast(send, Some(phy))?;
+            let sent =  self.send_oneshot_broadcast(send, PhySet::only(phy))?;
             if is_last {
                 return Ok(sent);
             }
