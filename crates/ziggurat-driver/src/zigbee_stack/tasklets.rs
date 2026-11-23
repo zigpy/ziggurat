@@ -10,7 +10,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::runtime::Runtime;
 use crate::sync::{Mutex, Notify};
-use ziggurat_phy::RadioPhy;
+use ziggurat_phy::{Phy, RadioPhy};
 
 use super::ZigbeeStack;
 
@@ -31,7 +31,7 @@ impl core::fmt::Debug for Tasklets {
     }
 }
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Hand a tasklet to the runner, or drop it if the stack is shut down. The future
     /// must own its stack reference (capture an `Arc`); it starts on the runner's next
     /// pass.

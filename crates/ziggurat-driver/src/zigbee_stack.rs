@@ -1,9 +1,11 @@
 use crate::ziggurat_ieee_802154::{Ieee802154Address, Ieee802154Frame, ParseError};
 
 use crate::runtime::{Elapsed, RtInstant, Runtime, Spawn};
+use futures::FutureExt;
+use futures::future::Either;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_phy::{
-    ExclusiveRadio, RadioConfig, RadioError, RadioPhy, Receiver, RxFrame, TxFrame, TxResult,
+    ExclusiveRadio, Phy, RadioConfig, RadioError, RadioPhy, Receiver, RxFrame, TxFrame, TxResult,
 };
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
@@ -75,7 +77,7 @@ pub use ziggurat_zigbee::nwk::broadcast_budget::{
     BroadcastAdmission, BroadcastBudget, TrafficClass,
 };
 pub use ziggurat_zigbee::nwk::broadcasts::Broadcasts;
-pub use ziggurat_zigbee::nwk::neighbors::Neighbors;
+pub use ziggurat_zigbee::nwk::neighbors::{Neighbors, PhyIndex};
 pub use ziggurat_zigbee::nwk::next_hop::{HostRoute, RouteDirective, SendMode};
 pub use ziggurat_zigbee::nwk::routing::Routing;
 pub use ziggurat_zigbee::nwk::security::{Exhausted, NwkSecurity};
@@ -927,7 +929,7 @@ impl Notifications {
 }
 
 #[derive(Debug)]
-pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
+pub struct ZigbeeStack<P: RadioPhy, S: Phy, R: Runtime> {
     self_weak: Weak<Self>,
 
     /// The runtime clock baseline. `now` is converted to the sans-io [`CoreInstant`]
@@ -937,8 +939,12 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     pub state: State,
     pub tunables: Tunables,
     pub radio: Arc<P>,
+    /// PHYs besides the radio, such as a backbone over IP. They carry NWK data frames
+    /// only: joins, sleepy children, scans and GP stay on the radio.
+    pub secondary_phys: Vec<Arc<S>>,
     notifications: Arc<Notifications>,
     pub raw_frame_rx: AsyncMutex<P::RxStream>,
+    pub secondary_rx: AsyncMutex<Vec<S::RxStream>>,
     pub reset_rx: AsyncMutex<P::ResetStream>,
     /// Held while a radio setting changes on the radio and in the core, and while
     /// recovery programs the radio from the core. Recovery then never programs an old
@@ -1057,7 +1063,7 @@ impl Drop for NetworkScan<'_> {
     }
 }
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Briefly lock the protocol core. See [`CoreGuard`] for the locking discipline the
     /// returned guard encodes.
     fn core(&self) -> CoreGuard<'_> {
@@ -1137,6 +1143,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// coordinator passes an empty one: the client answers ZCL there.
     fn new(
         radio: Arc<P>,
+        secondary_phys: Vec<Arc<S>>,
         config: NetworkParams,
         application: Application,
         tunables: Tunables,
@@ -1145,6 +1152,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         tx_power: Arc<Mutex<i8>>,
     ) -> Arc<Self> {
         let raw_frame_rx = radio.subscribe_rx();
+        let secondary_rx = secondary_phys
+            .iter()
+            .map(|phy| phy.subscribe_rx())
+            .collect();
         let reset_rx = radio.subscribe_reset();
 
         let initial_broadcast_tokens = tunables.broadcast_budget_tokens();
@@ -1156,7 +1167,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             tunables,
             radio,
             notifications: Arc::new(Notifications::default()),
+            secondary_phys,
             raw_frame_rx: AsyncMutex::new(raw_frame_rx),
+            secondary_rx: AsyncMutex::new(secondary_rx),
             reset_rx: AsyncMutex::new(reset_rx),
             radio_settings: AsyncMutex::new(()),
             scan_active: AtomicBool::new(false),
@@ -1296,10 +1309,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     // exclusive access to shared state during frame processing.
     pub async fn run(&self) {
         loop {
-            let packet = self.recv_packet().await;
+            let (phy, packet) = self.recv_packet().await;
             let Some(ieee802154_frame) = parse_802154_frame(&packet.psdu) else {
                 continue;
             };
+
+            // A secondary PHY carries NWK data frames only
+            if phy != PhyIndex::Radio
+                && !matches!(
+                    ieee802154_frame,
+                    ziggurat_ieee_802154::Ieee802154Frame::Data(_)
+                )
+            {
+                tracing::debug!("Ignoring non-data frame from {phy:?}");
+                continue;
+            }
 
             if matches!(
                 ieee802154_frame,
@@ -1321,6 +1345,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             match ieee802154_frame {
                 ziggurat_ieee_802154::Ieee802154Frame::Data(ieee802154_data_frame) => {
                     let maybe_nwk_frame = self.process_802154_data_frame(
+                        phy,
                         &ieee802154_data_frame,
                         packet.lqi,
                         packet.rssi,
@@ -1457,16 +1482,49 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    async fn recv_packet(&self) -> RxFrame {
-        let mut receiver = self
+    /// The radio, then every secondary PHY.
+    pub(crate) fn phys(&self) -> impl Iterator<Item = PhyIndex> {
+        let secondary = (0..self.secondary_phys.len())
+            .map(|index| PhyIndex::Secondary(u8::try_from(index).expect("at most 255 PHYs")));
+
+        core::iter::once(PhyIndex::Radio).chain(secondary)
+    }
+
+    /// The next frame from any PHY. The radio is polled first.
+    async fn recv_packet(&self) -> (PhyIndex, RxFrame) {
+        let mut radio_rx = self
             .raw_frame_rx
             .try_lock()
             .expect("Raw frame receiver is locked");
+        let mut secondary_rx = self
+            .secondary_rx
+            .try_lock()
+            .expect("Secondary frame receivers are locked");
 
-        let Some(packet) = receiver.recv().await else {
-            panic!("Radio frame sender hung up");
+        let (phy, packet) = if secondary_rx.is_empty() {
+            (PhyIndex::Radio, radio_rx.recv().await)
+        } else {
+            let radio = core::pin::pin!(async { (PhyIndex::Radio, radio_rx.recv().await) });
+            let secondary = futures::future::select_all(secondary_rx.iter_mut().enumerate().map(
+                |(index, rx)| {
+                    async move {
+                        let index = u8::try_from(index).expect("at most 255 secondary PHYs");
+                        (PhyIndex::Secondary(index), rx.recv().await)
+                    }
+                    .boxed()
+                },
+            ));
+
+            match futures::future::select(radio, secondary).await {
+                Either::Left((received, _)) => received,
+                Either::Right(((received, _, _), _)) => received,
+            }
         };
-        packet
+
+        let Some(packet) = packet else {
+            panic!("{phy:?} frame sender hung up");
+        };
+        (phy, packet)
     }
 
     pub async fn start_network(&self) -> Result<(), StackError> {

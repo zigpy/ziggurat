@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_ieee_802154::{TooLong, energy_detect_value};
-use ziggurat_phy::RadioPhy;
+use ziggurat_phy::{Phy, RadioPhy};
 use ziggurat_zigbee::aps::asdu::AsduWriter;
 use ziggurat_zigbee::aps::frame::{ApsDataFrame, ApsDeliveryMode, Asdu, MAX_ASDU_SIZE};
 use ziggurat_zigbee::nwk::frame::{
@@ -35,7 +35,7 @@ const PARENT_ANNCE_CHILDREN_PER_FRAME: usize = 8;
 /// 2-101). Clients page through the table with the start index.
 const MGMT_LQI_DESCRIPTORS_PER_FRAME: usize = 2;
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Dispatch the ZDP commands the stack itself consumes: the neighbor table they
     /// maintain and the descriptors they read live here. The client still observes the
     /// frames. `aps_security` is the requester's EUI64 if the request was APS-secured.

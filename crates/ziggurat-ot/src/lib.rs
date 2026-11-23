@@ -70,7 +70,7 @@ use embassy_sync::signal::Signal;
 use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner, Spawn};
 use ziggurat_driver::virtual_nvram::VirtualNvram;
 use ziggurat_driver::ziggurat::{StartError, Ziggurat};
-use ziggurat_phy::TxResult;
+use ziggurat_phy::{NoPhy, TxResult};
 use ziggurat_phy_otlink::OtLinkPhy;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
 use ziggurat_zigbee::zcl::application::Application;
@@ -317,8 +317,9 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
 
     // The client answers ZCL for the coordinator: the stack serves no endpoints
     let spawner = EmbassySpawner::new(spawner);
-    let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime, _>::new(
+    let ziggurat = Arc::new(Ziggurat::<_, NoPhy, EmbassyRuntime, _>::new(
         phy,
+        Vec::new(),
         spawner,
         Application::default,
         // The client keeps the network's state and writes it in before each start

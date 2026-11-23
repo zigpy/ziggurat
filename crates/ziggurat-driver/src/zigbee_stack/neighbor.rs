@@ -1,7 +1,7 @@
 use crate::runtime::Runtime;
 use alloc::vec::Vec;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
-use ziggurat_phy::RadioPhy;
+use ziggurat_phy::{Phy, RadioPhy};
 
 use ziggurat_zigbee::aps::frame::ApsUpdateDeviceStatus;
 use ziggurat_zigbee::nwk::NwkDeviceType;
@@ -19,7 +19,7 @@ use super::{
     SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Keep the router or coordinator we just joined through as our parent. We send to
     /// it directly until link statuses give us a link to it.
     pub fn add_parent(&self, eui64: Eui64, nwk: Nwk, lqi: u8) {

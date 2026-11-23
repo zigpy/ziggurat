@@ -14,7 +14,7 @@ use futures::future::{Either, select};
 use thiserror::Error;
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_nwk_join::{SteeringConfig, SteeringError};
-use ziggurat_phy::{RadioConfig, RadioError, RadioPhy};
+use ziggurat_phy::{Phy, RadioConfig, RadioError, RadioPhy};
 use ziggurat_zigbee::constants::MIN_COMMISSIONING_TIME;
 use ziggurat_zigbee::zcl::application::Application;
 
@@ -72,8 +72,10 @@ pub enum CaptureError {
     Radio(#[from] RadioError),
 }
 
-pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
+pub struct Ziggurat<P: RadioPhy, S: Phy, R: Runtime, N: Nvram> {
     radio: Arc<P>,
+    /// The PHYs besides the radio that every stack sends and receives on.
+    secondary_phys: Vec<Arc<S>>,
     /// Here while no stack runs. A stack holds it from its build to its shutdown, so
     /// nothing writes it behind the stack's back.
     nvram: Arc<Mutex<Option<N>>>,
@@ -83,9 +85,9 @@ pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
     application: fn() -> Application,
     /// The commands for [`run`](Self::run), which carries out each to its end before
     /// the next begins.
-    commands: Arc<CommandQueue<P, R>>,
+    commands: Arc<CommandQueue<P, S, R>>,
     /// The running stack, if any. Only `run` changes it.
-    stack: Mutex<Option<Arc<ZigbeeStack<P, R>>>>,
+    stack: Mutex<Option<Arc<ZigbeeStack<P, S, R>>>>,
     // The 802.15.4 MAC sequence number (macDSN) belongs to the MAC, so there is one
     // per radio: every stack, scan and join sending on this radio takes from it, and
     // a replaced stack continues it instead of restarting at 0. It starts random, as
@@ -99,12 +101,13 @@ pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
     bus: Arc<Bus>,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R, N> {
+impl<P: RadioPhy, S: Phy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, S, R, N> {
     /// `nvram` builds the NVRAM. An NVRAM that tells the clients what it stores does so
     /// through the `Notifier` it is given. Nothing that changes the network is carried
     /// out until the platform spawns [`run`](Self::run).
     pub fn new(
         radio: Arc<P>,
+        secondary_phys: Vec<Arc<S>>,
         spawner: R::Spawner,
         application: fn() -> Application,
         nvram: impl FnOnce(Notifier) -> N,
@@ -116,6 +119,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
 
         Self {
             radio,
+            secondary_phys,
             nvram: Arc::new(Mutex::new(Some(nvram))),
             spawner,
             application,
@@ -133,12 +137,12 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     }
 
     /// The running stack, if any.
-    pub fn stack(&self) -> Option<Arc<ZigbeeStack<P, R>>> {
+    pub fn stack(&self) -> Option<Arc<ZigbeeStack<P, S, R>>> {
         self.stack.lock().clone()
     }
 
     /// Queue a command for `run`, and wait for its reply.
-    async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command<P, R>) -> T {
+    async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command<P, S, R>) -> T {
         let reply = Reply::new();
         self.commands.push(command(reply.clone()));
         reply.recv().await
@@ -175,7 +179,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     }
 
     /// Build a stack from what the NVRAM holds, hand it the NVRAM, and start its network.
-    pub async fn start(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
+    pub async fn start(&self) -> Result<Arc<ZigbeeStack<P, S, R>>, StartError> {
         self.request(Command::Start).await
     }
 
@@ -203,7 +207,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     pub async fn steer(
         &self,
         config: SteeringConfig,
-    ) -> Result<Arc<ZigbeeStack<P, R>>, SteerError> {
+    ) -> Result<Arc<ZigbeeStack<P, S, R>>, SteerError> {
         self.request(|reply| Command::Steer(config, reply)).await
     }
 
@@ -342,7 +346,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     }
 
     /// Build a stack from what the NVRAM holds, hand it the NVRAM, and start its network.
-    async fn start_stack(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
+    async fn start_stack(&self) -> Result<Arc<ZigbeeStack<P, S, R>>, StartError> {
         if self.stack().is_some() {
             return Err(StartError::AlreadyStarted);
         }
@@ -359,6 +363,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
 
         let Some(stack) = ZigbeeStack::restored(
             self.radio.clone(),
+            self.secondary_phys.clone(),
             persisted,
             (self.application)(),
             Tunables::default(),
@@ -444,7 +449,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     async fn join_as_router(
         &self,
         config: SteeringConfig,
-    ) -> Result<Arc<ZigbeeStack<P, R>>, SteerError> {
+    ) -> Result<Arc<ZigbeeStack<P, S, R>>, SteerError> {
         if self.stack().is_some() {
             return Err(Busy.into());
         }
@@ -532,31 +537,31 @@ const fn capture_config(channel: u8) -> RadioConfig {
 }
 
 /// A request to [`Ziggurat::run`], with the slot its result goes into.
-enum Command<P: RadioPhy, R: Runtime> {
+enum Command<P: RadioPhy, S: Phy, R: Runtime> {
     Write(Persisted, Reply<Result<(), Busy>>),
     SetChannel(u8, Reply<Result<(), StackError>>),
     SetNwkUpdateId(u8, Reply<Result<(), ShutDown>>),
     SetTxPower(i8, Reply<Result<(), RadioError>>),
     SetConcentrator(bool, Reply<()>),
-    Start(Reply<Result<Arc<ZigbeeStack<P, R>>, StartError>>),
+    Start(Reply<Result<Arc<ZigbeeStack<P, S, R>>, StartError>>),
     Shutdown(Reply<Result<(), RadioError>>),
     Leave(Reply<Result<(), RadioError>>),
     FactoryReset(Reply<Result<(), RadioError>>),
     Steer(
         SteeringConfig,
-        Reply<Result<Arc<ZigbeeStack<P, R>>, SteerError>>,
+        Reply<Result<Arc<ZigbeeStack<P, S, R>>, SteerError>>,
     ),
     SetCaptureChannel(u8, Reply<Result<(), CaptureError>>),
 }
 
 /// The commands for [`Ziggurat::run`], oldest first.
-struct CommandQueue<P: RadioPhy, R: Runtime> {
-    commands: Mutex<VecDeque<Command<P, R>>>,
+struct CommandQueue<P: RadioPhy, S: Phy, R: Runtime> {
+    commands: Mutex<VecDeque<Command<P, S, R>>>,
     /// Only `run` waits on it.
     ready: Notify,
 }
 
-impl<P: RadioPhy, R: Runtime> Default for CommandQueue<P, R> {
+impl<P: RadioPhy, S: Phy, R: Runtime> Default for CommandQueue<P, S, R> {
     fn default() -> Self {
         Self {
             commands: Mutex::new(VecDeque::new()),
@@ -565,13 +570,13 @@ impl<P: RadioPhy, R: Runtime> Default for CommandQueue<P, R> {
     }
 }
 
-impl<P: RadioPhy, R: Runtime> CommandQueue<P, R> {
-    fn push(&self, command: Command<P, R>) {
+impl<P: RadioPhy, S: Phy, R: Runtime> CommandQueue<P, S, R> {
+    fn push(&self, command: Command<P, S, R>) {
         self.commands.lock().push_back(command);
         self.ready.notify_one();
     }
 
-    async fn recv(&self) -> Command<P, R> {
+    async fn recv(&self) -> Command<P, S, R> {
         loop {
             let command = self.commands.lock().pop_front();
             if let Some(command) = command {

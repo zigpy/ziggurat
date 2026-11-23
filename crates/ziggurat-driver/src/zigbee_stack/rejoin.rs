@@ -14,7 +14,7 @@ use ziggurat_ieee_802154::{
 };
 use ziggurat_nwk_join::discovery::ChannelMask;
 use ziggurat_nwk_join::{Action, RadioSetup, Rejoin, RejoinConfig, RejoinError, Rejoined};
-use ziggurat_phy::{RadioError, RadioPhy, TxFrame, TxResult};
+use ziggurat_phy::{Phy, RadioError, RadioPhy, TxFrame, TxResult};
 use ziggurat_zigbee::aps::security::KeyAttributes;
 use ziggurat_zigbee::constants::APS_SECURITY_TIMEOUT;
 use ziggurat_zigbee::nwk::commands::{
@@ -59,7 +59,7 @@ pub struct ActiveRejoin {
     pub radio: Option<RadioSetup>,
 }
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Rejoin our network (BDB 10.1) until it works, unless a rejoin runs.
     /// `trust_center_lost` says that contact with the trust center was lost (BDB 7.3).
     pub fn start_rejoin(&self, trust_center_lost: bool) {

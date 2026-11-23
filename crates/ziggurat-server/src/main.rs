@@ -20,7 +20,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
 use ziggurat_driver::virtual_nvram::VirtualNvram;
 use ziggurat_driver::ziggurat::{StartError, Ziggurat};
-use ziggurat_phy::RadioPhy;
+use ziggurat_phy::{NoPhy, RadioPhy};
 use ziggurat_phy_spinel::SpinelPhy;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
 use ziggurat_zigbee::zcl::application::Application;
@@ -32,7 +32,7 @@ type Radio = SpinelPhy<TokioRuntime>;
 /// How long to wait before asking a starting RCP again.
 const STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-type HostServer = Server<Radio, TokioRuntime, VirtualNvram>;
+type HostServer = Server<Radio, NoPhy, TokioRuntime, VirtualNvram>;
 
 async fn listen(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     match listen_addr.strip_prefix("unix:") {
@@ -448,6 +448,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The client answers ZCL for the coordinator: the stack serves no endpoints
         let ziggurat = Arc::new(Ziggurat::new(
             phy,
+            Vec::new(),
             TokioSpawner::default(),
             Application::default,
             // The client keeps the network's state and writes it in before each start

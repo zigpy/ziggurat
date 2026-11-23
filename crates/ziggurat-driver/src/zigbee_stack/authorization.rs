@@ -6,7 +6,7 @@
 //! can also have us remove a child (spec 4.6.3.6.2).
 
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
-use ziggurat_phy::RadioPhy;
+use ziggurat_phy::{Phy, RadioPhy};
 use ziggurat_zigbee::aps::frame::{
     ApsCommandFrame, ApsCommandFrameCommand, ApsRemoveDeviceCommandFrame, ApsTunnelCommandFrame,
     ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus,
@@ -29,7 +29,7 @@ pub(super) enum Authorization {
     Remote(Eui64),
 }
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     pub(super) fn authorization(&self) -> Authorization {
         let core = self.core();
         if core.trust_center.is_some() {

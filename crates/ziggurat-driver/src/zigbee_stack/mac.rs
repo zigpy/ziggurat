@@ -13,7 +13,7 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_ieee_802154::{
     FCS_LENGTH, FrameWriter, MAX_PHY_PACKET_SIZE, Psdu, TooLong, write_frame,
 };
-use ziggurat_phy::{ExclusiveRadio, RadioPhy, TxAt, TxFrame, TxResult};
+use ziggurat_phy::{ExclusiveRadio, Phy, RadioPhy, TxAt, TxFrame, TxResult};
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::constants::GP_PROTOCOL_VERSION;
 use ziggurat_zigbee::gp::{GpNwkFrameControl, GpSecurityLevel, GpdfHeader};
@@ -27,8 +27,8 @@ use ziggurat_zigbee::nwk::security::Authenticated;
 use super::TrafficClass;
 
 use super::{
-    DeliveryError, Frame, GpdfTrigger, NwkDeviceType, PROTOCOL_VERSION, STACK_PROFILE, Schedule,
-    TxPolicy, TxPriority, ZigbeeStack,
+    DeliveryError, Frame, GpdfTrigger, NwkDeviceType, PROTOCOL_VERSION, PhyIndex, STACK_PROFILE,
+    Schedule, TxPolicy, TxPriority, ZigbeeStack,
 };
 
 /// Spacing between sprayed beacons while a [`hack_beacon_spam_duration`] window is open.
@@ -36,7 +36,7 @@ use super::{
 /// [`hack_beacon_spam_duration`]: super::Tunables::hack_beacon_spam_duration
 const BEACON_SPAM_INTERVAL: Duration = Duration::from_millis(5);
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     pub fn send_802154_beacon(&self) {
         let permitting_joins = self.permitting_joins();
         tracing::trace!("Sending 802.15.4 beacon frame (permitting joins: {permitting_joins})");
@@ -196,6 +196,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     #[allow(clippy::cognitive_complexity)]
     pub fn process_802154_data_frame(
         &self,
+        phy: PhyIndex,
         data_frame: &Ieee802154DataFrame<&[u8]>,
         lqi: u8,
         rssi: i8,
@@ -226,6 +227,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         if GpNwkFrameControl::read_abstract_bits(&mut BitReader::from(data_frame.payload))
             .is_ok_and(|control| control.protocol_version == GP_PROTOCOL_VERSION)
         {
+            if phy != PhyIndex::Radio {
+                tracing::debug!("Ignoring GPDF from {phy:?}");
+                return None;
+            }
             self.handle_gpdf(
                 Unauthenticated::new(data_frame),
                 pan_id,
@@ -287,8 +292,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 < BROADCAST_ALL_ROUTERS_AND_COORDINATOR.as_u16();
 
         // The only unencrypted NWK frames we accept are trust center rejoin requests, and
-        // during our own rejoin, a rejoin response and the network key
+        // during our own rejoin, a rejoin response and the network key. They come over the
+        // radio only.
         if !nwk_frame.nwk_header.frame_control.security {
+            if phy != PhyIndex::Radio {
+                tracing::debug!("Ignoring unsecured NWK frame from {phy:?}");
+                return None;
+            }
+
             let payload = NwkPayload::from_bytes(
                 nwk_frame.nwk_header.frame_control.frame_type,
                 Nsdu::from_slice(nwk_frame.ciphertext).expect("the parser bounds the payload"),
@@ -492,10 +503,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Assign the frame its MAC sequence number and hand it to the radio.
+    /// Assign the frame its MAC sequence number and hand it to one PHY.
     pub(super) async fn send_802154_frame<Payload: ziggurat_ieee_802154::FramePayload>(
         &self,
         frame: &mut Ieee802154Frame<Payload>,
+        phy: PhyIndex,
     ) -> Result<(), DeliveryError> {
         self.assign_mac_sequence_number(frame);
 
@@ -510,19 +522,27 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return Ok(());
         }
 
-        let channel = self.core().nib.channel;
-        let result = self
-            .radio
-            .transmit(TxFrame {
-                psdu,
-                channel: Some(channel),
-                csma_ca: true,
-                max_frame_retries: self.tunables.mac_max_frame_retries(),
-                max_csma_backoffs: self.tunables.mac_max_csma_backoffs(),
-                security_processed: true,
-                tx_at: None,
-            })
-            .await?;
+        let result = match phy {
+            PhyIndex::Radio => {
+                let channel = self.core().nib.channel;
+                self.radio
+                    .transmit(TxFrame {
+                        psdu,
+                        channel: Some(channel),
+                        csma_ca: true,
+                        max_frame_retries: self.tunables.mac_max_frame_retries(),
+                        max_csma_backoffs: self.tunables.mac_max_csma_backoffs(),
+                        security_processed: true,
+                        tx_at: None,
+                    })
+                    .await?
+            }
+            PhyIndex::Secondary(index) => {
+                self.secondary_phys[usize::from(index)]
+                    .transmit_psdu(psdu)
+                    .await?
+            }
+        };
 
         match result {
             TxResult::Acked => Ok(()),
