@@ -161,16 +161,17 @@ pub trait Phy: Send + Sync + 'static {
 }
 
 /// The secondary PHY type of a node that has none.
-#[derive(Debug)]
-pub enum NoPhy {}
+pub type NoPhy = !;
 
-impl Receiver<RxFrame> for NoPhy {
+#[allow(clippy::uninhabited_references)]
+impl Receiver<RxFrame> for ! {
     async fn recv(&mut self) -> Option<RxFrame> {
         unreachable!("NoPhy has no values")
     }
 }
 
-impl Phy for NoPhy {
+#[allow(clippy::uninhabited_references)]
+impl Phy for ! {
     type RxStream = Self;
 
     async fn transmit_psdu(&self, _psdu: Psdu) -> Result<TxResult, RadioError> {
