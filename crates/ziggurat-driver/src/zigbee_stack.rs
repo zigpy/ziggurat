@@ -1175,6 +1175,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let _ = link_status.handed_off().await;
         }
 
+        if self.state.role != NwkDeviceType::Coordinator
+            || !self.tunables.hack_skip_coordinator_device_annce()
+        {
+            self.send_device_annce();
+        }
+
         // Start the background link status broadcaster task
         self.spawn_tracked(|arc_self| async move {
             arc_self.periodic_link_status_broadcast_task().await;

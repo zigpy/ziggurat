@@ -446,6 +446,11 @@ tunables! {
     /// router is unknown, which means a burst of link statuses. When false, such a
     /// router waits for the periodic link status.
     hack_early_link_status_for_unknown_routers: bool = true,
+
+    /// As the coordinator, do not broadcast a Device_annce at startup. Other nodes
+    /// reset their routes to a device that announces itself, so every coordinator
+    /// restart would reset routing across the network.
+    hack_skip_coordinator_device_annce: bool = true,
 }
 
 #[cfg(test)]

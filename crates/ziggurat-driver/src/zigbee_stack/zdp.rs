@@ -6,7 +6,13 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_ieee_802154::{TooLong, energy_detect_value, write_frame};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::aps::frame::{ApsDataFrame, ApsDeliveryMode, Asdu};
-use ziggurat_zigbee::nwk::frame::{BROADCAST_ALL_ROUTERS_AND_COORDINATOR, NwkFrame, is_broadcast};
+use ziggurat_zigbee::nwk::commands::{
+    NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
+    NwkRejoinCapabilityInformationPowerSource,
+};
+use ziggurat_zigbee::nwk::frame::{
+    BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame, is_broadcast,
+};
 
 use ziggurat_zigbee::zdp::nwk_update::{self, NwkUpdate};
 use ziggurat_zigbee::zdp::{
@@ -611,6 +617,30 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             asdu.to_vec(),
             TxPriority::UserNormal,
         )
+    }
+
+    /// Spec 2.4.3.1.11: broadcast our address pair so other devices learn it.
+    pub(super) fn send_device_annce(&self) {
+        let annce = DeviceAnnce {
+            nwk_addr: self.state.network_address,
+            ieee_addr: self.state.ieee_address,
+            capability: NwkRejoinCapabilityInformation {
+                alternate_pan_coordinator: false,
+                device_type: NwkRejoinCapabilityInformationDeviceType::Router,
+                power_source: NwkRejoinCapabilityInformationPowerSource::MainsPowered,
+                receiver_on_when_idle: true,
+                reserved1: 0,
+                reserved2: 0,
+                security_capability: false,
+                allocate_address: true,
+            },
+        };
+
+        let tsn = self.next_aps_counter();
+
+        if let Err(err) = self.send_zdp_broadcast(BROADCAST_RX_ON_WHEN_IDLE, tsn, &annce) {
+            tracing::warn!("Failed to broadcast our device announcement: {err}");
+        }
     }
 
     /// Spec 2.4.4.2.22.2: a router answered our parent announcement, claiming
