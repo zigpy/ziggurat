@@ -6,10 +6,6 @@ use ziggurat_ieee_802154::{TooLong, energy_detect_value};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::aps::asdu::AsduWriter;
 use ziggurat_zigbee::aps::frame::{ApsDataFrame, ApsDeliveryMode, Asdu, MAX_ASDU_SIZE};
-use ziggurat_zigbee::nwk::commands::{
-    NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
-    NwkRejoinCapabilityInformationPowerSource,
-};
 use ziggurat_zigbee::nwk::frame::{
     BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame, is_broadcast,
 };
@@ -108,9 +104,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         .match_desc_rsp(request, &core.nib.neighbors, broadcast)
                 });
             }
-            // Spec 2.4.4.3.4: a router keeps no binding table, and reports it empty.
-            // The coordinator's bindings are the client's business
-            Ok(ZdpClusterId::MgmtBindReq) if self.state.role == NwkDeviceType::Router => {
+            // Spec 2.4.4.3.4: we keep no binding table, and report it empty
+            Ok(ZdpClusterId::MgmtBindReq) => {
                 self.answer_zdp_request(aps_frame, source, aps_security, |_, _: &MgmtBindReq| {
                     (!broadcast).then_some(MgmtBindRsp {
                         status: ZdpStatus::Success,
@@ -120,11 +115,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     })
                 });
             }
-            Ok(ZdpClusterId::MgmtBindReq) => {}
             Ok(ZdpClusterId::MgmtNwkUpdateReq) if self.state.role == NwkDeviceType::Router => {
                 self.handle_mgmt_nwk_update_req(nwk_frame, aps_frame, aps_security);
             }
-            // The coordinator's channel is the client's to manage
+            // The client manages the coordinator's channel. The stack does not tell the
+            // client when it changes channel, so it leaves these requests to the client
             Ok(ZdpClusterId::MgmtNwkUpdateReq) => {}
             // Responses from other devices are the client's business
             Ok(
@@ -264,17 +259,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Spec 2.4.4.1: a router answers a unicast request it does not support with only
-    /// the response cluster and NOT_SUPPORTED, and drops a broadcast one. On the
-    /// coordinator the client may support the request.
+    /// Spec 2.4.4.1: answer a unicast request we do not support with only the response
+    /// cluster and NOT_SUPPORTED, and drop a broadcast one.
     fn reject_unsupported_zdp_request(
         &self,
         nwk_frame: &NwkFrame,
         aps_frame: &ApsDataFrame,
         aps_security: Option<Eui64>,
     ) {
-        if self.state.role != NwkDeviceType::Router
-            || is_broadcast(nwk_frame.nwk_header.destination)
+        if is_broadcast(nwk_frame.nwk_header.destination)
             || aps_frame.frame_control.delivery_mode != ApsDeliveryMode::Unicast
         {
             return;
@@ -622,16 +615,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let annce = DeviceAnnce {
             nwk_addr: self.state.network_address,
             ieee_addr: self.state.ieee_address,
-            capability: NwkRejoinCapabilityInformation {
-                alternate_pan_coordinator: false,
-                device_type: NwkRejoinCapabilityInformationDeviceType::Router,
-                power_source: NwkRejoinCapabilityInformationPowerSource::MainsPowered,
-                receiver_on_when_idle: true,
-                reserved1: 0,
-                reserved2: 0,
-                security_capability: false,
-                allocate_address: true,
-            },
+            capability: self.core().descriptors.mac_capability(),
         };
 
         let tsn = self.next_aps_counter();

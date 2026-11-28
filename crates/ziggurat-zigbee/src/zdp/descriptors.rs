@@ -11,9 +11,10 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 
 use super::{
     ADDR_REQUEST_EXTENDED, ADDR_REQUEST_SINGLE, ActiveEpReq, ActiveEpRsp, AssociatedDevices,
-    FREQUENCY_BAND_2400_MHZ, IeeeAddrReq, IeeeAddrRsp, LogicalType, MatchDescReq, MatchDescRsp,
-    NodeDescReq, NodeDescRsp, NodeDescriptor, NwkAddrReq, NwkAddrRsp, PowerDescReq, PowerDescRsp,
-    PowerDescriptor, ServerMask, SimpleDescReq, SimpleDescRsp, SimpleDescriptor, ZdpStatus,
+    FREQUENCY_BAND_2400_MHZ, IeeeAddrReq, IeeeAddrRsp, LogicalType, MAX_DESCRIPTOR_SIZE,
+    MatchDescReq, MatchDescRsp, NodeDescReq, NodeDescRsp, NodeDescriptor, NwkAddrReq, NwkAddrRsp,
+    PowerDescReq, PowerDescRsp, PowerDescriptor, ServerMask, SimpleDescReq, SimpleDescRsp,
+    SimpleDescriptor, ZdpStatus,
 };
 use crate::nwk::NwkDeviceType;
 use crate::nwk::commands::{
@@ -76,6 +77,13 @@ impl Descriptors {
 
     /// Register an endpoint, replacing an earlier descriptor for the same endpoint.
     pub fn add_endpoint(&mut self, descriptor: SimpleDescriptor) {
+        assert!(
+            descriptor.length() <= MAX_DESCRIPTOR_SIZE,
+            "the descriptor of endpoint {} takes {} bytes, more than {MAX_DESCRIPTOR_SIZE}",
+            descriptor.endpoint,
+            descriptor.length()
+        );
+
         match self
             .endpoints
             .binary_search_by_key(&descriptor.endpoint, |existing| existing.endpoint)
@@ -110,6 +118,25 @@ impl Descriptors {
             .map_or(DEFAULT_MANUFACTURER_CODE, |entry| entry.code)
     }
 
+    /// Spec 2.3.2.3.6: our MAC capability flags, also announced in our Device_annce.
+    pub const fn mac_capability(&self) -> NwkRejoinCapabilityInformation {
+        NwkRejoinCapabilityInformation {
+            alternate_pan_coordinator: false,
+            device_type: match self.role {
+                NwkDeviceType::EndDevice => NwkRejoinCapabilityInformationDeviceType::EndDevice,
+                NwkDeviceType::Coordinator | NwkDeviceType::Router => {
+                    NwkRejoinCapabilityInformationDeviceType::Router
+                }
+            },
+            power_source: NwkRejoinCapabilityInformationPowerSource::MainsPowered,
+            receiver_on_when_idle: true,
+            reserved1: 0,
+            reserved2: 0,
+            security_capability: false,
+            allocate_address: true,
+        }
+    }
+
     /// Spec 2.3.2.3: our node descriptor. The buffer sizes describe no APS
     /// fragmentation.
     pub fn node_descriptor(&self, manufacturer_code: u16) -> NodeDescriptor {
@@ -123,21 +150,7 @@ impl Descriptors {
             user_descriptor_available: false,
             aps_flags: 0,
             frequency_band: FREQUENCY_BAND_2400_MHZ,
-            mac_capability_flags: NwkRejoinCapabilityInformation {
-                alternate_pan_coordinator: false,
-                device_type: match self.role {
-                    NwkDeviceType::EndDevice => NwkRejoinCapabilityInformationDeviceType::EndDevice,
-                    NwkDeviceType::Coordinator | NwkDeviceType::Router => {
-                        NwkRejoinCapabilityInformationDeviceType::Router
-                    }
-                },
-                power_source: NwkRejoinCapabilityInformationPowerSource::MainsPowered,
-                receiver_on_when_idle: true,
-                reserved1: 0,
-                reserved2: 0,
-                security_capability: false,
-                allocate_address: true,
-            },
+            mac_capability_flags: self.mac_capability(),
             manufacturer_code,
             maximum_buffer_size: 82,
             maximum_incoming_transfer_size: 128,
@@ -367,7 +380,8 @@ impl Descriptors {
             Some(descriptor) => SimpleDescRsp {
                 status: ZdpStatus::Success,
                 nwk_addr_of_interest: nwk,
-                length: descriptor.length(),
+                length: u8::try_from(descriptor.length())
+                    .expect("a registered descriptor is within the size limit"),
                 simple_descriptor: Some(descriptor.clone()),
             },
             None => failure(ZdpStatus::NotActive),

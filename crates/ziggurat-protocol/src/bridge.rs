@@ -20,7 +20,7 @@ use ziggurat_zigbee::nwk::frame::NwkSecurityHeaderKeyId;
 use ziggurat_zigbee::nwk::neighbors::{ChildDescriptor, Relationship};
 use ziggurat_zigbee::nwk::routing;
 use ziggurat_zigbee::zdp::descriptors::ManufacturerCode;
-use ziggurat_zigbee::zdp::SimpleDescriptor;
+use ziggurat_zigbee::zdp::{SimpleDescriptor, MAX_DESCRIPTOR_SIZE};
 
 use crate::send_tracker::{ConfirmKind, SendTracker};
 
@@ -259,6 +259,24 @@ pub fn add_endpoint<P: RadioPhy, R: Runtime>(
         return Err(Status::InvalidRequest.into());
     }
 
+    let descriptor = SimpleDescriptor {
+        endpoint: payload.endpoint,
+        profile_id: payload.profile_id,
+        device_id: payload.device_id,
+        device_version: payload.device_version,
+        input_clusters: payload.input_clusters,
+        output_clusters: payload.output_clusters,
+    };
+
+    if descriptor.length() > MAX_DESCRIPTOR_SIZE {
+        tracing::warn!(
+            "Rejecting endpoint {}: its descriptor takes {} bytes, more than {MAX_DESCRIPTOR_SIZE}",
+            payload.endpoint,
+            descriptor.length()
+        );
+        return Err(Status::InvalidRequest.into());
+    }
+
     let mut core = stack.state.core.lock();
 
     // The stack serves this endpoint itself, and describes it from what it serves
@@ -270,14 +288,7 @@ pub fn add_endpoint<P: RadioPhy, R: Runtime>(
         return Err(Status::InvalidRequest.into());
     }
 
-    core.descriptors.add_endpoint(SimpleDescriptor {
-        endpoint: payload.endpoint,
-        profile_id: payload.profile_id,
-        device_id: payload.device_id,
-        device_version: payload.device_version,
-        input_clusters: payload.input_clusters,
-        output_clusters: payload.output_clusters,
-    });
+    core.descriptors.add_endpoint(descriptor);
     Ok(())
 }
 

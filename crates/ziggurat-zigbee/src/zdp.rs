@@ -360,11 +360,14 @@ pub struct SimpleDescriptor {
     pub output_clusters: Vec<u16>,
 }
 
+/// `apscMaxDescriptorSize`: the most bytes a simple descriptor may take (spec 2.2.7.1).
+pub const MAX_DESCRIPTOR_SIZE: usize = 64;
+
 impl SimpleDescriptor {
     /// The serialized length in bytes: the fixed fields, two count bytes, and two
     /// bytes per cluster.
-    pub const fn length(&self) -> u8 {
-        (8 + 2 * (self.input_clusters.len() + self.output_clusters.len())) as u8
+    pub const fn length(&self) -> usize {
+        8 + 2 * (self.input_clusters.len() + self.output_clusters.len())
     }
 }
 
