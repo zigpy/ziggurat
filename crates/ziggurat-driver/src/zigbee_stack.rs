@@ -436,6 +436,10 @@ pub struct ZigbeeCore {
     /// The local endpoints and manufacturer codes, read by ZDP discovery requests.
     pub descriptors: Descriptors,
 
+    /// The application endpoints the stack serves itself, on a router. None on the
+    /// coordinator, where the client answers ZCL.
+    pub application: Application,
+
     /// Deadline until which the coordinator advertises `association_permit` in its
     /// beacon and accepts direct MAC associations. A deadline rather than a flag lets
     /// renewals extend the window. `None` or past means direct joins are denied.
@@ -480,10 +484,6 @@ pub struct State {
     /// the receipt time; an inbound data frame matching a live entry is a retransmission
     /// to be acknowledged but not delivered to the application a second time.
     pub aps_duplicates: Mutex<FlatMap<(Nwk, u8), CoreInstant>>,
-
-    /// The application endpoints the stack serves itself, on a router. Outside the
-    /// core lock: replies are written from it while they are sent.
-    pub application: Mutex<Application>,
 
     // We intentionally violate the spec with these options
     //
@@ -532,7 +532,13 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(config: &NetworkConfig, aps_counter: u8) -> Self {
+    pub fn new(config: &NetworkConfig, application: Application, aps_counter: u8) -> Self {
+        let mut descriptors =
+            Descriptors::new(config.network_address, config.ieee_address, config.role);
+        for descriptor in application.simple_descriptors() {
+            descriptors.add_endpoint(descriptor);
+        }
+
         assert!(
             config.depth <= MAX_DEPTH,
             "depth {} is deeper than nwkcMaxDepth",
@@ -577,17 +583,13 @@ impl State {
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
-                descriptors: Descriptors::new(
-                    config.network_address,
-                    config.ieee_address,
-                    config.role,
-                ),
+                descriptors,
+                application,
                 permitting_joins_until: None,
                 trust_center_joins_until: None,
                 beacon_spam_until: None,
             }),
             aps_duplicates: Mutex::new(FlatMap::new()),
-            application: Mutex::new(Application::default()),
 
             hack_ignore_broadcast_startup_wait_period: true,
             hack_disable_tx: false,
@@ -895,9 +897,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         R::timeout(deadline.saturating_duration_since(self.core_now()), future).await
     }
 
+    /// `application` holds the endpoints the stack serves itself, on a router. The
+    /// coordinator passes an empty one: the client answers ZCL there.
     pub fn new(
         radio: Arc<P>,
         config: NetworkConfig,
+        application: Application,
         tunables: Tunables,
         spawner: R::Spawner,
     ) -> Arc<Self> {
@@ -909,7 +914,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Arc::new_cyclic(|weak_self| Self {
             self_weak: weak_self.clone(),
             start_time: R::now(),
-            state: State::new(&config, crate::rng::random_u8::<R>()),
+            state: State::new(&config, application, crate::rng::random_u8::<R>()),
             config,
             tunables,
             radio,

@@ -26,6 +26,7 @@ use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_phy::{RadioConfig, RadioPhy, Receiver};
 use ziggurat_phy_spinel::SpinelPhy;
 use ziggurat_protocol::{self as proto};
+use ziggurat_zigbee::zcl::application::Application;
 
 use reconnect::{Outage, ReconnectPolicy};
 
@@ -714,9 +715,11 @@ impl ZigguratServer {
         let phy = self.phy().await.map_err(radio_error)?;
 
         let aps_frame_counter = payload.state.aps_frame_counter;
+        // The client answers ZCL for the coordinator: the stack serves no endpoints
         let stack = ZigbeeStack::new(
             phy,
             proto::network_config(&payload),
+            Application::default(),
             Tunables::default(),
             TokioSpawner::default(),
         );

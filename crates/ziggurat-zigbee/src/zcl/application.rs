@@ -1,35 +1,25 @@
 //! The application endpoints a router serves itself, and the ZCL reception rules.
 //!
-//! ZCL 2.3.2: which endpoints a frame reaches, which commands they answer, and when a
-//! Default Response goes back. On the coordinator the client answers ZCL, and the stack
-//! serves no endpoints.
+//! ZCL 2.3.2: which endpoints a frame reaches, how each carries out the command, and
+//! what goes back. On the coordinator the client answers ZCL, and the stack serves no
+//! endpoints.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::fmt::Debug;
-use ziggurat_ieee_802154::{TooLong, write_frame};
+use ziggurat_ieee_802154::TooLong;
 
-use super::foundation::{DefaultResponse, GlobalCommandId, ReadAttributeStatusRecord, Status};
+use super::cluster::{Cluster, Outcome};
+use super::foundation::{
+    DefaultResponse, GlobalCommandId, ReadAttributesResponse, Status, WriteAttributesResponse,
+};
 use super::frame::{Direction, FrameType, ZclHeader};
-use super::types::AttributeValue;
+use crate::Instant;
 use crate::aps::asdu::AsduWriter;
-use crate::aps::frame::{ApsDataFrame, ApsDeliveryMode, MAX_ASDU_SIZE};
+use crate::aps::frame::{ApsDataFrame, ApsDeliveryMode};
 use crate::zdp::SimpleDescriptor;
 
 /// ZCL 2.3.2.1: a frame to this endpoint reaches every endpoint with the cluster.
 pub const BROADCAST_ENDPOINT: u8 = 0xFF;
-
-/// ZCL 2.3.4.5.1: the global attribute every cluster has.
-pub const CLUSTER_REVISION_ATTRIBUTE_ID: u16 = 0xFFFD;
-
-/// The server side of a cluster.
-pub trait ClusterServer: Debug + Send {
-    fn cluster_id(&self) -> u16;
-
-    /// The value of an attribute, or `None` if the server lacks it. Every server has
-    /// ClusterRevision.
-    fn read(&self, attribute_id: u16) -> Option<AttributeValue<'_>>;
-}
 
 /// One application endpoint, with the server side of its clusters. Its client clusters
 /// only appear in its simple descriptor.
@@ -39,7 +29,7 @@ pub struct Endpoint {
     pub profile_id: u16,
     pub device_id: u16,
     pub device_version: u8,
-    pub servers: Vec<Box<dyn ClusterServer>>,
+    pub servers: Vec<Box<dyn Cluster>>,
     pub client_clusters: Vec<u16>,
 }
 
@@ -51,64 +41,60 @@ impl Endpoint {
             profile_id: self.profile_id,
             device_id: self.device_id,
             device_version: self.device_version,
-            input_clusters: self
-                .servers
-                .iter()
-                .map(|server| server.cluster_id())
-                .collect(),
+            input_clusters: self.servers.iter().map(|server| server.id()).collect(),
             output_clusters: self.client_clusters.clone(),
         }
     }
 
-    fn server(&self, cluster_id: u16) -> Option<&dyn ClusterServer> {
+    fn server(&mut self, cluster_id: u16) -> Option<&mut (dyn Cluster + 'static)> {
         self.servers
-            .iter()
-            .find(|server| server.cluster_id() == cluster_id)
-            .map(|server| &**server)
+            .iter_mut()
+            .find(|server| server.id() == cluster_id)
+            .map(|server| &mut **server)
     }
 
     fn has_cluster(&self, cluster_id: u16) -> bool {
-        self.server(cluster_id).is_some() || self.client_clusters.contains(&cluster_id)
+        self.servers.iter().any(|server| server.id() == cluster_id)
+            || self.client_clusters.contains(&cluster_id)
     }
 
-    /// Answer one command. We answer Read Attributes on the server side of a cluster,
-    /// and refuse every other command.
-    fn receive<'a>(
-        &'a self,
+    /// Carry out one command on this endpoint.
+    fn receive(
+        &mut self,
         header: &ZclHeader,
-        payload: &'a [u8],
+        payload: &[u8],
         cluster_id: u16,
-        unicast: bool,
-    ) -> Option<Response<'a>> {
-        // ZCL 2.5.12.2: a Default Response is never answered, whatever it carries
+        now: Instant,
+    ) -> Outcome {
+        // ZCL 2.5.12.2: a Default Response is never answered, even to a cluster the
+        // endpoint lacks
         if header.frame_type == FrameType::Global
             && header.command_id == GlobalCommandId::DefaultResponse as u8
         {
-            return None;
+            return Outcome::Silent;
         }
 
-        let status = if !self.has_cluster(cluster_id) {
-            Status::UnsupportedCluster
-        } else if let Some(server) = self.server(cluster_id)
-            && header.frame_type == FrameType::Global
-            && header.command_id == GlobalCommandId::ReadAttributes as u8
-            && header.direction == Direction::ClientToServer
-            && header.manufacturer_code.is_none()
-        {
-            return Some(Response::ReadAttributes {
-                server,
-                attribute_ids: payload,
-            });
-        } else {
-            Status::UnsupCommand
+        if !self.has_cluster(cluster_id) {
+            return Outcome::Status(Status::UnsupportedCluster);
+        }
+
+        // We serve no client side
+        if header.direction == Direction::ServerToClient {
+            return Outcome::Status(Status::UnsupCommand);
+        }
+
+        let Some(server) = self.server(cluster_id) else {
+            return Outcome::Status(Status::UnsupCommand);
         };
 
-        // ZCL 2.5.12.2: a command that failed draws a Default Response, whatever the
-        // sender asked for, unless it was sent to many devices
-        unicast.then_some(Response::Default(DefaultResponse {
-            command_id: header.command_id,
-            status,
-        }))
+        match header.frame_type {
+            // We implement no manufacturer specific general commands
+            FrameType::Global if header.manufacturer_code.is_some() => {
+                Outcome::Status(Status::UnsupCommand)
+            }
+            FrameType::Global => server.general_command(header.command_id, payload, now),
+            FrameType::ClusterSpecific => server.command(header, payload, now),
+        }
     }
 }
 
@@ -120,30 +106,41 @@ pub struct Application {
 }
 
 impl Application {
-    /// Add an endpoint. Endpoints are set up once, so adding one twice is a bug.
-    pub fn add(&mut self, endpoint: Endpoint) {
-        assert!(
-            (1..=240).contains(&endpoint.endpoint),
-            "endpoint {} is not an application endpoint",
-            endpoint.endpoint
-        );
-
-        match self
-            .endpoints
-            .binary_search_by_key(&endpoint.endpoint, |existing| existing.endpoint)
-        {
-            Ok(_) => panic!("endpoint {} is already served", endpoint.endpoint),
-            Err(index) => self.endpoints.insert(index, endpoint),
+    pub fn new(mut endpoints: Vec<Endpoint>) -> Self {
+        for endpoint in &endpoints {
+            assert!(
+                (1..=240).contains(&endpoint.endpoint),
+                "endpoint {} is not an application endpoint",
+                endpoint.endpoint
+            );
         }
+
+        endpoints.sort_by_key(|endpoint| endpoint.endpoint);
+
+        for pair in endpoints.windows(2) {
+            assert!(
+                pair[0].endpoint != pair[1].endpoint,
+                "endpoint {} is served twice",
+                pair[0].endpoint
+            );
+        }
+
+        Self { endpoints }
     }
 
-    /// ZCL 2.3.2: the replies to a received frame, one per endpoint that answers.
-    /// `broadcast` is whether the NWK frame was broadcast.
-    pub fn receive<'a>(
-        &'a self,
-        aps: &'a ApsDataFrame,
-        broadcast: bool,
-    ) -> impl Iterator<Item = Reply<'a>> + 'a {
+    /// The descriptors of the endpoints, for ZDP requests to read.
+    pub fn simple_descriptors(&self) -> impl Iterator<Item = SimpleDescriptor> + '_ {
+        self.endpoints.iter().map(Endpoint::simple_descriptor)
+    }
+
+    /// ZCL 2.3.2: carry out a received frame on the endpoints it reaches, and return
+    /// what goes back. `broadcast` is whether the NWK frame was broadcast.
+    pub fn receive(&mut self, aps: &ApsDataFrame, broadcast: bool, now: Instant) -> Vec<Reply> {
+        // A header we cannot parse has no transaction to answer
+        let Ok((header, payload)) = ZclHeader::parse(&aps.asdu) else {
+            return Vec::new();
+        };
+
         // ZCL 2.3.2.1: the broadcast endpoint reaches only the endpoints with the
         // cluster, and never draws error responses
         let broadcast_endpoint = aps.destination_endpoint == Some(BROADCAST_ENDPOINT);
@@ -151,120 +148,91 @@ impl Application {
             && !broadcast_endpoint
             && aps.frame_control.delivery_mode == ApsDeliveryMode::Unicast;
 
-        // A header we cannot parse has no transaction to answer
-        ZclHeader::parse(&aps.asdu)
-            .ok()
-            .into_iter()
-            .flat_map(move |(header, payload)| {
-                self.endpoints
-                    .iter()
-                    .filter(move |endpoint| {
-                        if broadcast_endpoint {
-                            endpoint.has_cluster(aps.cluster_id)
-                        } else {
-                            aps.destination_endpoint == Some(endpoint.endpoint)
-                        }
-                    })
-                    .filter_map(move |endpoint| {
-                        let response =
-                            endpoint.receive(&header, payload, aps.cluster_id, unicast)?;
-
-                        Some(Reply {
-                            source_endpoint: endpoint.endpoint,
-                            header: header.response(FrameType::Global, response.command_id()),
-                            response,
-                        })
-                    })
+        self.endpoints
+            .iter_mut()
+            .filter(|endpoint| {
+                if broadcast_endpoint {
+                    endpoint.has_cluster(aps.cluster_id)
+                } else {
+                    aps.destination_endpoint == Some(endpoint.endpoint)
+                }
             })
+            .filter_map(|endpoint| {
+                let outcome = endpoint.receive(&header, payload, aps.cluster_id, now);
+                let response = response(outcome, &header, unicast)?;
+
+                Some(Reply {
+                    source_endpoint: endpoint.endpoint,
+                    header: header.response(FrameType::Global, response.command_id() as u8),
+                    response,
+                })
+            })
+            .collect()
+    }
+}
+
+/// ZCL 2.5.12.2: what goes back for an outcome. A command's own response goes back
+/// however the command arrived. A Default Response goes back only for a unicast command,
+/// when no other response does, and only when the sender asked for one or the command
+/// failed.
+fn response(outcome: Outcome, header: &ZclHeader, unicast: bool) -> Option<Response> {
+    match outcome {
+        Outcome::Silent => None,
+        Outcome::Respond(response) => Some(response),
+        Outcome::Status(_) if !unicast => None,
+        Outcome::Status(Status::Success) if header.disable_default_response => None,
+        Outcome::Status(status) => Some(Response::Default(DefaultResponse {
+            command_id: header.command_id,
+            status,
+        })),
+    }
+}
+
+/// A response to a received command.
+#[derive(Debug)]
+pub enum Response {
+    ReadAttributes(ReadAttributesResponse),
+    WriteAttributes(WriteAttributesResponse),
+    Default(DefaultResponse),
+}
+
+impl Response {
+    const fn command_id(&self) -> GlobalCommandId {
+        match self {
+            Self::ReadAttributes(_) => GlobalCommandId::ReadAttributesResponse,
+            Self::WriteAttributes(_) => GlobalCommandId::WriteAttributesResponse,
+            Self::Default(_) => GlobalCommandId::DefaultResponse,
+        }
     }
 }
 
 /// A ZCL frame that goes back to the sender of a received one, from `source_endpoint`.
 #[derive(Debug)]
-pub struct Reply<'a> {
+pub struct Reply {
     pub source_endpoint: u8,
     pub header: ZclHeader,
-    pub response: Response<'a>,
+    pub response: Response,
 }
 
-#[derive(Debug)]
-pub enum Response<'a> {
-    /// ZCL 2.5.2: the attributes are read as the response is written. Each identifier
-    /// takes two bytes. A trailing odd byte is ignored like any appended octets (ZCL
-    /// 2.3.2).
-    ReadAttributes {
-        server: &'a dyn ClusterServer,
-        attribute_ids: &'a [u8],
-    },
-    Default(DefaultResponse),
-}
-
-impl Response<'_> {
-    const fn command_id(&self) -> u8 {
-        match self {
-            Self::ReadAttributes { .. } => GlobalCommandId::ReadAttributesResponse as u8,
-            Self::Default(_) => GlobalCommandId::DefaultResponse as u8,
-        }
-    }
-}
-
-impl Reply<'_> {
+impl Reply {
     pub fn serialize(&self, asdu: &mut AsduWriter) -> Result<(), TooLong> {
         self.header.serialize(asdu.writer())?;
 
         match &self.response {
-            Response::ReadAttributes {
-                server,
-                attribute_ids,
-            } => {
-                write_read_records(*server, attribute_ids, asdu);
+            Response::ReadAttributes(response) => {
+                response.serialize(asdu);
                 Ok(())
             }
+            Response::WriteAttributes(response) => response.serialize(asdu.writer()),
             Response::Default(response) => asdu.writer().bits(response),
         }
     }
 }
 
-/// ZCL 2.5.1.3: a status record for each requested attribute, within the fill limit. A
-/// record that does not fit is replaced by an INSUFFICIENT_SPACE record. When that does
-/// not fit either, the response ends there.
-fn write_read_records(server: &dyn ClusterServer, attribute_ids: &[u8], asdu: &mut AsduWriter) {
-    for &attribute_id in attribute_ids.as_chunks::<2>().0 {
-        let attribute_id = u16::from_le_bytes(attribute_id);
-
-        let record = ReadAttributeStatusRecord {
-            attribute_id,
-            result: server
-                .read(attribute_id)
-                .ok_or(Status::UnsupportedAttribute),
-        };
-
-        if append_record(asdu, &record) {
-            continue;
-        }
-
-        let record = ReadAttributeStatusRecord {
-            attribute_id,
-            result: Err(Status::InsufficientSpace),
-        };
-
-        if !append_record(asdu, &record) {
-            return;
-        }
-    }
-}
-
-/// Append a whole record within the fill limit, or nothing.
-fn append_record(asdu: &mut AsduWriter, record: &ReadAttributeStatusRecord) -> bool {
-    write_frame::<MAX_ASDU_SIZE>(|writer| record.serialize(writer)).is_ok_and(|bytes| {
-        bytes.len() <= asdu.fill_remaining() && asdu.writer().extend(&bytes).is_ok()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aps::frame::{ApsFrameControl, ApsFrameType, Asdu};
+    use crate::aps::frame::{ApsFrameControl, ApsFrameType, Asdu, MAX_ASDU_SIZE};
     use crate::zcl::clusters::basic::{self, Basic};
     use alloc::vec;
 
@@ -276,16 +244,13 @@ mod tests {
             profile_id: 0x0104,
             device_id: 0x0008,
             device_version: 0,
-            servers: vec![Box::new(Basic {
-                manufacturer_name: "xxxxxxxxxxxxxxxxxxxx",
-                model_identifier: "model",
-            })],
+            servers: vec![Box::new(Basic::new("xxxxxxxxxxxxxxxxxxxx", "model"))],
             client_clusters,
         }
     }
 
     fn receive_within(
-        application: &Application,
+        application: &mut Application,
         destination_endpoint: u8,
         cluster_id: u16,
         unicast: bool,
@@ -311,7 +276,8 @@ mod tests {
         };
 
         application
-            .receive(&aps, !unicast)
+            .receive(&aps, !unicast, Instant::from_micros(0))
+            .into_iter()
             .map(|reply| {
                 let mut buffer = Asdu::new();
                 reply
@@ -323,7 +289,7 @@ mod tests {
     }
 
     fn receive(
-        application: &Application,
+        application: &mut Application,
         destination_endpoint: u8,
         cluster_id: u16,
         unicast: bool,
@@ -341,19 +307,18 @@ mod tests {
 
     #[test]
     fn default_response_only_for_unicast_and_never_beside_another_response() {
-        let mut application = Application::default();
-        application.add(endpoint(1, vec![]));
+        let mut application = Application::new(vec![endpoint(1, vec![])]);
 
         // A cluster the endpoint lacks: UNSUPPORTED_CLUSTER, server to client, no
         // Default Response asked for in return
         let read_on_off = [0x00, 0x10, 0x00, 0x00, 0x00];
         assert_eq!(
-            receive(&application, 1, ON_OFF_CLUSTER_ID, true, &read_on_off),
+            receive(&mut application, 1, ON_OFF_CLUSTER_ID, true, &read_on_off),
             [(1, vec![0x18, 0x10, 0x0B, 0x00, 0xC3])]
         );
         // The same, broadcast: discarded silently
         assert_eq!(
-            receive(&application, 1, ON_OFF_CLUSTER_ID, false, &read_on_off),
+            receive(&mut application, 1, ON_OFF_CLUSTER_ID, false, &read_on_off),
             []
         );
 
@@ -361,7 +326,7 @@ mod tests {
         // Default Response was asked for
         assert_eq!(
             receive(
-                &application,
+                &mut application,
                 1,
                 basic::CLUSTER_ID,
                 true,
@@ -374,7 +339,7 @@ mod tests {
         // Response asked for. ZCLVersion reads 8
         assert_eq!(
             receive(
-                &application,
+                &mut application,
                 1,
                 basic::CLUSTER_ID,
                 true,
@@ -383,10 +348,22 @@ mod tests {
             [(1, vec![0x18, 0x30, 0x01, 0x00, 0x00, 0x00, 0x20, 0x08])]
         );
 
+        // Writing a read-only attribute: READ_ONLY in a Write Attributes Response
+        assert_eq!(
+            receive(
+                &mut application,
+                1,
+                basic::CLUSTER_ID,
+                true,
+                &[0x00, 0x31, 0x02, 0x00, 0x00, 0x20, 0x09]
+            ),
+            [(1, vec![0x18, 0x31, 0x04, 0x88, 0x00, 0x00])]
+        );
+
         // A Default Response is never answered
         assert_eq!(
             receive(
-                &application,
+                &mut application,
                 1,
                 basic::CLUSTER_ID,
                 true,
@@ -398,14 +375,15 @@ mod tests {
 
     #[test]
     fn broadcast_endpoint_reaches_only_endpoints_with_the_cluster() {
-        let mut application = Application::default();
-        application.add(endpoint(1, vec![]));
-        application.add(endpoint(2, vec![ON_OFF_CLUSTER_ID]));
+        let mut application = Application::new(vec![
+            endpoint(2, vec![ON_OFF_CLUSTER_ID]),
+            endpoint(1, vec![]),
+        ]);
 
         // Both serve Basic: both answer a read, though it is not unicast
         let read_basic = [0x10, 0x50, 0x00, 0x00, 0x00];
         let replies = receive(
-            &application,
+            &mut application,
             BROADCAST_ENDPOINT,
             basic::CLUSTER_ID,
             true,
@@ -424,7 +402,7 @@ mod tests {
         let read_on_off = [0x00, 0x60, 0x00, 0x00, 0x00];
         assert_eq!(
             receive(
-                &application,
+                &mut application,
                 BROADCAST_ENDPOINT,
                 ON_OFF_CLUSTER_ID,
                 true,
@@ -436,14 +414,13 @@ mod tests {
 
     #[test]
     fn read_attributes_falls_back_to_insufficient_space_then_stops() {
-        let mut application = Application::default();
-        application.add(endpoint(1, vec![]));
+        let mut application = Application::new(vec![endpoint(1, vec![])]);
 
         // ZCLVersion, the 20-byte manufacturer name, the model
         let read = [0x00, 0x70, 0x00, 0x00, 0x00, 0x04, 0x00, 0x05, 0x00];
 
         assert_eq!(
-            receive_within(&application, 1, basic::CLUSTER_ID, true, &read, 13),
+            receive_within(&mut application, 1, basic::CLUSTER_ID, true, &read, 13),
             [(
                 1,
                 vec![

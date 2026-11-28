@@ -1,11 +1,15 @@
-//! The ZCL global commands (ZCL 2.5) we answer: reading attributes, and the Default
-//! Response.
+//! The ZCL global commands (ZCL 2.5) we answer: reading and writing attributes, and
+//! the Default Response.
 
 use abstract_bits::abstract_bits;
+use alloc::vec::Vec;
 use num_enum::TryFromPrimitive;
-use ziggurat_ieee_802154::{FrameWriter, TooLong};
+use ziggurat_ieee_802154::{FrameWriter, TooLong, write_frame};
 
-use super::types::AttributeValue;
+use super::types::{AttributeValue, DataType};
+use crate::ParseError;
+use crate::aps::asdu::AsduWriter;
+use crate::aps::frame::MAX_ASDU_SIZE;
 
 /// ZCL Table 2-3: global command identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromPrimitive)]
@@ -59,15 +63,35 @@ pub enum Status {
     UnsupportedCluster = 0xC3,
 }
 
+/// ZCL 2.5.1: the attribute identifiers to read. Each takes two bytes; a trailing
+/// odd byte is ignored like any appended octets (ZCL 2.3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadAttributes {
+    pub attribute_ids: Vec<u16>,
+}
+
+impl ReadAttributes {
+    pub fn parse(payload: &[u8]) -> Self {
+        Self {
+            attribute_ids: payload
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&id| u16::from_le_bytes(id))
+                .collect(),
+        }
+    }
+}
+
 /// ZCL 2.5.2.1: one read attribute status record. The data type and value follow
 /// only on success.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadAttributeStatusRecord<'a> {
+pub struct ReadAttributeStatusRecord {
     pub attribute_id: u16,
-    pub result: Result<AttributeValue<'a>, Status>,
+    pub result: Result<AttributeValue, Status>,
 }
 
-impl ReadAttributeStatusRecord<'_> {
+impl ReadAttributeStatusRecord {
     pub fn serialize(&self, writer: &mut FrameWriter) -> Result<(), TooLong> {
         writer.extend(&self.attribute_id.to_le_bytes())?;
 
@@ -79,6 +103,109 @@ impl ReadAttributeStatusRecord<'_> {
             }
             Err(status) => writer.bits(status),
         }
+    }
+}
+
+/// ZCL 2.5.2: one status record per requested attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadAttributesResponse {
+    pub records: Vec<ReadAttributeStatusRecord>,
+}
+
+impl ReadAttributesResponse {
+    /// ZCL 2.5.1.3: the records that fit the fill limit. A record that does not fit is
+    /// replaced by an INSUFFICIENT_SPACE record. When that does not fit either, the
+    /// response ends there.
+    pub fn serialize(&self, asdu: &mut AsduWriter) {
+        for record in &self.records {
+            if append_record(asdu, record) {
+                continue;
+            }
+
+            let record = ReadAttributeStatusRecord {
+                attribute_id: record.attribute_id,
+                result: Err(Status::InsufficientSpace),
+            };
+
+            if !append_record(asdu, &record) {
+                return;
+            }
+        }
+    }
+}
+
+/// Append a whole record within the fill limit, or nothing.
+fn append_record(asdu: &mut AsduWriter, record: &ReadAttributeStatusRecord) -> bool {
+    write_frame::<MAX_ASDU_SIZE>(|writer| record.serialize(writer)).is_ok_and(|bytes| {
+        bytes.len() <= asdu.fill_remaining() && asdu.writer().extend(&bytes).is_ok()
+    })
+}
+
+/// ZCL 2.5.3: one write attribute record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteAttributeRecord {
+    pub attribute_id: u16,
+    pub value: AttributeValue,
+}
+
+/// ZCL 2.5.3: the records of a Write Attributes command.
+///
+/// A record of a data type we cannot parse makes the rest of the frame unreadable, so
+/// the whole command fails to parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteAttributes {
+    pub records: Vec<WriteAttributeRecord>,
+}
+
+impl WriteAttributes {
+    pub fn parse(mut payload: &[u8]) -> Result<Self, ParseError> {
+        let mut records = Vec::new();
+
+        while let Some(([id_low, id_high, data_type], rest)) = payload.split_first_chunk::<3>() {
+            let data_type =
+                DataType::try_from(*data_type).map_err(|_| ParseError::InvalidDiscriminant {
+                    ty: "DataType",
+                    got: *data_type,
+                })?;
+            let (value, rest) = AttributeValue::parse(data_type, rest)?;
+
+            records.push(WriteAttributeRecord {
+                attribute_id: u16::from_le_bytes([*id_low, *id_high]),
+                value,
+            });
+            payload = rest;
+        }
+
+        Ok(Self { records })
+    }
+}
+
+/// ZCL 2.5.5.1: one write attribute status record.
+#[abstract_bits]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteAttributeStatusRecord {
+    pub status: Status,
+    pub attribute_id: u16,
+}
+
+/// ZCL 2.5.5: the failed writes. When every write succeeded the response carries a
+/// single SUCCESS status without an attribute identifier (ZCL 2.5.3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteAttributesResponse {
+    pub failures: Vec<WriteAttributeStatusRecord>,
+}
+
+impl WriteAttributesResponse {
+    pub fn serialize(&self, writer: &mut FrameWriter) -> Result<(), TooLong> {
+        if self.failures.is_empty() {
+            return writer.bits(&Status::Success);
+        }
+
+        for record in &self.failures {
+            writer.bits(record)?;
+        }
+
+        Ok(())
     }
 }
 
