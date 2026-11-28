@@ -202,7 +202,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let fits = |start: usize, end: usize| {
             let mut frame = build_frame(start, end);
             frame.aux_header = Some(aux_header.clone());
-            frame.fits_secured()
+            frame.fits()
         };
         let mut start = 0;
 

@@ -2,12 +2,15 @@ use crate::flat_map::FlatMap;
 
 use subtle::ConstantTimeEq;
 use ziggurat_ieee_802154::types::{Eui64, Key};
+use ziggurat_ieee_802154::{MAX_PHY_PACKET_SIZE, write_frame};
 
 use crate::aps::frame::{
     ApsAckFrame, ApsAuxHeader, ApsCommandFrame, ApsDataFrame, EncryptedApsAckFrame,
     EncryptedApsCommandFrame, EncryptedApsDataFrame, SecuredApsFrame,
 };
-use crate::crypto::{ezsp_tclk, key_load_key, key_transport_key, verify_key_hash, zstack_tclk};
+use crate::crypto::{
+    MIC_LENGTH, ezsp_tclk, key_load_key, key_transport_key, verify_key_hash, zstack_tclk,
+};
 use crate::nwk::frame::{NwkSecurityHeaderControlField, NwkSecurityHeaderKeyId, NwkSecurityLevel};
 
 #[cfg(test)]
@@ -504,6 +507,11 @@ impl ApsSecurity {
 
     /// The auxiliary header for the next outgoing link-key-secured frame.
     const fn next_aux_header(&mut self, key_id: NwkSecurityHeaderKeyId) -> ApsAuxHeader {
+        let frame_counter = self.next_outgoing_frame_counter();
+        self.aux_header(key_id, frame_counter)
+    }
+
+    const fn aux_header(&self, key_id: NwkSecurityHeaderKeyId, frame_counter: u32) -> ApsAuxHeader {
         ApsAuxHeader {
             security_control: NwkSecurityHeaderControlField {
                 // The real security level is fixed network-wide and transmitted as 0
@@ -512,10 +520,22 @@ impl ApsSecurity {
                 extended_nonce: true,
                 require_verified_frame_counter: false,
             },
-            frame_counter: self.next_outgoing_frame_counter(),
+            frame_counter,
             extended_source: Some(self.local_eui64),
             key_sequence_number: None,
         }
+    }
+
+    /// The bytes that link key security adds to a data frame we send: the auxiliary
+    /// header and the MIC.
+    pub fn data_overhead(&self) -> usize {
+        let aux_header = write_frame::<MAX_PHY_PACKET_SIZE>(|writer| {
+            self.aux_header(NwkSecurityHeaderKeyId::DataKey, 0)
+                .serialize(writer)
+        })
+        .expect("an auxiliary header fits in a frame");
+
+        aux_header.len() + MIC_LENGTH
     }
 
     /// Try the keys an inbound APS frame from a device may be secured with: the network

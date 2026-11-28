@@ -276,12 +276,16 @@ fn route(
             })
         };
 
+        // A source route the frame cannot carry is skipped for the routing table. The
+        // payload was built when the frame was queued, and the route must fit it
         match routing.route_to(destination, policy.max_source_route, first_hop_usable) {
             Some(Route::NextHop(next_hop)) => {
                 return NextHop::Resolved(next_hop);
             }
-            Some(Route::SourceRouted(relays)) => return apply_source_route(frame, relays),
-            None => {}
+            Some(Route::SourceRouted(relays)) if can_carry(frame, &relays) => {
+                return apply_source_route(frame, relays);
+            }
+            Some(Route::SourceRouted(_)) | None => {}
         }
     }
 
@@ -305,7 +309,13 @@ fn route(
     }
 
     // No usable route. A host hint stands in for discovery rather than triggering it.
-    if let RouteDirective::Hint(route) = directive {
+    // A hinted source route the frame cannot carry is ignored
+    if let RouteDirective::Hint(route) = directive
+        && match route {
+            HostRoute::NextHop(_) => true,
+            HostRoute::SourceRoute(relays) => can_carry(frame, relays),
+        }
+    {
         return apply_host_route(frame, route);
     }
 
@@ -325,6 +335,35 @@ fn apply_host_route(frame: &mut NwkFrame, route: &HostRoute) -> NextHop {
         HostRoute::NextHop(next_hop) => NextHop::Resolved(*next_hop),
         HostRoute::SourceRoute(relays) => apply_source_route(frame, relays.clone()),
     }
+}
+
+/// Whether `frame` still fits once it carries a source route through `relays`: the
+/// relay count, the relay index, and two bytes per relay.
+fn can_carry(frame: &NwkFrame, relays: &[Nwk]) -> bool {
+    frame
+        .spare_room()
+        .is_some_and(|spare| 2 + 2 * relays.len() <= spare)
+}
+
+/// The frame as it would leave if sent now, with the source route it would carry. It
+/// sizes the payload of a frame being built. The routing tables are not changed.
+pub fn planned(
+    routing: &Routing,
+    neighbors: &Neighbors,
+    frame: &NwkFrame,
+    policy: Policy,
+    now: Instant,
+) -> NwkFrame {
+    let mut frame = frame.clone();
+    route(
+        routing,
+        neighbors,
+        &mut frame,
+        &RouteDirective::StackDecides,
+        policy,
+        now,
+    );
+    frame
 }
 
 /// Rewrite `frame` to carry a source route.

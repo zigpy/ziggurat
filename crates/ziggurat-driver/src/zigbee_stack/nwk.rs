@@ -408,6 +408,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             nwk_frame.nwk_header.destination
         );
 
+        // Each attempt gets a fresh auxiliary header, of this same length. It goes on now
+        // so the frame is measured as it is sent
+        if security == NwkSecurityMode::NetworkKey {
+            nwk_frame.aux_header = Some(self.outgoing_aux_header(0));
+        }
+
+        // A frame that does not fit with no source route cannot be sent by any route.
+        // Routing only picks a source route the frame still fits with
+        if !nwk_frame.fits() {
+            return Err(EnqueueError::PayloadTooLong);
+        }
+
         let destination = nwk_frame.nwk_header.destination;
         let now = self.core_now();
 
@@ -932,7 +944,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     // Spec 3.6.4.5.5: with no room left in the frame for our address, the
                     // route record is discarded. How long a source route the concentrator
                     // will use is its own limit, not ours
-                    if !nwk_frame.fits_secured() {
+                    if !nwk_frame.fits() {
                         tracing::warn!("Dropping transiting route record: the frame is full");
                         return;
                     }
