@@ -450,19 +450,22 @@ fn address_tail(
         return None;
     }
 
-    let page = if is_local {
-        neighbors
-            .end_device_child_addresses()
-            .into_iter()
-            .skip(usize::from(start_index))
-            .collect()
+    let children = if is_local {
+        neighbors.end_device_child_addresses()
     } else {
         Vec::new()
     };
 
-    Some(AssociatedDevices {
-        start_index,
-        nwk_addr_assoc_dev_list: page,
+    Some(if children.is_empty() {
+        AssociatedDevices::Empty
+    } else {
+        AssociatedDevices::Page {
+            start_index,
+            nwk_addr_assoc_dev_list: children
+                .into_iter()
+                .skip(usize::from(start_index))
+                .collect(),
+        }
     })
 }
 

@@ -105,15 +105,59 @@ impl ZdpCommand for IeeeAddrReq {
     const CLUSTER_ID: ZdpClusterId = ZdpClusterId::IeeeAddrReq;
 }
 
-/// The tail of an extended address response: a page of the network addresses of the
-/// responder's end device children.
-#[abstract_bits]
+/// The tail of an extended address response: the network addresses of the responder's
+/// end device children (spec Table 2-117).
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct AssociatedDevices {
-    num_assoc_dev: u8,
-    pub start_index: u8,
-    #[abstract_bits(length_from = num_assoc_dev)]
-    pub nwk_addr_assoc_dev_list: Vec<Nwk>,
+pub enum AssociatedDevices {
+    /// The responder has none. Only a count of zero is sent, with no start index.
+    Empty,
+    /// The addresses from `start_index` on.
+    Page {
+        start_index: u8,
+        nwk_addr_assoc_dev_list: Vec<Nwk>,
+    },
+}
+
+impl AbstractBits for AssociatedDevices {
+    const MIN_BITS: usize = u8::MIN_BITS;
+    const MAX_BITS: usize = 2 * u8::MAX_BITS + u8::MAX as usize * Nwk::MAX_BITS;
+
+    fn write_abstract_bits(&self, writer: &mut BitWriter) -> Result<(), ToBytesError> {
+        match self {
+            Self::Empty => 0u8.write_abstract_bits(writer),
+            Self::Page {
+                start_index,
+                nwk_addr_assoc_dev_list,
+            } => {
+                u8::try_from(nwk_addr_assoc_dev_list.len())
+                    .expect("a page holds at most 255 addresses")
+                    .write_abstract_bits(writer)?;
+                start_index.write_abstract_bits(writer)?;
+                for nwk in nwk_addr_assoc_dev_list {
+                    nwk.write_abstract_bits(writer)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read_abstract_bits(reader: &mut BitReader) -> Result<Self, FromBytesError> {
+        let count = u8::read_abstract_bits(reader)?;
+
+        if count == 0 && reader.remaining_bits() == 0 {
+            return Ok(Self::Empty);
+        }
+
+        let start_index = u8::read_abstract_bits(reader)?;
+        let nwk_addr_assoc_dev_list = (0..count)
+            .map(|_| Nwk::read_abstract_bits(reader))
+            .collect::<Result<_, _>>()?;
+
+        Ok(Self::Page {
+            start_index,
+            nwk_addr_assoc_dev_list,
+        })
+    }
 }
 
 /// The two address responses share one layout. The associated devices are present
@@ -169,13 +213,15 @@ macro_rules! address_response {
 
             /// The associated devices are a page: as many as fit the fill limit.
             fn serialize(mut self, tsn: u8, asdu: &mut AsduWriter) -> Result<(), TooLong> {
-                if self.associated_devices.is_some() {
+                if let Some(AssociatedDevices::Page { .. }) = self.associated_devices {
                     fill_page(&mut self, tsn, asdu, |response| {
-                        &mut response
-                            .associated_devices
-                            .as_mut()
-                            .expect("checked above")
-                            .nwk_addr_assoc_dev_list
+                        match &mut response.associated_devices {
+                            Some(AssociatedDevices::Page {
+                                nwk_addr_assoc_dev_list,
+                                ..
+                            }) => nwk_addr_assoc_dev_list,
+                            _ => unreachable!("checked above"),
+                        }
                     });
                 }
 
