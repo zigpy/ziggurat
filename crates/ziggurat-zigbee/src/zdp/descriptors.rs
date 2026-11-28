@@ -31,10 +31,6 @@ pub const DEFAULT_MANUFACTURER_CODE: u16 = 0x134B;
 /// trust center link key exchange (BDB 9.3).
 const STACK_COMPLIANCE_REVISION: u8 = 22;
 
-/// End device child addresses per extended address response, keeping the ASDU within
-/// the NWK payload budget.
-const ASSOCIATED_DEVICES_PER_FRAME: usize = 30;
-
 /// Profile ID 0xFFFF in a Match_Desc_req matches every profile (spec 2.4.3.1.7.1).
 const WILDCARD_PROFILE_ID: u16 = 0xFFFF;
 
@@ -427,8 +423,9 @@ impl Descriptors {
     }
 }
 
-/// The associated devices of an address response, if extended: a page of our end
-/// device children's addresses. An end device child has none of its own.
+/// The associated devices of an address response, if extended: our end device
+/// children's addresses from `start_index` on. The response carries as many as fit. An
+/// end device child has none of its own.
 fn address_tail(
     neighbors: &Neighbors,
     request_type: u8,
@@ -444,7 +441,6 @@ fn address_tail(
             .end_device_child_addresses()
             .into_iter()
             .skip(usize::from(start_index))
-            .take(ASSOCIATED_DEVICES_PER_FRAME)
             .collect()
     } else {
         Vec::new()

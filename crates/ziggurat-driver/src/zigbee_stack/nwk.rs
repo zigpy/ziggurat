@@ -408,17 +408,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             nwk_frame.nwk_header.destination
         );
 
-        // Each attempt gets a fresh auxiliary header, of this same length. It goes on now
-        // so the frame is measured as it is sent
-        if security == NwkSecurityMode::NetworkKey {
-            nwk_frame.aux_header = Some(self.outgoing_aux_header(0));
-        }
-
-        // A frame that does not fit with no source route cannot be sent by any route.
-        // Routing only picks a source route the frame still fits with
-        if !nwk_frame.fits() {
-            return Err(EnqueueError::PayloadTooLong);
-        }
+        self.check_fits(&mut nwk_frame, security)?;
 
         let destination = nwk_frame.nwk_header.destination;
         let now = self.core_now();
@@ -526,6 +516,56 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         } else {
             None
         }
+    }
+
+    /// Refuse a frame that does not fit with no source route: no route can send it.
+    /// Routing only picks a source route the frame still fits with.
+    ///
+    /// Each transmission gets a fresh auxiliary header, of the same length. It goes on
+    /// now, so the frame is measured as it is sent.
+    fn check_fits(
+        &self,
+        nwk_frame: &mut NwkFrame,
+        security: NwkSecurityMode,
+    ) -> Result<(), EnqueueError> {
+        if security == NwkSecurityMode::NetworkKey {
+            nwk_frame.aux_header = Some(self.outgoing_aux_header(0));
+        }
+
+        if nwk_frame.fits() {
+            Ok(())
+        } else {
+            Err(EnqueueError::PayloadTooLong)
+        }
+    }
+
+    /// The bytes a secured frame we originate leaves free for more payload. The first
+    /// is the hard limit, with no source route. The second is the fill limit, on the
+    /// route the frame would take now. See [`AsduWriter`].
+    ///
+    /// [`AsduWriter`]: ziggurat_zigbee::aps::asdu::AsduWriter
+    pub(super) fn spare_room(&self, nwk_frame: &NwkFrame) -> (usize, usize) {
+        let mut frame = nwk_frame.clone();
+        frame.aux_header = Some(self.outgoing_aux_header(0));
+
+        let now = self.core_now();
+        let planned = {
+            let core = self.core();
+            next_hop::planned(
+                &core.nib.routing,
+                &core.nib.neighbors,
+                &frame,
+                self.next_hop_policy(&core.nib),
+                now,
+            )
+        };
+
+        (
+            frame.spare_room().expect("the frame is built to fit"),
+            planned
+                .spare_room()
+                .expect("routing picks only a source route the frame fits with"),
+        )
     }
 
     /// The auxiliary header our frames are secured with. Its length does not depend on
@@ -759,6 +799,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             security,
             policy,
         } = send;
+        self.check_fits(&mut nwk_frame, security)?;
+
         // Stack-critical broadcasts always pass; host- and forwarding-class broadcasts
         // yield to the reserves when the bucket is drained.
         let admission = self.broadcast_budget.lock().take(

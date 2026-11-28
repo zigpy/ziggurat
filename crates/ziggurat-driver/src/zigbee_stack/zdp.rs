@@ -1,11 +1,11 @@
 use crate::runtime::Runtime;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
-use ziggurat_ieee_802154::{TooLong, energy_detect_value, write_frame};
+use ziggurat_ieee_802154::{TooLong, energy_detect_value};
 use ziggurat_phy::RadioPhy;
-use ziggurat_zigbee::aps::frame::{ApsDataFrame, ApsDeliveryMode, Asdu};
+use ziggurat_zigbee::aps::asdu::AsduWriter;
+use ziggurat_zigbee::aps::frame::{ApsDataFrame, ApsDeliveryMode, Asdu, MAX_ASDU_SIZE};
 use ziggurat_zigbee::nwk::commands::{
     NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
     NwkRejoinCapabilityInformationPowerSource,
@@ -33,12 +33,9 @@ const ZDP_RESPONSE_BIT: u16 = 0x8000;
 /// EUI64s per Parent_annce frame, keeping the ASDU within the NWK payload budget.
 const PARENT_ANNCE_CHILDREN_PER_FRAME: usize = 8;
 
-/// Neighbor records per Mgmt_Lqi_rsp; the spec caps the count field at 2
-/// (Table 2-101) and clients paginate with the start index.
+/// Neighbor records per Mgmt_Lqi_rsp: the spec caps the count field at 2 (Table
+/// 2-101). Clients page through the table with the start index.
 const MGMT_LQI_DESCRIPTORS_PER_FRAME: usize = 2;
-
-/// Routing records per Mgmt_Rtg_rsp, keeping the ASDU within the NWK payload budget.
-const MGMT_RTG_DESCRIPTORS_PER_FRAME: usize = 10;
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Dispatch the ZDP commands the stack itself consumes: the neighbor table they
@@ -207,7 +204,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
             NwkUpdate::Reject(status) => {
                 if let Err(err) =
-                    self.send_zdp_unicast(source, tsn, &nwk_update::rejection(status), aps_security)
+                    self.send_zdp_unicast(source, tsn, nwk_update::rejection(status), aps_security)
                 {
                     tracing::warn!("Failed to refuse a network update from {source:?}: {err}");
                 }
@@ -261,7 +258,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let total_transmissions = self.core().nib.tx_total;
             let report = nwk_update::scan_report(&channels, energy_values, total_transmissions);
 
-            if let Err(err) = self.send_zdp_unicast(requester, tsn, &report, aps_security) {
+            if let Err(err) = self.send_zdp_unicast(requester, tsn, report, aps_security) {
                 tracing::warn!("Failed to report an energy scan to {requester:?}: {err}");
             }
         }
@@ -289,7 +286,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let source = nwk_frame.nwk_header.source;
 
-        if let Err(err) = self.send_aps_unicast(
+        if let Err(err) = self.send_aps_unicast_with(
             source,
             ZDP_PROFILE_ID,
             aps_frame.cluster_id | ZDP_RESPONSE_BIT,
@@ -298,7 +295,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             ApsAck::None,
             None,
             0,
-            vec![tsn, ZdpStatus::NotSupported as u8],
+            |asdu| {
+                let writer = asdu.writer();
+                writer.push(tsn)?;
+                writer.bits(&ZdpStatus::NotSupported)
+            },
             aps_security,
             false,
             TxPriority::UserNormal,
@@ -333,14 +334,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let mut entries: Vec<&neighbors::TableEntry> = core.nib.neighbors.entries().collect();
             entries.sort_by_key(|entry| entry.network_address.as_u16());
 
-            let (total, page) = mgmt_table_page(
-                &entries,
-                request.start_index,
-                MGMT_LQI_DESCRIPTORS_PER_FRAME,
-            );
+            let (total, page) = mgmt_table_page(&entries, request.start_index);
 
             let descriptors: Vec<NeighborDescriptor> = page
                 .iter()
+                .take(MGMT_LQI_DESCRIPTORS_PER_FRAME)
                 .map(|entry| NeighborDescriptor {
                     extended_pan_id: self.state.extended_pan_id,
                     extended_address: entry.extended_address,
@@ -390,7 +388,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             neighbor_table_list: descriptors,
         };
 
-        if let Err(err) = self.send_zdp_unicast(source, tsn, &response, None) {
+        if let Err(err) = self.send_zdp_unicast(source, tsn, response, None) {
             tracing::warn!("Failed to send a neighbor table response to {source:?}: {err}");
         }
     }
@@ -418,11 +416,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let mut entries: Vec<&routing::TableEntry> = core.nib.routing.entries().collect();
             entries.sort_by_key(|entry| entry.destination.as_u16());
 
-            let (total, page) = mgmt_table_page(
-                &entries,
-                request.start_index,
-                MGMT_RTG_DESCRIPTORS_PER_FRAME,
-            );
+            let (total, page) = mgmt_table_page(&entries, request.start_index);
 
             let descriptors: Vec<RoutingDescriptor> = page
                 .iter()
@@ -451,7 +445,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             routing_table_list: descriptors,
         };
 
-        if let Err(err) = self.send_zdp_unicast(source, tsn, &response, None) {
+        if let Err(err) = self.send_zdp_unicast(source, tsn, response, None) {
             tracing::warn!("Failed to send a routing table response to {source:?}: {err}");
         }
     }
@@ -535,7 +529,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             children: claimed,
         };
 
-        if let Err(err) = self.send_zdp_unicast(source, tsn, &response, None) {
+        if let Err(err) = self.send_zdp_unicast(source, tsn, response, None) {
             tracing::warn!("Failed to send a parent announcement response to {source:?}: {err}");
         }
     }
@@ -561,7 +555,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
-        if let Err(err) = self.send_zdp_unicast(source, tsn, &response, aps_security) {
+        if let Err(err) = self.send_zdp_unicast(source, tsn, response, aps_security) {
             tracing::warn!("Failed to send {:?} to {source:?}: {err}", Rsp::CLUSTER_ID);
         }
     }
@@ -573,13 +567,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         &self,
         destination: Nwk,
         tsn: u8,
-        command: &T,
+        command: T,
         aps_security: Option<Eui64>,
     ) -> Result<SendHandle, EnqueueError> {
-        let asdu: Asdu = write_frame(|writer| command.serialize(tsn, writer))
-            .map_err(|TooLong| EnqueueError::PayloadTooLong)?;
-
-        self.send_aps_unicast(
+        self.send_aps_unicast_with(
             destination,
             ZDP_PROFILE_ID,
             T::CLUSTER_ID as u16,
@@ -588,7 +579,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             ApsAck::None,
             None,
             0,
-            asdu.to_vec(),
+            |asdu| command.serialize(tsn, asdu),
             aps_security,
             false,
             TxPriority::UserNormal,
@@ -602,9 +593,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         &self,
         destination: Nwk,
         tsn: u8,
-        command: &T,
+        command: T,
     ) -> Result<SendHandle, EnqueueError> {
-        let asdu: Asdu = write_frame(|writer| command.serialize(tsn, writer))
+        // A broadcast carries no source route, so both limits are the whole ASDU. The
+        // broadcast path checks that the frame fits
+        let mut asdu = Asdu::new();
+        command
+            .serialize(
+                tsn,
+                &mut AsduWriter::new(&mut asdu, MAX_ASDU_SIZE, MAX_ASDU_SIZE),
+            )
             .map_err(|TooLong| EnqueueError::PayloadTooLong)?;
 
         self.send_aps_broadcast(
@@ -638,7 +636,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let tsn = self.next_aps_counter();
 
-        if let Err(err) = self.send_zdp_broadcast(BROADCAST_RX_ON_WHEN_IDLE, tsn, &annce) {
+        if let Err(err) = self.send_zdp_broadcast(BROADCAST_RX_ON_WHEN_IDLE, tsn, annce) {
             tracing::warn!("Failed to broadcast our device announcement: {err}");
         }
     }
@@ -727,7 +725,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let tsn = self.next_aps_counter();
             let started = self.core_now();
 
-            match self.send_zdp_broadcast(BROADCAST_ALL_ROUTERS_AND_COORDINATOR, tsn, &announcement)
+            match self.send_zdp_broadcast(BROADCAST_ALL_ROUTERS_AND_COORDINATOR, tsn, announcement)
             {
                 Ok(send) => {
                     let _ = send.handed_off().await;
