@@ -10,7 +10,7 @@ use ziggurat_phy::{
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
-use ziggurat_zigbee::zcl::endpoints::Endpoints;
+use ziggurat_zigbee::zcl::application::Application;
 use ziggurat_zigbee::zdp::descriptors::Descriptors;
 
 use thiserror::Error;
@@ -436,9 +436,6 @@ pub struct ZigbeeCore {
     /// The local endpoints and manufacturer codes, read by ZDP discovery requests.
     pub descriptors: Descriptors,
 
-    /// The application endpoints the stack serves itself, rather than the client.
-    pub endpoints: Endpoints,
-
     /// Deadline until which the coordinator advertises `association_permit` in its
     /// beacon and accepts direct MAC associations. A deadline rather than a flag lets
     /// renewals extend the window. `None` or past means direct joins are denied.
@@ -483,6 +480,10 @@ pub struct State {
     /// the receipt time; an inbound data frame matching a live entry is a retransmission
     /// to be acknowledged but not delivered to the application a second time.
     pub aps_duplicates: Mutex<FlatMap<(Nwk, u8), CoreInstant>>,
+
+    /// The application endpoints the stack serves itself, on a router. Outside the
+    /// core lock: replies are written from it while they are sent.
+    pub application: Mutex<Application>,
 
     // We intentionally violate the spec with these options
     //
@@ -581,12 +582,12 @@ impl State {
                     config.ieee_address,
                     config.role,
                 ),
-                endpoints: Endpoints::default(),
                 permitting_joins_until: None,
                 trust_center_joins_until: None,
                 beacon_spam_until: None,
             }),
             aps_duplicates: Mutex::new(FlatMap::new()),
+            application: Mutex::new(Application::default()),
 
             hack_ignore_broadcast_startup_wait_period: true,
             hack_disable_tx: false,

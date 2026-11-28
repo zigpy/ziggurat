@@ -2,11 +2,8 @@
 //! and the values themselves. Only the types local attributes use are listed.
 
 use abstract_bits::abstract_bits;
-use alloc::vec::Vec;
 use num_enum::TryFromPrimitive;
 use ziggurat_ieee_802154::{FrameWriter, TooLong};
-
-use crate::ParseError;
 
 /// ZCL Table 2-11: data type identifiers.
 #[abstract_bits(bits = 8)]
@@ -30,7 +27,7 @@ pub enum DataType {
 /// An attribute value, tagged with its data type. Multi-byte values are little
 /// endian; strings carry a one-byte length (ZCL 2.6.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttributeValue {
+pub enum AttributeValue<'a> {
     Bool(bool),
     Map8(u8),
     Map16(u16),
@@ -42,15 +39,15 @@ pub enum AttributeValue {
     Enum8(u8),
     Enum16(u16),
     /// `None` is the non-value.
-    OctetString(Option<Vec<u8>>),
+    OctetString(Option<&'a [u8]>),
     /// The encoded characters, UTF-8 unless stated otherwise. `None` is the non-value.
-    CharacterString(Option<Vec<u8>>),
+    CharacterString(Option<&'a [u8]>),
 }
 
 /// ZCL 2.6.2.13, 2.6.2.14: a string length of 0xFF is the non-value, with no data.
 const NON_VALUE_LENGTH: u8 = 0xFF;
 
-impl AttributeValue {
+impl AttributeValue<'_> {
     pub const fn data_type(&self) -> DataType {
         match self {
             Self::Bool(_) => DataType::Bool,
@@ -90,84 +87,4 @@ impl AttributeValue {
             }
         }
     }
-
-    /// Read a value of the given type off the front of `bytes`, returning it and the
-    /// bytes after it.
-    pub fn parse(data_type: DataType, bytes: &[u8]) -> Result<(Self, &[u8]), ParseError> {
-        Ok(match data_type {
-            DataType::Bool => {
-                let ([value], rest) = take(bytes)?;
-                (Self::Bool(value != 0), rest)
-            }
-            DataType::Map8 => {
-                let ([value], rest) = take(bytes)?;
-                (Self::Map8(value), rest)
-            }
-            DataType::Uint8 => {
-                let ([value], rest) = take(bytes)?;
-                (Self::Uint8(value), rest)
-            }
-            DataType::Enum8 => {
-                let ([value], rest) = take(bytes)?;
-                (Self::Enum8(value), rest)
-            }
-            DataType::Int8 => {
-                let (value, rest) = take(bytes)?;
-                (Self::Int8(i8::from_le_bytes(value)), rest)
-            }
-            DataType::Map16 => {
-                let (value, rest) = take(bytes)?;
-                (Self::Map16(u16::from_le_bytes(value)), rest)
-            }
-            DataType::Uint16 => {
-                let (value, rest) = take(bytes)?;
-                (Self::Uint16(u16::from_le_bytes(value)), rest)
-            }
-            DataType::Enum16 => {
-                let (value, rest) = take(bytes)?;
-                (Self::Enum16(u16::from_le_bytes(value)), rest)
-            }
-            DataType::Int16 => {
-                let (value, rest) = take(bytes)?;
-                (Self::Int16(i16::from_le_bytes(value)), rest)
-            }
-            DataType::Uint32 => {
-                let (value, rest) = take(bytes)?;
-                (Self::Uint32(u32::from_le_bytes(value)), rest)
-            }
-            DataType::OctetString => {
-                let (value, rest) = take_string(bytes)?;
-                (Self::OctetString(value), rest)
-            }
-            DataType::CharacterString => {
-                let (value, rest) = take_string(bytes)?;
-                (Self::CharacterString(value), rest)
-            }
-        })
-    }
-}
-
-fn take<const N: usize>(bytes: &[u8]) -> Result<([u8; N], &[u8]), ParseError> {
-    let (value, rest) = bytes
-        .split_first_chunk::<N>()
-        .ok_or(ParseError::UnexpectedEnd {
-            ty: "AttributeValue",
-        })?;
-    Ok((*value, rest))
-}
-
-/// A string with a one-byte length, or the non-value.
-fn take_string(bytes: &[u8]) -> Result<(Option<Vec<u8>>, &[u8]), ParseError> {
-    let ([length], rest) = take(bytes)?;
-
-    if length == NON_VALUE_LENGTH {
-        return Ok((None, rest));
-    }
-
-    let (value, rest) =
-        rest.split_at_checked(usize::from(length))
-            .ok_or(ParseError::UnexpectedEnd {
-                ty: "AttributeValue",
-            })?;
-    Ok((Some(value.to_vec()), rest))
 }

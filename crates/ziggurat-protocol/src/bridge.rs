@@ -249,7 +249,6 @@ pub fn apply_source_routes<P: RadioPhy, R: Runtime>(
     }
 }
 
-#[allow(clippy::significant_drop_tightening)]
 pub fn add_endpoint<P: RadioPhy, R: Runtime>(
     stack: &ZigbeeStack<P, R>,
     payload: AddEndpointPayload,
@@ -277,18 +276,7 @@ pub fn add_endpoint<P: RadioPhy, R: Runtime>(
         return Err(Status::InvalidRequest.into());
     }
 
-    let mut core = stack.state.core.lock();
-
-    // The stack serves this endpoint itself, and describes it from what it serves
-    if core.endpoints.contains(payload.endpoint) {
-        tracing::warn!(
-            "Rejecting endpoint {}: the stack serves it",
-            payload.endpoint
-        );
-        return Err(Status::InvalidRequest.into());
-    }
-
-    core.descriptors.add_endpoint(descriptor);
+    stack.state.core.lock().descriptors.add_endpoint(descriptor);
     Ok(())
 }
 
