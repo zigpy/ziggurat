@@ -376,6 +376,8 @@ pub struct Nib {
     pub address_map: AddressMap,
     /// `nwkManagerAddr`: the device that manages the network's channel
     pub manager_address: Nwk,
+    /// A channel change the network manager asked for has not happened yet
+    pub channel_change_pending: bool,
     /// `nwkIsConcentrator`: we advertise many-to-one routes to ourselves and
     /// source-route through the route records they bring back. Whoever controls the
     /// node decides, at any time.
@@ -564,6 +566,7 @@ impl State {
                     ),
                     address_map: AddressMap::new(config.network_address, config.ieee_address),
                     manager_address: Nwk(0x0000),
+                    channel_change_pending: false,
                     is_concentrator: config.concentrator,
                 },
                 aib: Aib {

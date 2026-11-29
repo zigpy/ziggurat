@@ -40,8 +40,14 @@ pub enum NwkUpdate {
 
 impl NwkUpdate {
     /// What the request asks for. Scans and refusals are only for a request unicast to
-    /// us: a broadcast one is dropped instead (spec 2.4.3.3.9.3).
-    pub fn from_request(request: &MgmtNwkUpdateReq, unicast: bool) -> Option<Self> {
+    /// us: a broadcast one is dropped instead (spec 2.4.3.3.9.3). A channel change is
+    /// refused while an earlier one is still waiting to happen, as EmberZNet does, so a
+    /// late request cannot undo a newer one.
+    pub fn from_request(
+        request: &MgmtNwkUpdateReq,
+        unicast: bool,
+        channel_change_pending: bool,
+    ) -> Option<Self> {
         let reject = || unicast.then_some(Self::Reject(ZdpStatus::InvRequestType));
 
         let channels: Vec<u8> = if request.scan_channels & CHANNEL_PAGE_BITS == 0 {
@@ -56,14 +62,16 @@ impl NwkUpdate {
             0xFE => {
                 let requested = (request.scan_channels & CHANNEL_BITS).count_ones();
 
-                // Exactly one channel, and one we support
+                // Exactly one channel, one we support, and no change already pending
                 match channels[..] {
-                    [channel] if requested == 1 => Some(Self::ChangeChannel {
-                        channel,
-                        update_id: request
-                            .nwk_update_id
-                            .expect("a channel change carries an update id"),
-                    }),
+                    [channel] if requested == 1 && !channel_change_pending => {
+                        Some(Self::ChangeChannel {
+                            channel,
+                            update_id: request
+                                .nwk_update_id
+                                .expect("a channel change carries an update id"),
+                        })
+                    }
                     _ => reject(),
                 }
             }

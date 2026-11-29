@@ -190,7 +190,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let unicast = !is_broadcast(nwk_frame.nwk_header.destination)
             && aps_frame.frame_control.delivery_mode == ApsDeliveryMode::Unicast;
 
-        let Some(update) = NwkUpdate::from_request(&request, unicast) else {
+        // The check and the claim of the pending change happen under one lock
+        let update = {
+            let mut core = self.core();
+            let update =
+                NwkUpdate::from_request(&request, unicast, core.nib.channel_change_pending);
+            if matches!(update, Some(NwkUpdate::ChangeChannel { .. })) {
+                core.nib.channel_change_pending = true;
+            }
+            update
+        };
+
+        let Some(update) = update else {
             return;
         };
 
@@ -243,14 +254,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         tracing::info!("Changing to channel {channel} as the network manager asked");
         self.set_nwk_update_id(update_id);
 
-        if let Err(err) = self.set_channel(channel).await {
-            tracing::warn!("Failed to change to channel {channel}: {err}");
-            return;
+        let result = self.set_channel(channel).await;
+
+        {
+            let mut core = self.core();
+            core.nib.channel_change_pending = false;
+
+            if result.is_ok() {
+                core.nib.tx_total = 0;
+                core.nib.neighbors.reset_transmit_failures();
+            }
         }
 
-        let mut core = self.core();
-        core.nib.tx_total = 0;
-        core.nib.neighbors.reset_transmit_failures();
+        if let Err(err) = result {
+            tracing::warn!("Failed to change to channel {channel}: {err}");
+        }
     }
 
     /// Spec 2.4.3.3.9.2 step 5: scan the channels `count` times, reporting each pass
