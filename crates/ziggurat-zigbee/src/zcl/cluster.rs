@@ -1,9 +1,9 @@
 //! The server side of a cluster: the attributes it declares and the commands it carries
 //! out.
 //!
-//! A cluster supplies only its own attributes and commands through [`Cluster`]. The
-//! general commands work the same on every cluster and live here: the ClusterRevision
-//! attribute, and the existence, data type and access checks of reads and writes.
+//! A cluster supplies its attributes and commands through [`Cluster`]. The general
+//! commands work the same on every cluster and live here: the existence, data type and
+//! access checks of reads and writes.
 
 use alloc::vec::Vec;
 use core::fmt::Debug;
@@ -47,10 +47,7 @@ pub enum Outcome {
 pub trait Cluster: Debug + Send {
     fn id(&self) -> u16;
 
-    /// The value of the ClusterRevision attribute.
-    fn revision(&self) -> u16;
-
-    /// The cluster's own attributes. ClusterRevision is added for every cluster.
+    /// The cluster's attributes, including the ClusterRevision every cluster has.
     fn attributes(&self) -> &[Attribute];
 
     /// The current value of one of [`Self::attributes`], of its declared type.
@@ -192,10 +189,6 @@ mod tests {
     impl Cluster for TestCluster {
         fn id(&self) -> u16 {
             0xFC00
-        }
-
-        fn revision(&self) -> u16 {
-            1
         }
 
         fn attributes(&self) -> &[Attribute] {

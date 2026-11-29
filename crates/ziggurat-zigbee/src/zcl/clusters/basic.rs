@@ -24,8 +24,10 @@ const ZCL_VERSION_ATTRIBUTE_ID: u16 = 0x0000;
 const MANUFACTURER_NAME_ATTRIBUTE_ID: u16 = 0x0004;
 const MODEL_IDENTIFIER_ATTRIBUTE_ID: u16 = 0x0005;
 const POWER_SOURCE_ATTRIBUTE_ID: u16 = 0x0007;
+/// ZCL 2.3.4.5.1.1: the global attribute every cluster has.
+const CLUSTER_REVISION_ATTRIBUTE_ID: u16 = 0xFFFD;
 
-const ATTRIBUTES: [Attribute; 4] = [
+const ATTRIBUTES: [Attribute; 5] = [
     Attribute {
         id: ZCL_VERSION_ATTRIBUTE_ID,
         data_type: DataType::Uint8,
@@ -44,6 +46,11 @@ const ATTRIBUTES: [Attribute; 4] = [
     Attribute {
         id: POWER_SOURCE_ATTRIBUTE_ID,
         data_type: DataType::Enum8,
+        access: Access::Read,
+    },
+    Attribute {
+        id: CLUSTER_REVISION_ATTRIBUTE_ID,
+        data_type: DataType::Uint16,
         access: Access::Read,
     },
 ];
@@ -78,10 +85,6 @@ impl Cluster for Basic {
         CLUSTER_ID
     }
 
-    fn revision(&self) -> u16 {
-        CLUSTER_REVISION
-    }
-
     fn attributes(&self) -> &[Attribute] {
         &ATTRIBUTES
     }
@@ -96,6 +99,7 @@ impl Cluster for Basic {
                 AttributeValue::CharacterString(Some(self.model_identifier.as_bytes().to_vec()))
             }
             POWER_SOURCE_ATTRIBUTE_ID => AttributeValue::Enum8(POWER_SOURCE_MAINS),
+            CLUSTER_REVISION_ATTRIBUTE_ID => AttributeValue::Uint16(CLUSTER_REVISION),
             _ => unreachable!("only declared attributes are read"),
         }
     }
