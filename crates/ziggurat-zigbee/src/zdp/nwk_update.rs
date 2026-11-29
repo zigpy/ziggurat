@@ -18,6 +18,10 @@ const CHANNEL_BITS: u32 = !CHANNEL_PAGE_BITS;
 const BASE_SUPERFRAME_DURATION_SYMBOLS: u64 = 960;
 const SYMBOL_PERIOD_MICROS: u64 = 16;
 
+/// The largest ScanCount a request may carry (spec 2.4.3.3.9). Each scan holds the
+/// radio, so a larger count would keep it off the network for long.
+const MAX_SCAN_COUNT: u8 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NwkUpdate {
     /// Switch to the channel once the request had time to reach the whole network.
@@ -74,7 +78,11 @@ impl NwkUpdate {
                     return None;
                 }
 
-                if channels.is_empty() {
+                let count = request
+                    .scan_count
+                    .expect("a scan request carries a scan count");
+
+                if channels.is_empty() || count > MAX_SCAN_COUNT {
                     return reject();
                 }
 
@@ -82,9 +90,7 @@ impl NwkUpdate {
                 Some(Self::EnergyScan {
                     channels,
                     duration: Duration::from_micros(symbols * SYMBOL_PERIOD_MICROS),
-                    count: request
-                        .scan_count
-                        .expect("a scan request carries a scan count"),
+                    count,
                 })
             }
             _ => reject(),
