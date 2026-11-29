@@ -1,11 +1,14 @@
 use crate::runtime::Runtime;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_ieee_802154::{TooLong, write_frame};
+use ziggurat_zigbee::aps::asdu::AsduWriter;
 use ziggurat_zigbee::aps::frame::{
-    ApsAckFrame, ApsAckFrameControl, ApsDataFrame, ApsDeliveryMode, ApsFrameControl, ApsFrameType,
-    Asdu, EncryptedApsAckFrame, EncryptedApsDataFrame,
+    ApsAckFrame, ApsAckFrameControl, ApsDataFrame, ApsDataHeader, ApsDeliveryMode, ApsFrameControl,
+    ApsFrameType, Asdu, EncryptedApsAckFrame, EncryptedApsDataFrame,
 };
-use ziggurat_zigbee::nwk::frame::{BROADCAST_RX_ON_WHEN_IDLE, NwkFrame, NwkRouteDiscovery};
+use ziggurat_zigbee::nwk::frame::{
+    BROADCAST_RX_ON_WHEN_IDLE, Nsdu, NwkFrame, NwkPayload, NwkRouteDiscovery,
+};
 
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -213,10 +216,45 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         priority: TxPriority,
         route: RouteDirective,
     ) -> Result<(SendHandle, ApsCounter), EnqueueError> {
-        let asdu = Asdu::from_slice(&data).map_err(|_| EnqueueError::PayloadTooLong)?;
+        self.send_aps_unicast_with(
+            destination,
+            profile_id,
+            cluster_id,
+            src_ep,
+            dst_ep,
+            aps_ack,
+            aps_counter,
+            radius,
+            |asdu| asdu.writer().extend(&data),
+            aps_security,
+            sleepy_destination,
+            priority,
+            route,
+        )
+    }
+
+    /// [`Self::send_aps_unicast`], with the ASDU written by `write` into the room the
+    /// frame leaves. See [`AsduWriter`] for its two limits.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_aps_unicast_with(
+        &self,
+        destination: Nwk,
+        profile_id: u16,
+        cluster_id: u16,
+        src_ep: u8,
+        dst_ep: u8,
+        aps_ack: ApsAck,
+        aps_counter: Option<ApsCounter>,
+        radius: u8,
+        write: impl FnOnce(&mut AsduWriter) -> Result<(), TooLong>,
+        aps_security: Option<Eui64>,
+        sleepy_destination: bool,
+        priority: TxPriority,
+        route: RouteDirective,
+    ) -> Result<(SendHandle, ApsCounter), EnqueueError> {
         let aps_seq = aps_counter.unwrap_or_else(|| self.next_aps_counter());
 
-        let aps_frame = ApsDataFrame {
+        let header = ApsDataHeader {
             frame_control: ApsFrameControl {
                 frame_type: ApsFrameType::Data,
                 delivery_mode: ApsDeliveryMode::Unicast,
@@ -231,8 +269,31 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             profile_id,
             source_endpoint: src_ep,
             counter: aps_seq,
-            asdu,
         };
+
+        let mut nwk_frame = self
+            .nwk_data_frame(destination, Nsdu::new())
+            .with_discover_route(NwkRouteDiscovery::Enable)
+            .with_requested_radius(radius);
+
+        // The APS header, and the auxiliary header and MIC of APS security, come off
+        // both limits of the NWK payload
+        let (nsdu_limit, nsdu_fill) = self.spare_room(&nwk_frame);
+        let aps_overhead = header.to_bytes().len()
+            + match aps_security {
+                Some(_) => self.core().aib.aps_security.data_overhead(),
+                None => 0,
+            };
+
+        let mut asdu = Asdu::new();
+        write(&mut AsduWriter::new(
+            &mut asdu,
+            nsdu_limit - aps_overhead,
+            nsdu_fill - aps_overhead,
+        ))
+        .map_err(|TooLong| EnqueueError::PayloadTooLong)?;
+
+        let aps_frame = header.into_frame(asdu);
 
         tracing::trace!("Prepared unicast APS frame: {aps_frame:?}");
 
@@ -254,10 +315,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
         .map_err(|TooLong| EnqueueError::PayloadTooLong)?;
 
-        let nwk_frame = self
-            .nwk_data_frame(destination, aps_payload)
-            .with_discover_route(NwkRouteDiscovery::Enable)
-            .with_requested_radius(radius);
+        nwk_frame.payload = NwkPayload::Opaque(aps_payload);
 
         // With an APS ack, next-hop acceptance is the handoff and the ack arrival (or
         // its timeout, counted from the handoff) is the delivery. Without one, next-hop

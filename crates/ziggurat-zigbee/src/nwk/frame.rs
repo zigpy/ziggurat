@@ -38,6 +38,11 @@ pub const BROADCAST_RX_ON_WHEN_IDLE: Nwk = Nwk(0xFFFD);
 pub const BROADCAST_ALL_ROUTERS_AND_COORDINATOR: Nwk = Nwk(0xFFFC);
 pub const BROADCAST_LOW_POWER_ROUTERS: Nwk = Nwk(0xFFFB);
 
+/// Spec Table 3-80: addresses 0xFFF8 to 0xFFFF are broadcast addresses.
+pub const fn is_broadcast(address: Nwk) -> bool {
+    address.as_u16() >= 0xFFF8
+}
+
 #[abstract_bits(bits = 2)]
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Clone, Copy)]
 #[repr(u8)]
@@ -614,19 +619,32 @@ impl NwkFrame {
             .expect("the NWK frame fits in an MSDU")
     }
 
-    /// Whether the frame, secured, fits an 802.15.4 frame with short addresses.
-    /// Encryption does not change the length, so the frame is only serialized, with
-    /// room for the MIC.
-    pub fn fits_secured(&self) -> bool {
-        write_frame::<MAX_PHY_PACKET_SIZE>(|writer| {
-            self.nwk_header.serialize(writer)?;
+    /// The bytes the frame leaves free in an 802.15.4 frame with short addresses, or
+    /// `None` if it does not fit. A secured frame is measured with its auxiliary header
+    /// and MIC. Encryption does not change the length, so the frame is only serialized.
+    pub fn spare_room(&self) -> Option<usize> {
+        let aux_header = self.nwk_header.frame_control.security.then(|| {
             self.aux_header
                 .as_ref()
-                .expect("a secured frame has an auxiliary header")
-                .serialize(writer)?;
+                .expect("a secured frame is measured with its auxiliary header")
+        });
+
+        let bytes = write_frame::<MAX_PHY_PACKET_SIZE>(|writer| {
+            self.nwk_header.serialize(writer)?;
+            if let Some(aux_header) = aux_header {
+                aux_header.serialize(writer)?;
+            }
             self.payload.serialize(writer)
         })
-        .is_ok_and(|bytes| MAC_FRAME_OVERHEAD + bytes.len() + MIC_LENGTH <= MAX_PHY_PACKET_SIZE)
+        .ok()?;
+
+        let mic = if aux_header.is_some() { MIC_LENGTH } else { 0 };
+        MAX_PHY_PACKET_SIZE.checked_sub(MAC_FRAME_OVERHEAD + bytes.len() + mic)
+    }
+
+    /// Whether the frame fits an 802.15.4 frame with short addresses.
+    pub fn fits(&self) -> bool {
+        self.spare_room().is_some()
     }
 }
 
@@ -717,7 +735,7 @@ mod test {
     // The size check without encryption agrees with the encrypted frame at every
     // payload length
     #[test]
-    fn test_fits_secured_matches_the_encrypted_length() {
+    fn test_fits_matches_the_encrypted_length() {
         let bytes =
             hex!("0802426b00000f2e287a0a0000a8ef171e004b120000f7a7e37b47adb47593c8a375c98ba6");
         let key = Key::from_hex("e8785a1ed5996b3ef715cb3fbdd69187");
@@ -733,11 +751,7 @@ mod test {
                 write_frame::<MAX_PHY_PACKET_SIZE>(|writer| frame.serialize(writer, Some(&key)))
                     .is_ok_and(|bytes| MAC_FRAME_OVERHEAD + bytes.len() <= MAX_PHY_PACKET_SIZE);
 
-            assert_eq!(
-                frame.fits_secured(),
-                encrypted_fits,
-                "payload length {length}"
-            );
+            assert_eq!(frame.fits(), encrypted_fits, "payload length {length}");
         }
     }
 

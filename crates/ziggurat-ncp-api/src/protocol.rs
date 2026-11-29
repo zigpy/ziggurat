@@ -8,6 +8,7 @@ use core::time::Duration;
 use ziggurat_driver::runtime::{EmbassyRuntime, Spawn};
 use ziggurat_driver::zigbee_stack::{Tunables, ZigbeeStack};
 use ziggurat_phy::{RadioPhy, Receiver};
+use ziggurat_zigbee::zcl::application::Application;
 use ziggurat_protocol::{
     self as proto, CapturedPacketPayload, ChannelPayload, ConfigurePayload, EnergyResultPayload,
     Error, Event, FirmwareInfoPayload, FrameType, Header, HwAddressPayload, NwkUpdateIdPayload,
@@ -171,6 +172,18 @@ async fn dispatch<P: RadioPhy>(
             proto::set_tunable(&**configured(app)?, &payload)?;
             Ok(Response::Empty)
         }
+        Request::AddEndpoint(payload) => {
+            proto::add_endpoint(&**configured(app)?, payload)?;
+            Ok(Response::Empty)
+        }
+        Request::SetManufacturerCodes(payload) => {
+            proto::set_manufacturer_codes(&**configured(app)?, payload)?;
+            Ok(Response::Empty)
+        }
+        Request::SetConcentrator(payload) => {
+            configured(app)?.set_concentrator(payload.enabled);
+            Ok(Response::Empty)
+        }
         Request::CancelRequest(payload) => {
             let stack = running(app)?.clone();
             let result = crate::with_send_tracker(&app.sends, |tracker| {
@@ -254,7 +267,14 @@ async fn handle_configure<P: RadioPhy>(
     }
     app.started = false;
 
-    let stack = ZigbeeStack::new(app.phy.clone(), config, Tunables::default(), app.spawner);
+    // The client answers ZCL for the coordinator: the stack serves no endpoints
+    let stack = ZigbeeStack::new(
+        app.phy.clone(),
+        config,
+        Application::default(),
+        Tunables::default(),
+        app.spawner,
+    );
     stack
         .state
         .core
