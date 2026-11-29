@@ -18,9 +18,9 @@ const CHANNEL_BITS: u32 = !CHANNEL_PAGE_BITS;
 const BASE_SUPERFRAME_DURATION_SYMBOLS: u64 = 960;
 const SYMBOL_PERIOD_MICROS: u64 = 16;
 
-/// The largest ScanCount a request may carry (spec 2.4.3.3.9). Each scan holds the
-/// radio, so a larger count would keep it off the network for long.
-const MAX_SCAN_COUNT: u8 = 1;
+/// The largest ScanCount a request may carry. R23.2 allows one (spec 2.4.3.3.9), but
+/// earlier revisions allow five.
+const MAX_SCAN_COUNT: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NwkUpdate {
