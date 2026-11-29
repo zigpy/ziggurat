@@ -148,8 +148,10 @@ impl Application {
             && !broadcast_endpoint
             && aps.frame_control.delivery_mode == ApsDeliveryMode::Unicast;
 
+        // An endpoint takes only frames of the profile it serves
         self.endpoints
             .iter_mut()
+            .filter(|endpoint| endpoint.profile_id == aps.profile_id)
             .filter(|endpoint| {
                 if broadcast_endpoint {
                     endpoint.has_cluster(aps.cluster_id)
