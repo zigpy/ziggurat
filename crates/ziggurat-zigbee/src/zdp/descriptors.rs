@@ -75,6 +75,10 @@ impl Descriptors {
         }
     }
 
+    pub const fn has_endpoints(&self) -> bool {
+        !self.endpoints.is_empty()
+    }
+
     /// Register an endpoint, replacing an earlier descriptor for the same endpoint.
     pub fn add_endpoint(&mut self, descriptor: SimpleDescriptor) {
         assert!(

@@ -42,6 +42,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         nwk_frame: &NwkFrame,
         aps_frame: &ApsDataFrame,
         aps_security: Option<Eui64>,
+        passthrough_zcl_zdo: bool,
     ) {
         if aps_frame.profile_id != ZDP_PROFILE_ID || aps_frame.destination_endpoint != Some(0) {
             return;
@@ -49,96 +50,122 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let source = nwk_frame.nwk_header.source;
         let broadcast = is_broadcast(nwk_frame.nwk_header.destination);
+        let cluster_id = ZdpClusterId::try_from(aps_frame.cluster_id);
 
-        match ZdpClusterId::try_from(aps_frame.cluster_id) {
-            Ok(ZdpClusterId::DeviceAnnce) => self.handle_device_annce(nwk_frame, aps_frame),
-            Ok(ZdpClusterId::ParentAnnce) => self.handle_parent_annce(nwk_frame, aps_frame),
-            Ok(ZdpClusterId::ParentAnnceRsp) => self.handle_parent_annce_rsp(nwk_frame, aps_frame),
-            Ok(ZdpClusterId::MgmtLqiReq) => self.handle_mgmt_lqi_req(nwk_frame, aps_frame),
-            Ok(ZdpClusterId::MgmtRtgReq) => self.handle_mgmt_rtg_req(nwk_frame, aps_frame),
-            Ok(ZdpClusterId::NwkAddrReq) => {
-                self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                    core.descriptors
-                        .nwk_addr_rsp(request, &core.nib.neighbors, broadcast)
-                });
+        if passthrough_zcl_zdo {
+            match cluster_id {
+                // These are always handled by the stack
+                Ok(ZdpClusterId::DeviceAnnce) => self.handle_device_annce(nwk_frame, aps_frame),
+                Ok(ZdpClusterId::ParentAnnce) => self.handle_parent_annce(nwk_frame, aps_frame),
+                Ok(ZdpClusterId::ParentAnnceRsp) => {
+                    self.handle_parent_annce_rsp(nwk_frame, aps_frame)
+                }
+                Ok(ZdpClusterId::MgmtLqiReq) => self.handle_mgmt_lqi_req(nwk_frame, aps_frame),
+                Ok(ZdpClusterId::MgmtRtgReq) => self.handle_mgmt_rtg_req(nwk_frame, aps_frame),
+                // Everything else goes to the client
+                Ok(_) => {}
+                Err(_) => {}
             }
-            Ok(ZdpClusterId::IeeeAddrReq) => {
-                self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                    core.descriptors
-                        .ieee_addr_rsp(request, &core.nib.neighbors, broadcast)
-                });
+        } else {
+            match cluster_id {
+                // These are always handled by the stack
+                Ok(ZdpClusterId::DeviceAnnce) => self.handle_device_annce(nwk_frame, aps_frame),
+                Ok(ZdpClusterId::ParentAnnce) => self.handle_parent_annce(nwk_frame, aps_frame),
+                Ok(ZdpClusterId::ParentAnnceRsp) => {
+                    self.handle_parent_annce_rsp(nwk_frame, aps_frame)
+                }
+                Ok(ZdpClusterId::MgmtLqiReq) => self.handle_mgmt_lqi_req(nwk_frame, aps_frame),
+                Ok(ZdpClusterId::MgmtRtgReq) => self.handle_mgmt_rtg_req(nwk_frame, aps_frame),
+                // Responses from other devices are the client's business
+                Ok(
+                    ZdpClusterId::NwkAddrRsp
+                    | ZdpClusterId::IeeeAddrRsp
+                    | ZdpClusterId::NodeDescRsp
+                    | ZdpClusterId::PowerDescRsp
+                    | ZdpClusterId::SimpleDescRsp
+                    | ZdpClusterId::ActiveEpRsp
+                    | ZdpClusterId::MatchDescRsp
+                    | ZdpClusterId::MgmtLqiRsp
+                    | ZdpClusterId::MgmtRtgRsp
+                    | ZdpClusterId::MgmtBindRsp
+                    | ZdpClusterId::MgmtNwkUpdateNotify,
+                ) => {}
+                Ok(ZdpClusterId::NwkAddrReq) => {
+                    self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
+                        core.descriptors
+                            .nwk_addr_rsp(request, &core.nib.neighbors, broadcast)
+                    });
+                }
+                Ok(ZdpClusterId::IeeeAddrReq) => {
+                    self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
+                        core.descriptors
+                            .ieee_addr_rsp(request, &core.nib.neighbors, broadcast)
+                    });
+                }
+                Ok(ZdpClusterId::NodeDescReq) => {
+                    self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
+                        let requester = aps_security
+                            .or(nwk_frame.nwk_header.source_ieee)
+                            .or_else(|| core.nib.address_map.eui64_for(source));
+                        core.descriptors.node_desc_rsp(
+                            request,
+                            &core.nib.neighbors,
+                            broadcast,
+                            requester,
+                        )
+                    });
+                }
+                Ok(ZdpClusterId::PowerDescReq) => {
+                    self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
+                        core.descriptors
+                            .power_desc_rsp(request, &core.nib.neighbors, broadcast)
+                    });
+                }
+                Ok(ZdpClusterId::SimpleDescReq) => {
+                    self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
+                        core.descriptors
+                            .simple_desc_rsp(request, &core.nib.neighbors, broadcast)
+                    });
+                }
+                Ok(ZdpClusterId::ActiveEpReq) => {
+                    self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
+                        core.descriptors.active_ep_rsp(request, broadcast)
+                    });
+                }
+                Ok(ZdpClusterId::MatchDescReq) => {
+                    self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
+                        core.descriptors
+                            .match_desc_rsp(request, &core.nib.neighbors, broadcast)
+                    });
+                }
+                // Spec 2.4.4.3.4: we keep no binding table, and report it empty
+                Ok(ZdpClusterId::MgmtBindReq) => {
+                    self.answer_zdp_request(
+                        aps_frame,
+                        source,
+                        aps_security,
+                        |_, _: &MgmtBindReq| {
+                            (!broadcast).then_some(MgmtBindRsp {
+                                status: ZdpStatus::Success,
+                                binding_table_entries: 0,
+                                start_index: 0,
+                                binding_table_list_count: 0,
+                            })
+                        },
+                    );
+                }
+                Ok(ZdpClusterId::MgmtNwkUpdateReq) if self.state.role == NwkDeviceType::Router => {
+                    self.handle_mgmt_nwk_update_req(nwk_frame, aps_frame, aps_security);
+                }
+                // The client manages the coordinator's channel. The stack does not tell the
+                // client when it changes channel, so it leaves these requests to the client
+                Ok(ZdpClusterId::MgmtNwkUpdateReq) => {}
+                // Everything else is unhandled
+                Err(_) if aps_frame.cluster_id & ZDP_RESPONSE_BIT == 0 => {
+                    self.reject_unsupported_zdp_request(nwk_frame, aps_frame, aps_security);
+                }
+                Err(_) => {}
             }
-            Ok(ZdpClusterId::NodeDescReq) => {
-                self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                    let requester = aps_security
-                        .or(nwk_frame.nwk_header.source_ieee)
-                        .or_else(|| core.nib.address_map.eui64_for(source));
-                    core.descriptors.node_desc_rsp(
-                        request,
-                        &core.nib.neighbors,
-                        broadcast,
-                        requester,
-                    )
-                });
-            }
-            Ok(ZdpClusterId::PowerDescReq) => {
-                self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                    core.descriptors
-                        .power_desc_rsp(request, &core.nib.neighbors, broadcast)
-                });
-            }
-            Ok(ZdpClusterId::SimpleDescReq) => {
-                self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                    core.descriptors
-                        .simple_desc_rsp(request, &core.nib.neighbors, broadcast)
-                });
-            }
-            Ok(ZdpClusterId::ActiveEpReq) => {
-                self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                    core.descriptors.active_ep_rsp(request, broadcast)
-                });
-            }
-            Ok(ZdpClusterId::MatchDescReq) => {
-                self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                    core.descriptors
-                        .match_desc_rsp(request, &core.nib.neighbors, broadcast)
-                });
-            }
-            // Spec 2.4.4.3.4: we keep no binding table, and report it empty
-            Ok(ZdpClusterId::MgmtBindReq) => {
-                self.answer_zdp_request(aps_frame, source, aps_security, |_, _: &MgmtBindReq| {
-                    (!broadcast).then_some(MgmtBindRsp {
-                        status: ZdpStatus::Success,
-                        binding_table_entries: 0,
-                        start_index: 0,
-                        binding_table_list_count: 0,
-                    })
-                });
-            }
-            Ok(ZdpClusterId::MgmtNwkUpdateReq) if self.state.role == NwkDeviceType::Router => {
-                self.handle_mgmt_nwk_update_req(nwk_frame, aps_frame, aps_security);
-            }
-            // The client manages the coordinator's channel. The stack does not tell the
-            // client when it changes channel, so it leaves these requests to the client
-            Ok(ZdpClusterId::MgmtNwkUpdateReq) => {}
-            // Responses from other devices are the client's business
-            Ok(
-                ZdpClusterId::NwkAddrRsp
-                | ZdpClusterId::IeeeAddrRsp
-                | ZdpClusterId::NodeDescRsp
-                | ZdpClusterId::PowerDescRsp
-                | ZdpClusterId::SimpleDescRsp
-                | ZdpClusterId::ActiveEpRsp
-                | ZdpClusterId::MatchDescRsp
-                | ZdpClusterId::MgmtLqiRsp
-                | ZdpClusterId::MgmtRtgRsp
-                | ZdpClusterId::MgmtBindRsp
-                | ZdpClusterId::MgmtNwkUpdateNotify,
-            ) => {}
-            Err(_) if aps_frame.cluster_id & ZDP_RESPONSE_BIT == 0 => {
-                self.reject_unsupported_zdp_request(nwk_frame, aps_frame, aps_security);
-            }
-            Err(_) => {}
         }
     }
 

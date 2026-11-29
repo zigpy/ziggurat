@@ -1105,11 +1105,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         continue;
                     }
 
-                    // The stack consumes the ZDP commands that read or change its own
-                    // state: the neighbor and address tables, and the descriptors.
-                    // The client still observes the frames
-                    self.handle_zdp_frame(&nwk_frame, &aps_frame, aps_source_eui64);
-                    self.handle_zcl_frame(&nwk_frame, &aps_frame, aps_source_eui64);
+                    // If the application has not registered any endpoints, we should
+                    // assume it expects to handle ZCL and ZDO itself. This will be
+                    // removed by Home Assistant Core 2027.1.0.
+                    let passthrough_zcl_zdo = self.core().descriptors.has_endpoints();
+                    self.handle_zdp_frame(
+                        &nwk_frame,
+                        &aps_frame,
+                        aps_source_eui64,
+                        passthrough_zcl_zdo,
+                    );
+
+                    if !passthrough_zcl_zdo {
+                        self.handle_zcl_frame(&nwk_frame, &aps_frame, aps_source_eui64);
+                    }
 
                     let notification = ZigbeeNotification::ReceivedApsCommand {
                         source: nwk_frame.nwk_header.source,
