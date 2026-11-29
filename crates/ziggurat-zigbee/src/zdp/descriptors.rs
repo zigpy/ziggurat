@@ -254,8 +254,8 @@ impl Descriptors {
 
             return Some(IeeeAddrRsp {
                 status: ZdpStatus::InvRequestType,
-                ieee_addr_remote_dev: self.ieee,
-                nwk_addr_remote_dev: self.nwk,
+                ieee_addr_remote_dev: ieee,
+                nwk_addr_remote_dev: nwk,
                 associated_devices: None,
             });
         }
