@@ -2,6 +2,7 @@ use crate::flat_map::FlatMap;
 use alloc::vec::Vec;
 
 use crate::Instant;
+use crate::nwk::activity::{Activity, ActivityParams, take_decay_steps};
 use crate::nwk::commands::NwkRouteRequestManyToOne;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::Nwk;
@@ -25,6 +26,17 @@ pub enum Status {
     Inactive = 3,
 }
 
+/// Spec 3.6.4.5.5: whether a concentrator still needs our route record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteRecordState {
+    /// The concentrator has our route, or never asked for it.
+    Known,
+    /// The concentrator asked for our route record, and we have not sent one since.
+    Needed,
+    /// We sent a route record, but the concentrator has not yet shown it has our route.
+    Sent,
+}
+
 #[derive(Debug)]
 pub struct TableEntry {
     /// Destination address the routing table entry is for
@@ -39,9 +51,9 @@ pub struct TableEntry {
     /// many-to-one route request.
     pub many_to_one: bool,
 
-    /// A flag indicating that a route record command frame SHOULD be sent to the
-    /// destination prior to the next data packet.
-    pub route_record_required: bool,
+    /// Whether a route record command frame SHOULD be sent to the destination prior to
+    /// the next data packet (the spec's "route record required" flag).
+    pub route_record_state: RouteRecordState,
 
     /// When set to TRUE, this flag indicates that an expected regular many-to-one route
     /// request was missed, i.e. the last many-to-one route request for this destination
@@ -69,22 +81,33 @@ pub struct TableEntry {
     /// used to forward a state packet towards its destination; and decremented
     /// unconditionally once every `nwkLinkStatusPeriod`. A value of 0 indicates no
     /// packets have recently been forwarded along this route.
-    pub recent_activity: u8,
+    pub recent_activity: Activity,
 }
 
 impl TableEntry {
-    const fn new(destination: Nwk, status: Status, next_hop_address: Nwk) -> Self {
+    /// Whether our data frames to this concentrator need a route record first. One that
+    /// keeps no route cache needs one before every frame.
+    pub fn route_record_required(&self) -> bool {
+        self.no_route_cache || self.route_record_state != RouteRecordState::Known
+    }
+
+    const fn new(
+        destination: Nwk,
+        status: Status,
+        next_hop_address: Nwk,
+        activity: ActivityParams,
+    ) -> Self {
         Self {
             destination,
             status,
             no_route_cache: false,
             many_to_one: false,
-            route_record_required: false,
+            route_record_state: RouteRecordState::Known,
             expired: false,
             next_hop_address,
             path_cost: u8::MAX,
             total_usage_count: 0,
-            recent_activity: 0,
+            recent_activity: Activity::new(activity.initial_count),
         }
     }
 
@@ -146,6 +169,10 @@ pub struct DiscoveryEntry {
     /// identifying a route for. This isn't mentioned in the spec as being a required
     /// field.
     pub destination_address: Nwk,
+    /// A copy at `forward_cost` was relayed or replied to (our own requests start
+    /// handled). Until one is, an equal-cost copy is still fresh: the copies so far may
+    /// have arrived with no radius left to relay them. Not in the spec.
+    pub handled: bool,
 }
 
 /// An outbound routing decision for a frame we originate.
@@ -183,13 +210,16 @@ pub struct RouteUpdate {
 /// it is worth replying to or relaying, and any route it established.
 #[derive(Debug)]
 pub struct RouteRequestOutcome {
-    /// Not a strictly worse duplicate: the route back to the originator was updated.
+    /// Not a strictly worse duplicate: the discovery entry now names its sender, and
+    /// the route back to the originator through it was considered (it may still be
+    /// declined, see `update`).
     pub accepted: bool,
-    /// The first copy of the request, or one with a strictly better forward cost. Only
-    /// these are replied to or relayed. This deviates from spec 3.6.4.5.1.2, which
-    /// drops only costlier copies: an equal-cost copy (an originator's or a relay's
-    /// retry) adds no path information, yet relaying it again, with its own retries,
-    /// multiplies every discovery.
+    /// The first copy of the request, one with a strictly better forward cost, or an
+    /// equal-cost copy while no copy at that cost was relayed or replied to yet (see
+    /// `Routing::note_route_request_handled`). Only these are replied to or relayed.
+    /// This deviates from spec 3.6.4.5.1.2, which drops only costlier copies: an
+    /// equal-cost copy (an originator's or a relay's retry) adds no path information,
+    /// yet relaying it again, with its own retries, multiplies every discovery.
     pub fresh: bool,
     pub update: Option<RouteUpdate>,
 }
@@ -241,6 +271,9 @@ pub struct Routing {
     /// originating in a particular router; the latter is used to identify stale routing
     /// information."
     request_sequence_number: RouteRequestId,
+
+    /// Up to when `recent_activity` has been decayed
+    activity_decayed_at: Instant,
 }
 
 impl Routing {
@@ -328,7 +361,10 @@ impl Routing {
         now: Instant,
         route_discovery_time: Duration,
         attempts: u8,
+        activity: ActivityParams,
     ) -> Option<RouteRequestId> {
+        self.decay_activity(now, activity.period);
+
         if self.discoveries_left.contains_key(&destination) {
             return None;
         }
@@ -340,7 +376,13 @@ impl Routing {
             return None;
         }
 
-        Some(self.begin_discovery(own_address, destination, now, route_discovery_time))
+        Some(self.begin_discovery(
+            own_address,
+            destination,
+            now,
+            route_discovery_time,
+            activity,
+        ))
     }
 
     /// Decide what becomes of each destination our frames wait for a route to.
@@ -351,8 +393,11 @@ impl Routing {
         own_address: Nwk,
         now: Instant,
         route_discovery_time: Duration,
+        activity: ActivityParams,
         wanted: impl Fn(Nwk) -> bool,
     ) -> DiscoveryTick {
+        self.decay_activity(now, activity.period);
+
         let mut tick = DiscoveryTick::default();
 
         self.expire_discoveries(now);
@@ -374,8 +419,13 @@ impl Routing {
             // route was lost before the frame could use it
             if *discoveries_left > 0 {
                 *discoveries_left -= 1;
-                let request_id =
-                    self.begin_discovery(own_address, destination, now, route_discovery_time);
+                let request_id = self.begin_discovery(
+                    own_address,
+                    destination,
+                    now,
+                    route_discovery_time,
+                    activity,
+                );
                 tick.restarted.push((destination, request_id));
                 true
             } else {
@@ -398,25 +448,40 @@ impl Routing {
     }
 
     /// A frame was forwarded along the route: bump its usage counters.
-    pub fn record_usage(&mut self, destination: Nwk) {
+    pub fn record_usage(&mut self, destination: Nwk, now: Instant, period: Duration) {
+        self.decay_activity(now, period);
+
         if let Some(entry) = self.route_table.get_mut(&destination) {
-            entry.recent_activity = entry.recent_activity.saturating_add(1);
+            entry.recent_activity.record_use();
             entry.total_usage_count = entry.total_usage_count.saturating_add(1);
         }
     }
 
-    /// Called once per `nwkLinkStatusPeriod`: decrement the `recent_activity` field of
-    /// every active routing table entry.
-    pub fn decay_activity(&mut self) {
+    /// Decay the `recent_activity` of every routing table entry by the time passed
+    /// since the last call, at one count per `period` (`nwkLinkStatusPeriod`).
+    pub fn decay_activity(&mut self, now: Instant, period: Duration) {
+        let steps = take_decay_steps(&mut self.activity_decayed_at, now, period);
+
+        if steps == 0 {
+            return;
+        }
+
+        // Spec Table 3-77: "decremented unconditionally", whatever the route's status
         for entry in self.route_table.values_mut() {
-            if entry.status == Status::Active {
-                entry.recent_activity = entry.recent_activity.saturating_sub(1);
-            }
+            entry.recent_activity.decay(steps);
         }
     }
 
     /// Mark every active route through the given next hop as inactive, forcing a fresh
     /// discovery on next use.
+    /// Whether the active route to `destination` was learned from its many-to-one
+    /// route request.
+    pub fn is_many_to_one_route(&self, destination: Nwk) -> bool {
+        self.route_table
+            .get(&destination)
+            .is_some_and(|entry| entry.status == Status::Active && entry.many_to_one)
+    }
+
     pub fn invalidate_via(&mut self, next_hop: Nwk) {
         for entry in self.route_table.values_mut() {
             if entry.status == Status::Active && entry.next_hop_address == next_hop {
@@ -441,10 +506,9 @@ impl Routing {
     }
 
     /// The device at `nwk` left or joined again, clear associated state.
-    pub fn forget(&mut self, own_address: Nwk, nwk: Nwk) {
-        // TODO: a discovery toward `nwk` that we relay for another router loses its
-        // route entry here, so `accept_route_reply` drops the reply as coming from an
-        // unknown responder. That router gets no route through us for that discovery.
+    pub fn forget(&mut self, own_address: Nwk, nwk: Nwk, now: Instant, activity: ActivityParams) {
+        self.decay_activity(now, activity.period);
+
         self.route_table.remove(&nwk);
         self.route_record_table.remove(&nwk);
         self.discoveries_left.remove(&nwk);
@@ -455,12 +519,36 @@ impl Routing {
         self.discovery_table.retain(|_, entry| {
             entry.source_address != own_address || entry.destination_address != nwk
         });
+
+        // A discovery another router started toward it can still be answered, by the
+        // device that just joined again. Without a routing entry the reply is dropped
+        // (spec 3.6.4.5.2), so the old route makes way for a `DiscoveryUnderway` entry,
+        // which the discovery's expiry retires.
+        if self
+            .discovery_table
+            .values()
+            .any(|entry| entry.destination_address == nwk)
+        {
+            self.route_table.insert(
+                nwk,
+                TableEntry::new(nwk, Status::DiscoveryUnderway, UNKNOWN_NEXT_HOP, activity),
+            );
+        }
     }
 
     /// Seed an active routing entry restored by the client on startup. Unlike a route
     /// learned at runtime, this does not record a change (the client already has it).
-    pub fn restore_route(&mut self, destination: Nwk, next_hop: Nwk, path_cost: u8) {
-        let mut entry = TableEntry::new(destination, Status::Active, next_hop);
+    pub fn restore_route(
+        &mut self,
+        destination: Nwk,
+        next_hop: Nwk,
+        path_cost: u8,
+        now: Instant,
+        activity: ActivityParams,
+    ) {
+        self.decay_activity(now, activity.period);
+
+        let mut entry = TableEntry::new(destination, Status::Active, next_hop, activity);
         entry.path_cost = path_cost;
         self.route_table.insert(destination, entry);
     }
@@ -509,14 +597,44 @@ impl Routing {
         self.remove_route_record(destination)
     }
 
-    /// Spec 3.6.4.3.2: relaying a source-routed frame proves the concentrator that
-    /// originated it holds a route record for the frame's source; no route record
-    /// has to precede the next frame toward it (unless it keeps no route cache).
+    /// Spec 3.6.4.5.5: whether a route record has to precede a data frame toward
+    /// `destination` over its many-to-one route. A frame relayed for one of our end
+    /// device children always needs one. A frame we originate needs one until the
+    /// concentrator shows it has our route. A concentrator that keeps no route cache
+    /// needs one before every frame.
+    pub fn route_record_required(&self, destination: Nwk, for_end_device_child: bool) -> bool {
+        let Some(entry) = self.route_table.get(&destination) else {
+            return false;
+        };
+
+        if entry.status != Status::Active || !entry.many_to_one {
+            return false;
+        }
+
+        for_end_device_child || entry.route_record_required()
+    }
+
+    /// `next_hop` acked our route record to `concentrator`. A concentrator that is our
+    /// neighbor got it directly, and needs no source route to reach us. A concentrator
+    /// that already has our route keeps it: a later route record does not undo that.
+    pub fn note_route_record_acked(&mut self, concentrator: Nwk, next_hop: Nwk) {
+        if let Some(entry) = self.route_table.get_mut(&concentrator) {
+            if next_hop == concentrator {
+                entry.route_record_state = RouteRecordState::Known;
+            } else if entry.route_record_state == RouteRecordState::Needed {
+                entry.route_record_state = RouteRecordState::Sent;
+            }
+        }
+    }
+
+    /// A frame source-routed by `concentrator` reached us, so it has a source route
+    /// through us (spec 3.6.4.3.2). It only proves the concentrator has our route if
+    /// our route record went out after its last advertisement.
     pub fn note_source_routed_frame(&mut self, concentrator: Nwk) {
         if let Some(entry) = self.route_table.get_mut(&concentrator)
-            && !entry.no_route_cache
+            && entry.route_record_state == RouteRecordState::Sent
         {
-            entry.route_record_required = false;
+            entry.route_record_state = RouteRecordState::Known;
         }
     }
 
@@ -525,21 +643,30 @@ impl Routing {
     /// intermediate router still holding state (and our entries toward devices are
     /// mostly reverse-route side effects of their discoveries). This deviates from
     /// the spec's table-first order (3.6.4.3).
-    pub fn route_to(&self, destination: Nwk, max_source_route: u8) -> Option<Route> {
-        // TODO: a route record wins unconditionally here, with no outgoing-link-cost check.
-        // For a concentrator this reverses the device->coordinator path and assumes the link
-        // is symmetric: a device reachable directly inbound advertises Relay Count 0, so we
-        // transmit direct even when our outbound link to it is poor (asymmetric radio). The
-        // cost-aware AODV path only runs in the `_` fallback. Fold the neighbor's
-        // `outgoing_cost` in so a Relay-Count-0 record only yields `NextHop` when the
-        // outbound link is actually good; otherwise fall through to cost-based routing.
-        match self.route_record_table.get(&destination) {
+    ///
+    /// A source route is the reverse of the path a route record took toward us, so it
+    /// only proves the links in that direction. It is used only when `first_hop_usable`
+    /// accepts our link to its first hop: the last relay, or the destination itself
+    /// when there are none. Otherwise the cost-aware routing table decides.
+    pub fn route_to(
+        &self,
+        destination: Nwk,
+        max_source_route: u8,
+        first_hop_usable: impl Fn(Nwk) -> bool,
+    ) -> Option<Route> {
+        let record = self
+            .route_record_table
+            .get(&destination)
+            // A record with no relays needs no source route header, so the limit does not
+            // apply to it
+            .filter(|relays| relays.is_empty() || relays.len() < max_source_route as usize)
+            .filter(|relays| first_hop_usable(*relays.last().unwrap_or(&destination)));
+
+        match record {
             // Spec 3.6.4.3.1: no intermediate relays means direct transmission
             Some(relays) if relays.is_empty() => Some(Route::NextHop(destination)),
-            Some(relays) if relays.len() < max_source_route as usize => {
-                Some(Route::SourceRouted(relays.clone()))
-            }
-            _ => self.next_hop(destination).map(Route::NextHop),
+            Some(relays) => Some(Route::SourceRouted(relays.clone())),
+            None => self.next_hop(destination).map(Route::NextHop),
         }
     }
 
@@ -552,16 +679,16 @@ impl Routing {
         destination: Nwk,
         now: Instant,
         route_discovery_time: Duration,
+        activity: ActivityParams,
     ) -> RouteRequestId {
         // Expire stale discoveries before establishing the new one. A just-expired
         // discovery toward this same destination would otherwise tear down the
         // `DiscoveryUnderway` route entry created below.
         self.expire_discoveries(now);
 
-        let route_table_entry = self
-            .route_table
-            .entry(destination)
-            .or_insert_with(|| TableEntry::new(destination, Status::Inactive, UNKNOWN_NEXT_HOP));
+        let route_table_entry = self.route_table.entry(destination).or_insert_with(|| {
+            TableEntry::new(destination, Status::Inactive, UNKNOWN_NEXT_HOP, activity)
+        });
         route_table_entry.status = Status::DiscoveryUnderway;
 
         self.request_sequence_number = self.request_sequence_number.wrapping_add(1);
@@ -579,6 +706,7 @@ impl Routing {
                 residual_cost: None,
                 expiration_time: now + route_discovery_time,
                 destination_address: destination,
+                handled: true,
             });
 
         tracing::trace!("Route discovery entry: [{key:?}] = {discovery_entry:?}");
@@ -611,6 +739,7 @@ impl Routing {
                 residual_cost: None,
                 expiration_time: now + route_discovery_time,
                 destination_address: BROADCAST_ALL_ROUTERS_AND_COORDINATOR,
+                handled: true,
             },
         );
 
@@ -622,7 +751,8 @@ impl Routing {
     /// (our own requests, seeded at cost 0, still never echo back); an equal-cost
     /// request updates the reverse path to the latest sender, and any accepted request
     /// establishes the route back to the originator through the sending device
-    /// (spec 3.6.4.5.1.2).
+    /// (spec 3.6.4.5.1.2). The caller reports a fresh copy it relayed or replied to with
+    /// `note_route_request_handled`.
     #[allow(clippy::too_many_arguments)]
     pub fn accept_route_request(
         &mut self,
@@ -634,7 +764,10 @@ impl Routing {
         many_to_one: NwkRouteRequestManyToOne,
         now: Instant,
         route_discovery_time: Duration,
+        activity: ActivityParams,
     ) -> RouteRequestOutcome {
+        self.decay_activity(now, activity.period);
+
         self.expire_discoveries(now);
 
         let fresh = match self.discovery_table.get_mut(&(originator, request_id)) {
@@ -651,7 +784,13 @@ impl Routing {
                 let better = updated_path_cost < discovery_entry.forward_cost;
                 discovery_entry.forward_cost = updated_path_cost;
                 discovery_entry.sender_address = sender;
-                better
+
+                // Nothing was relayed or replied at a strictly better cost yet
+                if better {
+                    discovery_entry.handled = false;
+                }
+
+                !discovery_entry.handled
             }
             None => {
                 self.discovery_table.insert(
@@ -664,6 +803,7 @@ impl Routing {
                         residual_cost: None,
                         expiration_time: now + route_discovery_time,
                         destination_address: destination,
+                        handled: false,
                     },
                 );
                 true
@@ -672,10 +812,9 @@ impl Routing {
 
         // Spec 3.6.4.5.1.2: the route back to the originator runs through the device we
         // accepted the request from, subject to the 3.6.4.5.3 suitability rule.
-        let originator_entry = self
-            .route_table
-            .entry(originator)
-            .or_insert_with(|| TableEntry::new(originator, Status::Inactive, UNKNOWN_NEXT_HOP));
+        let originator_entry = self.route_table.entry(originator).or_insert_with(|| {
+            TableEntry::new(originator, Status::Inactive, UNKNOWN_NEXT_HOP, activity)
+        });
 
         let route_changed = originator_entry.consider_route(sender, updated_path_cost);
 
@@ -683,7 +822,7 @@ impl Routing {
         // concentrator; spec 3.6.4.5.1.8: a later plain request never clears it
         if many_to_one != NwkRouteRequestManyToOne::NotManyToOne {
             originator_entry.many_to_one = true;
-            originator_entry.route_record_required = true;
+            originator_entry.route_record_state = RouteRecordState::Needed;
             originator_entry.no_route_cache = many_to_one
                 == NwkRouteRequestManyToOne::ManyToOneSenderDoesntSupportRouteRecordTable;
         }
@@ -701,9 +840,24 @@ impl Routing {
         }
     }
 
+    /// A fresh copy of a route request was relayed or replied to: later copies at the
+    /// same cost are duplicates.
+    pub fn note_route_request_handled(&mut self, originator: Nwk, request_id: RouteRequestId) {
+        if let Some(discovery_entry) = self.discovery_table.get_mut(&(originator, request_id)) {
+            discovery_entry.handled = true;
+        }
+    }
+
     /// Before relaying a route request: mark the destination's entry as
     /// `DiscoveryUnderway`, so the reply we relay back finds it (spec 3.6.4.5.1.2).
-    pub fn note_relayed_discovery(&mut self, destination: Nwk) {
+    pub fn note_relayed_discovery(
+        &mut self,
+        destination: Nwk,
+        now: Instant,
+        activity: ActivityParams,
+    ) {
+        self.decay_activity(now, activity.period);
+
         self.route_table
             .entry(destination)
             .and_modify(|entry| {
@@ -712,7 +866,12 @@ impl Routing {
                 }
             })
             .or_insert_with(|| {
-                TableEntry::new(destination, Status::DiscoveryUnderway, UNKNOWN_NEXT_HOP)
+                TableEntry::new(
+                    destination,
+                    Status::DiscoveryUnderway,
+                    UNKNOWN_NEXT_HOP,
+                    activity,
+                )
             });
     }
 
@@ -729,7 +888,10 @@ impl Routing {
         sender: Nwk,
         updated_path_cost: u8,
         now: Instant,
+        activity: ActivityParams,
     ) -> RouteReplyOutcome {
+        self.decay_activity(now, activity.period);
+
         // A reply to a discovery that has lapsed finds no entry and is dropped
         self.expire_discoveries(now);
 
@@ -820,10 +982,9 @@ impl Routing {
         // Spec 3.6.4.5.2.1: relaying the reply also establishes the reverse route
         // toward the originator of the route request, subject to the 3.6.4.5.3
         // suitability rule so a worse path never replaces a good ACTIVE route.
-        let reverse_entry = self
-            .route_table
-            .entry(originator)
-            .or_insert_with(|| TableEntry::new(originator, Status::Inactive, UNKNOWN_NEXT_HOP));
+        let reverse_entry = self.route_table.entry(originator).or_insert_with(|| {
+            TableEntry::new(originator, Status::Inactive, UNKNOWN_NEXT_HOP, activity)
+        });
 
         let update = reverse_entry
             .consider_route(next_hop, forward_cost)

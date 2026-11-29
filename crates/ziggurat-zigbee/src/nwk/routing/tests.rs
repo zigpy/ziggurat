@@ -18,6 +18,11 @@ const NEIGHBOR: Nwk = Nwk(0x4444);
 const START: Instant = Instant::from_micros(0);
 const ROUTE_DISCOVERY_TIME: Duration = Duration::from_secs(10);
 const MAX_SOURCE_ROUTE: u8 = 11;
+const ROUTER_AGE_LIMIT: u8 = 3;
+const ACTIVITY: ActivityParams = ActivityParams {
+    initial_count: ROUTER_AGE_LIMIT,
+    period: Duration::from_secs(15),
+};
 
 /// A route request relayed to us by `NEIGHBOR`.
 #[derive(Clone, Copy)]
@@ -39,6 +44,7 @@ fn receive(routing: &mut Routing, request: RouteRequest, now: Instant) -> bool {
             NwkRouteRequestManyToOne::NotManyToOne,
             now,
             ROUTE_DISCOVERY_TIME,
+            ACTIVITY,
         )
         .accepted
 }
@@ -48,7 +54,7 @@ fn receive(routing: &mut Routing, request: RouteRequest, now: Instant) -> bool {
 #[test]
 fn test_forget_drops_our_discovery_toward_the_device() {
     let mut routing = Routing::default();
-    routing.begin_discovery(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME);
+    routing.begin_discovery(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, ACTIVITY);
     assert_eq!(
         routing.own_discovery_lapse(OWN, DEVICE, START),
         Some(START + ROUTE_DISCOVERY_TIME)
@@ -58,32 +64,63 @@ fn test_forget_drops_our_discovery_toward_the_device() {
         Some(Status::DiscoveryUnderway)
     );
 
-    routing.forget(OWN, DEVICE);
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
 
     assert_eq!(routing.own_discovery_lapse(OWN, DEVICE, START), None);
     assert_eq!(routing.route_status(DEVICE), None);
 }
 
 #[test]
+fn test_recent_activity_decays_on_an_inactive_route() {
+    let period = Duration::from_secs(15);
+    let mut routing = Routing::default();
+    routing.restore_route(DEVICE, NEIGHBOR, 3, START, ACTIVITY);
+    routing.invalidate_via(NEIGHBOR);
+    assert_eq!(routing.route_status(DEVICE), Some(Status::Inactive));
+
+    routing.decay_activity(START + period, period);
+
+    let entry = routing.entries().next().unwrap();
+    assert_eq!(entry.recent_activity, Activity::new(ROUTER_AGE_LIMIT - 1));
+}
+
+#[test]
+fn test_new_route_is_not_charged_for_time_before_it_existed() {
+    // Created a minute in: the minute before must not decay its counter
+    let created = START + Duration::from_secs(60);
+    let mut routing = Routing::default();
+    routing.restore_route(DEVICE, NEIGHBOR, 3, created, ACTIVITY);
+
+    routing.decay_activity(created + Duration::from_secs(1), ACTIVITY.period);
+
+    let entry = routing.entries().next().unwrap();
+    assert_eq!(entry.recent_activity.count(), ROUTER_AGE_LIMIT - 1);
+}
+
+#[test]
 fn test_forget_drops_the_route_and_the_route_record() {
     let mut routing = Routing::default();
-    routing.restore_route(DEVICE, NEIGHBOR, 3);
+    routing.restore_route(DEVICE, NEIGHBOR, 3, START, ACTIVITY);
     routing.store_route_record(DEVICE, vec![ROUTER]);
-    assert!(routing.route_to(DEVICE, MAX_SOURCE_ROUTE).is_some());
+    assert!(
+        routing
+            .route_to(DEVICE, MAX_SOURCE_ROUTE, |_| true)
+            .is_some()
+    );
 
-    routing.forget(OWN, DEVICE);
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
 
     assert_eq!(routing.next_hop(DEVICE), None);
-    assert_eq!(routing.route_to(DEVICE, MAX_SOURCE_ROUTE), None);
+    assert_eq!(routing.route_to(DEVICE, MAX_SOURCE_ROUTE, |_| true), None);
 }
 
 #[test]
 fn test_forget_leaves_other_destinations_alone() {
     let mut routing = Routing::default();
-    routing.restore_route(OTHER_DEVICE, NEIGHBOR, 3);
-    routing.begin_discovery(OWN, ROUTER, START, ROUTE_DISCOVERY_TIME);
+    routing.restore_route(OTHER_DEVICE, NEIGHBOR, 3, START, ACTIVITY);
+    routing.begin_discovery(OWN, ROUTER, START, ROUTE_DISCOVERY_TIME, ACTIVITY);
 
-    routing.forget(OWN, DEVICE);
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
 
     assert_eq!(routing.next_hop(OTHER_DEVICE), Some(NEIGHBOR));
     assert_eq!(
@@ -105,7 +142,7 @@ fn test_forget_keeps_the_duplicate_check_for_a_request_the_device_originated() {
     };
     assert!(receive(&mut routing, request, START));
 
-    routing.forget(OWN, DEVICE);
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
 
     let late_copy = RouteRequest {
         path_cost: 7,
@@ -124,13 +161,76 @@ fn test_forget_keeps_the_duplicate_check_for_a_request_toward_the_device() {
     };
     assert!(receive(&mut routing, request, START));
 
-    routing.forget(OWN, DEVICE);
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
 
     let late_copy = RouteRequest {
         path_cost: 7,
         ..request
     };
     assert!(!receive(&mut routing, late_copy, START));
+}
+
+// A device that rejoins while we relay another router's discovery toward it can answer
+// that discovery. Forgetting its old route must leave the reply a routing entry to
+// land on, or we drop it and the other router gets no route through us.
+#[test]
+fn test_forget_keeps_a_relayed_discovery_toward_the_device_answerable() {
+    let mut routing = Routing::default();
+    let request = RouteRequest {
+        originator: ROUTER,
+        destination: DEVICE,
+        path_cost: 5,
+    };
+    assert!(receive(&mut routing, request, START));
+    routing.note_relayed_discovery(DEVICE, START, ACTIVITY);
+
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
+    assert_eq!(
+        routing.route_status(DEVICE),
+        Some(Status::DiscoveryUnderway)
+    );
+
+    let reply = routing.accept_route_reply(OWN, ROUTER, 1, DEVICE, DEVICE, 1, START, ACTIVITY);
+    assert_eq!(
+        reply.disposition,
+        RouteReplyDisposition::Relay {
+            next_hop: NEIGHBOR,
+            path_cost: 1
+        }
+    );
+    assert_eq!(routing.next_hop(DEVICE), Some(DEVICE));
+}
+
+// The placeholder holds no route: once the relayed discovery lapses, it goes too.
+#[test]
+fn test_forget_placeholder_for_a_relayed_discovery_expires_with_it() {
+    let mut routing = Routing::default();
+    let request = RouteRequest {
+        originator: ROUTER,
+        destination: DEVICE,
+        path_cost: 5,
+    };
+    assert!(receive(&mut routing, request, START));
+    routing.restore_route(DEVICE, OTHER_DEVICE, 3, START, ACTIVITY);
+    routing.note_relayed_discovery(DEVICE, START, ACTIVITY);
+
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
+    assert_eq!(routing.next_hop(DEVICE), None);
+    assert_eq!(
+        routing.route_status(DEVICE),
+        Some(Status::DiscoveryUnderway)
+    );
+
+    // Any later request runs the expiry
+    let unrelated = RouteRequest {
+        originator: OTHER_DEVICE,
+        destination: NEIGHBOR,
+        path_cost: 5,
+    };
+    let after_expiry = START + ROUTE_DISCOVERY_TIME + Duration::from_secs(1);
+    receive(&mut routing, unrelated, after_expiry);
+
+    assert_eq!(routing.route_status(DEVICE), None);
 }
 
 // A relayed request marks its destination `DiscoveryUnderway`. Only the expiry of the
@@ -145,13 +245,13 @@ fn test_relayed_discovery_still_expires_after_its_originator_is_forgotten() {
         path_cost: 5,
     };
     assert!(receive(&mut routing, request, START));
-    routing.note_relayed_discovery(OTHER_DEVICE);
+    routing.note_relayed_discovery(OTHER_DEVICE, START, ACTIVITY);
     assert_eq!(
         routing.route_status(OTHER_DEVICE),
         Some(Status::DiscoveryUnderway)
     );
 
-    routing.forget(OWN, DEVICE);
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
 
     // Any later request runs the expiry
     let unrelated = RouteRequest {
@@ -204,9 +304,23 @@ fn test_unchanged_route_record_reports_a_relay_route_it_restores() {
         }
     );
     assert_eq!(
-        routing.route_to(ROUTER, MAX_SOURCE_ROUTE),
+        routing.route_to(ROUTER, MAX_SOURCE_ROUTE, |_| true),
         Some(Route::SourceRouted(vec![NEIGHBOR]))
     );
+}
+
+// With source routes turned off, a route record with no relays is still a direct route
+#[test]
+fn test_empty_route_record_is_used_with_source_routes_off() {
+    let mut routing = Routing::default();
+    routing.store_route_record(DEVICE, vec![]);
+    routing.store_route_record(OTHER_DEVICE, vec![ROUTER]);
+
+    assert_eq!(
+        routing.route_to(DEVICE, 0, |_| true),
+        Some(Route::NextHop(DEVICE))
+    );
+    assert_eq!(routing.route_to(OTHER_DEVICE, 0, |_| true), None);
 }
 
 // A route record wins over the routing table, so a reported failure must remove it
@@ -215,18 +329,18 @@ fn test_unchanged_route_record_reports_a_relay_route_it_restores() {
 fn test_forget_route_to_drops_the_route_record_and_the_routing_entry() {
     for relays in [vec![], vec![ROUTER]] {
         let mut routing = Routing::default();
-        routing.restore_route(DEVICE, NEIGHBOR, 3);
+        routing.restore_route(DEVICE, NEIGHBOR, 3, START, ACTIVITY);
         routing.store_route_record(DEVICE, relays);
 
         assert!(routing.forget_route_to(DEVICE));
-        assert_eq!(routing.route_to(DEVICE, MAX_SOURCE_ROUTE), None);
+        assert_eq!(routing.route_to(DEVICE, MAX_SOURCE_ROUTE, |_| true), None);
     }
 }
 
 #[test]
 fn test_forget_route_to_reports_only_a_removed_route_record() {
     let mut routing = Routing::default();
-    routing.restore_route(DEVICE, NEIGHBOR, 3);
+    routing.restore_route(DEVICE, NEIGHBOR, 3, START, ACTIVITY);
 
     assert!(!routing.forget_route_to(DEVICE));
     assert_eq!(routing.next_hop(DEVICE), None);
@@ -240,7 +354,7 @@ fn test_forget_route_to_leaves_other_destinations_alone() {
     routing.forget_route_to(DEVICE);
 
     assert_eq!(
-        routing.route_to(ROUTER, MAX_SOURCE_ROUTE),
+        routing.route_to(ROUTER, MAX_SOURCE_ROUTE, |_| true),
         Some(Route::NextHop(ROUTER))
     );
 }
@@ -248,13 +362,13 @@ fn test_forget_route_to_leaves_other_destinations_alone() {
 /// A frame of ours wants a route to `DEVICE`. Returns whether that starts a discovery.
 fn want(routing: &mut Routing, now: Instant, attempts: u8) -> bool {
     routing
-        .want_route(OWN, DEVICE, now, ROUTE_DISCOVERY_TIME, attempts)
+        .want_route(OWN, DEVICE, now, ROUTE_DISCOVERY_TIME, attempts, ACTIVITY)
         .is_some()
 }
 
 /// Run a timer pass, with a frame still waiting for the route or not.
 fn tick(routing: &mut Routing, now: Instant, wanted: bool) -> DiscoveryTick {
-    routing.tick_discoveries(OWN, now, ROUTE_DISCOVERY_TIME, |_| wanted)
+    routing.tick_discoveries(OWN, now, ROUTE_DISCOVERY_TIME, ACTIVITY, |_| wanted)
 }
 
 #[test]
@@ -360,7 +474,7 @@ fn test_relayed_discovery_toward_the_destination_is_not_ours() {
         path_cost: 3,
     };
     assert!(receive(&mut routing, request, START));
-    routing.note_relayed_discovery(DEVICE);
+    routing.note_relayed_discovery(DEVICE, START, ACTIVITY);
 
     assert!(want(&mut routing, START, 1));
 }
@@ -391,11 +505,11 @@ fn test_relayed_discovery_does_not_keep_ours_alive() {
 #[test]
 fn test_removing_the_route_keeps_a_discovery_underway() {
     let mut routing = Routing::default();
-    routing.restore_route(DEVICE, NEIGHBOR, 3);
+    routing.restore_route(DEVICE, NEIGHBOR, 3, START, ACTIVITY);
     assert!(routing.remove_route(DEVICE));
 
     let request_id = routing
-        .want_route(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, 1)
+        .want_route(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, 1, ACTIVITY)
         .unwrap();
     assert!(!routing.remove_route(DEVICE));
     assert!(!routing.forget_route_to(DEVICE));
@@ -407,13 +521,13 @@ fn test_removing_the_route_keeps_a_discovery_underway() {
 
 /// `DEVICE` answers our route request through `NEIGHBOR`.
 fn reply(routing: &mut Routing, request_id: RouteRequestId, now: Instant) -> RouteReplyOutcome {
-    routing.accept_route_reply(OWN, OWN, request_id, DEVICE, NEIGHBOR, 3, now)
+    routing.accept_route_reply(OWN, OWN, request_id, DEVICE, NEIGHBOR, 3, now, ACTIVITY)
 }
 
 /// Start a discovery toward `DEVICE` and have the device answer it.
 fn answered_discovery(routing: &mut Routing, attempts: u8) {
     let request_id = routing
-        .want_route(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, attempts)
+        .want_route(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, attempts, ACTIVITY)
         .unwrap();
 
     let reply = reply(routing, request_id, START);
@@ -450,7 +564,7 @@ fn test_relayed_discovery_does_not_revive_our_answered_one() {
         path_cost: 3,
     };
     assert!(receive(&mut routing, request, START));
-    routing.note_relayed_discovery(DEVICE);
+    routing.note_relayed_discovery(DEVICE, START, ACTIVITY);
     assert_eq!(
         routing.route_status(DEVICE),
         Some(Status::DiscoveryUnderway)
@@ -464,15 +578,24 @@ fn test_relayed_discovery_does_not_revive_our_answered_one() {
 fn test_reply_with_the_highest_path_cost_answers_the_discovery() {
     let mut routing = Routing::default();
     let request_id = routing
-        .want_route(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, 1)
+        .want_route(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, 1, ACTIVITY)
         .unwrap();
 
-    let reply = routing.accept_route_reply(OWN, OWN, request_id, DEVICE, NEIGHBOR, u8::MAX, START);
+    let reply = routing.accept_route_reply(
+        OWN,
+        OWN,
+        request_id,
+        DEVICE,
+        NEIGHBOR,
+        u8::MAX,
+        START,
+        ACTIVITY,
+    );
     assert_eq!(reply.disposition, RouteReplyDisposition::Established);
     assert_eq!(tick(&mut routing, START, false), DiscoveryTick::default());
 
     routing.invalidate_via(NEIGHBOR);
-    routing.note_relayed_discovery(DEVICE);
+    routing.note_relayed_discovery(DEVICE, START, ACTIVITY);
 
     assert!(want(&mut routing, START, 1));
 }
@@ -500,7 +623,7 @@ fn test_forget_ends_our_discovery_toward_the_device() {
     let mut routing = Routing::default();
     assert!(want(&mut routing, START, 1));
 
-    routing.forget(OWN, DEVICE);
+    routing.forget(OWN, DEVICE, START, ACTIVITY);
 
     assert_eq!(routing.next_discovery_lapse(OWN, START), None);
     assert!(want(&mut routing, START, 1));
@@ -512,7 +635,7 @@ fn test_forget_ends_our_discovery_toward_the_device() {
 fn test_reply_to_a_lapsed_discovery_is_dropped() {
     let mut routing = Routing::default();
     let request_id = routing
-        .want_route(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, 1)
+        .want_route(OWN, DEVICE, START, ROUTE_DISCOVERY_TIME, 1, ACTIVITY)
         .unwrap();
 
     let late = reply(&mut routing, request_id, START + ROUTE_DISCOVERY_TIME);
@@ -607,7 +730,8 @@ fn check_own_discovery(steps: &[Step], attempts: u8) {
             // The driver only holds a frame when it has no route
             Step::Hold if routing.next_hop(DEVICE).is_some() => {}
             Step::Hold => {
-                let started = routing.want_route(OWN, DEVICE, now, ROUTE_DISCOVERY_TIME, attempts);
+                let started =
+                    routing.want_route(OWN, DEVICE, now, ROUTE_DISCOVERY_TIME, attempts, ACTIVITY);
 
                 // Only the first frame to wait can start a discovery, and a discovery
                 // of ours that is still underway serves it
@@ -717,7 +841,7 @@ fn check_own_discovery(steps: &[Step], attempts: u8) {
                     path_cost: 3,
                 };
                 assert!(receive(&mut routing, request, now), "{steps:?}");
-                routing.note_relayed_discovery(DEVICE);
+                routing.note_relayed_discovery(DEVICE, START, ACTIVITY);
 
                 model.expire();
                 model.relayed_live = true;
@@ -777,6 +901,7 @@ fn test_own_discovery_matches_the_model_with_two_attempts() {
 }
 
 /// Receive a copy of the same route request at `path_cost`, as relayed by `NEIGHBOR`.
+/// The caller marks it handled if it relayed or replied to it.
 fn receive_copy(routing: &mut Routing, path_cost: u8) -> RouteRequestOutcome {
     routing.accept_route_request(
         DEVICE,
@@ -787,6 +912,7 @@ fn receive_copy(routing: &mut Routing, path_cost: u8) -> RouteRequestOutcome {
         NwkRouteRequestManyToOne::NotManyToOne,
         START,
         ROUTE_DISCOVERY_TIME,
+        ACTIVITY,
     )
 }
 
@@ -805,6 +931,7 @@ fn test_first_copy_of_a_route_request_is_fresh() {
 fn test_equal_cost_copy_is_accepted_but_not_fresh() {
     let mut routing = Routing::default();
     let _ = receive_copy(&mut routing, 3);
+    routing.note_route_request_handled(DEVICE, 1);
     let outcome = receive_copy(&mut routing, 3);
     assert!(outcome.accepted);
     assert!(!outcome.fresh);
@@ -834,4 +961,65 @@ fn test_equal_cost_copy_keeps_the_route_back_to_the_originator() {
     let _ = receive_copy(&mut routing, 3);
     let _ = receive_copy(&mut routing, 3);
     assert_eq!(routing.next_hop(DEVICE), Some(NEIGHBOR));
+}
+
+// A first copy that arrives with radius 1 is accepted but cannot be relayed. A later
+// copy at the same cost, with radius to spare, has to be relayed in its place, or the
+// request goes no further than this router.
+#[test]
+fn test_equal_cost_copy_is_fresh_while_no_copy_was_handled() {
+    let mut routing = Routing::default();
+    let _ = receive_copy(&mut routing, 3);
+    let outcome = receive_copy(&mut routing, 3);
+    assert!(outcome.accepted);
+    assert!(outcome.fresh);
+}
+
+#[test]
+fn test_equal_cost_copy_after_a_handled_copy_is_not_fresh() {
+    let mut routing = Routing::default();
+    let _ = receive_copy(&mut routing, 3);
+    let _ = receive_copy(&mut routing, 3);
+    routing.note_route_request_handled(DEVICE, 1);
+    let outcome = receive_copy(&mut routing, 3);
+    assert!(outcome.accepted);
+    assert!(!outcome.fresh);
+}
+
+// A cheaper copy that cannot be relayed either leaves the cheaper cost unrelayed, even
+// though a costlier copy was relayed before it.
+#[test]
+fn test_equal_cost_copy_is_fresh_after_an_unhandled_cheaper_copy() {
+    let mut routing = Routing::default();
+    let _ = receive_copy(&mut routing, 3);
+    routing.note_route_request_handled(DEVICE, 1);
+    assert!(receive_copy(&mut routing, 2).fresh);
+    assert!(receive_copy(&mut routing, 2).fresh);
+    routing.note_route_request_handled(DEVICE, 1);
+    assert!(!receive_copy(&mut routing, 2).fresh);
+}
+
+// A source route only proves its links toward us. With a poor outbound link to its
+// first hop, the routing table's route is used instead.
+#[test]
+fn test_route_to_skips_a_source_route_with_an_unusable_first_hop() {
+    let mut routing = Routing::default();
+    routing.restore_route(DEVICE, NEIGHBOR, 3, START, ACTIVITY);
+    routing.store_route_record(DEVICE, vec![OTHER_DEVICE, ROUTER]);
+
+    assert_eq!(
+        routing.route_to(DEVICE, MAX_SOURCE_ROUTE, |hop| hop == ROUTER),
+        Some(Route::SourceRouted(vec![OTHER_DEVICE, ROUTER]))
+    );
+    assert_eq!(
+        routing.route_to(DEVICE, MAX_SOURCE_ROUTE, |hop| hop != ROUTER),
+        Some(Route::NextHop(NEIGHBOR))
+    );
+
+    // With no relays the destination itself is the first hop
+    routing.store_route_record(DEVICE, vec![]);
+    assert_eq!(
+        routing.route_to(DEVICE, MAX_SOURCE_ROUTE, |hop| hop != DEVICE),
+        Some(Route::NextHop(NEIGHBOR))
+    );
 }

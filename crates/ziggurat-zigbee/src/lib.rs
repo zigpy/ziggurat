@@ -6,12 +6,14 @@ pub mod aps;
 pub mod beacon;
 pub mod constants;
 pub mod crypto;
+pub mod debouncer;
 pub mod flat_map;
 pub mod gp;
 pub mod nwk;
 pub mod ring_buffer;
 pub mod sends;
 pub mod time;
+pub mod zcl;
 pub mod zdp;
 
 pub use time::Instant;

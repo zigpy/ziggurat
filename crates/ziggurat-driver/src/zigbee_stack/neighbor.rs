@@ -1,10 +1,13 @@
 use crate::runtime::Runtime;
 use alloc::vec::Vec;
+use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 
+use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLinkStatusCommand};
 use ziggurat_zigbee::nwk::frame::{BROADCAST_ALL_ROUTERS_AND_COORDINATOR, NwkFrame};
+use ziggurat_zigbee::nwk::next_hop;
 
 use super::TrafficClass;
 
@@ -12,16 +15,66 @@ use super::{
     Broadcast, EnqueueError, NwkSecurityMode, SendHandle, TxPolicy, TxPriority, ZigbeeStack,
 };
 
-/// Maximum number of link status entries that can be carried in a single frame.
-const MAX_LINK_STATUSES: usize = 7;
-
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) fn maybe_recompute_lqa(&self, sender_nwk: Nwk, lqi: u8, _rssi: i8) {
-        self.core().nib.neighbors.record_lqa(sender_nwk, lqi);
+        let link_status_due = self.core().nib.neighbors.record_lqa(sender_nwk, lqi);
+
+        if link_status_due {
+            self.request_link_status_for_new_router();
+        }
+    }
+
+    /// Send the next link status soon: a router it will newly list waits for it to
+    /// learn its cost. Both callers go through here, so clearing
+    /// `hack_early_link_status_for_unknown_routers` turns every such request off.
+    fn request_link_status_for_new_router(&self) {
+        if !self.tunables.hack_early_link_status_for_unknown_routers() {
+            return;
+        }
+
+        // Coordinator only. Routers must not run this as it is: every router that
+        // hears a new neighbor would send within the same half second, each with its
+        // whole list, and most of those frames would collide.
+        if self.state.role == NwkDeviceType::Coordinator {
+            self.request_early_link_status();
+        }
+    }
+
+    /// Send the next link status after the delay of a gratuitous one (spec 3.6.4.4.2).
+    fn request_early_link_status(&self) {
+        let min_jitter = self.tunables.min_router_bootstrap_jitter();
+        let max_jitter = self.tunables.max_router_bootstrap_jitter();
+        let jitter = min_jitter
+            + max_jitter
+                .saturating_sub(min_jitter)
+                .mul_f32(crate::rng::random_f32::<R>());
+
+        let at = self.core_now() + jitter;
+
+        if self
+            .core()
+            .nib
+            .link_status_debouncer
+            .request(at, Duration::ZERO)
+        {
+            self.link_status_wake.notify_one();
+        }
     }
 
     pub(super) fn end_device_child_eui64(&self, nwk: Nwk) -> Option<Eui64> {
         self.core().nib.neighbors.end_device_child_eui64(nwk)
+    }
+
+    /// Whether a unicast goes straight to its destination, with no route: an end device
+    /// child, a router child that has sent no link status yet, or a neighbor with a good
+    /// link.
+    #[allow(clippy::significant_drop_tightening)]
+    pub(super) fn sends_directly_to(&self, destination: Nwk) -> bool {
+        let now = self.core_now();
+        let core = self.core();
+        let policy = self.next_hop_policy(&core.nib);
+
+        next_hop::reaches_directly(&core.nib.neighbors, destination, policy, now)
     }
 
     pub(super) fn sleepy_child_eui64(&self, nwk: Nwk) -> Option<Eui64> {
@@ -77,19 +130,35 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
-        let lost_link = self.core().nib.neighbors.on_link_status(
+        let outcome = self.core().nib.neighbors.on_link_status(
             self.state.network_address,
             source_ieee,
             nwk_frame.nwk_header.source,
             lqi,
             &link_status_cmd,
             self.core_now(),
+            self.activity_params(),
         );
+
+        // The neighbor no longer answers at its old address, so routes through it
+        // there would only fail on their next frame. Another neighbor at that address
+        // (the one the router moved away from in a conflict) keeps its routes.
+        if let Some(old_nwk) = outcome.replaced_address
+            && !self.core().nib.neighbors.has_network_address(old_nwk)
+        {
+            self.invalidate_routes_via(old_nwk);
+        }
 
         // Spec 3.6.4.4.2: when the outgoing cost collapses to zero the link is
         // considered broken, and routes through this neighbor with it
-        if let Some(neighbor_nwk) = lost_link {
+        if let Some(neighbor_nwk) = outcome.lost_link {
             self.invalidate_routes_via(neighbor_nwk);
+        }
+
+        if outcome.link_status_answer_due {
+            self.request_early_link_status();
+        } else if outcome.link_status_due {
+            self.request_link_status_for_new_router();
         }
 
         self.link_status_received.notify_one();
@@ -105,46 +174,50 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return Err(EnqueueError::NotStarted);
         }
 
-        // Decrement the `recent_activity` field of every active routing table entry
-        self.core().nib.routing.decay_activity();
-
         self.maybe_age_neighbors();
 
-        // Decrement the inbound and outbound activity fields for neighbors
-        let mut link_statuses = {
-            let mut core = self.core();
-            core.nib.neighbors.decay_activity();
-
-            if empty {
-                Vec::new()
-            } else {
-                core.nib.neighbors.link_status_entries()
-            }
+        let mut link_statuses = if empty {
+            Vec::new()
+        } else {
+            self.core().nib.neighbors.link_status_entries()
         };
 
         // Link statuses are sorted in ascending order
         link_statuses.sort_by_key(|a| a.address.as_u16());
 
         let total = link_statuses.len();
+        let build_frame = |start: usize, end: usize| {
+            self.nwk_command_frame(
+                BROADCAST_ALL_ROUTERS_AND_COORDINATOR,
+                NwkCommand::LinkStatus(NwkLinkStatusCommand {
+                    is_first_frame: start == 0,
+                    is_last_frame: end == total,
+                    link_statuses: link_statuses[start..end].to_vec(),
+                }),
+            )
+            .with_radius(1)
+        };
+        // Measured with the auxiliary header the frame is sent with
+        let aux_header = self.outgoing_aux_header(0);
+        let fits = |start: usize, end: usize| {
+            let mut frame = build_frame(start, end);
+            frame.aux_header = Some(aux_header.clone());
+            frame.fits()
+        };
         let mut start = 0;
 
         loop {
-            // Each frame carries up to `MAX_LINK_STATUSES` entries; consecutive frames
-            // repeat one boundary entry (the last of frame N is the first of frame N+1)
-            // so a receiver can stitch the advertised address range together (spec
-            // 3.6.4.4.2). An empty list still emits a single first+last frame.
-            let end = core::cmp::min(start + MAX_LINK_STATUSES, total);
+            // Spec 3.4.8.3.2: the list is split only when it does not fit in one frame.
+            // Each frame takes as many entries as fit, and consecutive frames repeat
+            // one boundary entry (the last of frame N is the first of frame N+1), so a
+            // receiver can stitch the advertised address range together. An empty list
+            // still emits a single first+last frame.
+            let mut end = total.min(start + 1);
+            while end < total && fits(start, end + 1) {
+                end += 1;
+            }
 
-            let link_status_frame = self
-                .nwk_command_frame(
-                    BROADCAST_ALL_ROUTERS_AND_COORDINATOR,
-                    NwkCommand::LinkStatus(NwkLinkStatusCommand {
-                        is_first_frame: start == 0,
-                        is_last_frame: end == total,
-                        link_statuses: link_statuses[start..end].to_vec(),
-                    }),
-                )
-                .with_radius(1);
+            let link_status_frame = build_frame(start, end);
 
             // The last frame is the tracked one; earlier chunks are fire-and-forget.
             // They drain the single sender in admission order, so the last frame's
@@ -175,19 +248,32 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
+    fn restart_link_status_period(&self) {
+        let now = self.core_now();
+        let jitter = self
+            .tunables
+            .link_status_jitter()
+            .mul_f32(crate::rng::random_f32::<R>());
+        let period = self.tunables.link_status_period().saturating_sub(jitter);
+
+        self.core().nib.link_status_debouncer.fired(now, period);
+    }
+
     pub async fn periodic_link_status_broadcast_task(&self) {
-        let mut next = self.core_now() + self.tunables.link_status_period();
+        // The network start has just sent one
+        self.restart_link_status_period();
 
         loop {
-            self.sleep_until_core(next).await;
+            self.wait_for_debouncer(|nib| &nib.link_status_debouncer, &self.link_status_wake)
+                .await;
+
+            self.restart_link_status_period();
 
             // The link status broadcast has a radius of 1 so delivery does not wait for
             // a relay quorum.
             if let Ok(link_status) = self.send_link_status_broadcast(false) {
                 let _ = link_status.delivered().await;
             }
-
-            next = next + self.tunables.link_status_period();
         }
     }
 }

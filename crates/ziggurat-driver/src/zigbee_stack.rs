@@ -10,6 +10,8 @@ use ziggurat_phy::{
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
+use ziggurat_zigbee::zcl::application::Application;
+use ziggurat_zigbee::zdp::descriptors::Descriptors;
 
 use thiserror::Error;
 
@@ -22,7 +24,9 @@ use core::future::Future;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 use core::time::Duration;
+use ziggurat_zigbee::debouncer::Debouncer;
 use ziggurat_zigbee::flat_map::FlatMap;
+use ziggurat_zigbee::nwk::activity::ActivityParams;
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
 
 mod aps;
@@ -35,6 +39,7 @@ mod route;
 mod send_handle;
 mod sends;
 mod tasklets;
+mod zcl;
 mod zdp;
 
 use send_handle::SendWatches;
@@ -78,6 +83,9 @@ const FRAME_COUNTER_NOTIFY_INTERVAL: u32 = 100;
 /// exhausts the heap (fatal on the MCU). When full we drop the oldest event: a client
 /// that wasn't reading has already missed it and re-syncs on reconnect.
 const NOTIFICATION_QUEUE_CAP: usize = 64;
+
+/// Channels 11 to 26 of channel page 0, the default `apsChannelMaskList`.
+const ALL_2400_MHZ_CHANNELS: u32 = 0x07FF_F800;
 
 /// A synchronous admission failure, returned by the `send_*` entry points.
 ///
@@ -263,7 +271,11 @@ pub struct NetworkConfig {
     pub tclk_seed: Option<TclkSeed>,
     /// The radio transmit power in dBm
     pub tx_power: i8,
-    pub source_routing: bool,
+    /// Whether we start out as a concentrator (see [`ZigbeeStack::set_concentrator`]).
+    pub concentrator: bool,
+    /// A router's tree depth: one more than its parent's when it joined. The
+    /// coordinator's is always 0, whatever this says.
+    pub depth: u8,
 }
 
 /// The frame a send holds, as enqueued.
@@ -350,6 +362,10 @@ pub struct Nib {
 
     /// The neighbor table: link quality accounting, link status digestion, aging
     pub neighbors: Neighbors,
+    /// When the next link status broadcast is due
+    pub link_status_debouncer: Debouncer,
+    /// When the next many-to-one route request is due
+    pub mtorr_debouncer: Debouncer,
     /// NWK routing state and decision logic (route/discovery/record tables)
     pub routing: Routing,
     /// Broadcast deduplication and passive acknowledgment accounting
@@ -358,6 +374,14 @@ pub struct Nib {
     pub nwk_security: NwkSecurity,
     /// The EUI64-to-network-address map, one owner per network address
     pub address_map: AddressMap,
+    /// `nwkManagerAddr`: the device that manages the network's channel
+    pub manager_address: Nwk,
+    /// A channel change the network manager asked for has not happened yet
+    pub channel_change_pending: bool,
+    /// `nwkIsConcentrator`: we advertise many-to-one routes to ourselves and
+    /// source-route through the route records they bring back. Whoever controls the
+    /// node decides, at any time.
+    pub is_concentrator: bool,
 }
 
 impl Nib {
@@ -380,6 +404,9 @@ pub struct Aib {
     /// derivation, command encryption). Holds the non-spec TCLK seed used to derive
     /// keys when the network was taken over from a microcontroller stack.
     pub aps_security: ApsSecurity,
+    /// `apsChannelMaskList`: the channels the network may use, for a router that has
+    /// to find it again after missing a channel change
+    pub channel_mask: u32,
 }
 
 /// Host-side mirror of the MAC PIB attributes we drive on the RCP. The MAC sub-layer
@@ -407,6 +434,13 @@ pub struct ZigbeeCore {
     /// Address conflicts being handled, and the reports we owe for them. Under the core
     /// lock because resolving one reads the address map and the routing table.
     pub address_conflicts: AddressConflicts,
+
+    /// The local endpoints and manufacturer codes, read by ZDP discovery requests.
+    pub descriptors: Descriptors,
+
+    /// The application endpoints the stack serves itself, on a router. None on the
+    /// coordinator, where the client answers ZCL.
+    pub application: Application,
 
     /// Deadline until which the coordinator advertises `association_permit` in its
     /// beacon and accepts direct MAC associations. A deadline rather than a flag lets
@@ -467,20 +501,16 @@ pub struct State {
     /// Instead of caching route information, always perform route discovery. This is
     /// much slower but ensures that routing logic is always followed.
     pub hack_force_route_discovery: bool,
-    /// While permitting joins, spray a beacon every 5 ms for this long after each beacon
-    /// request, to out-compete neighbouring networks that permanently permit joins. Zero
-    /// disables it (a single beacon per request, the spec behaviour).
-    pub hack_beacon_spam_duration: Duration,
 
     pub role: NwkDeviceType,
     pub capability_information: NwkCapabilityInformation,
-    pub nwk_manager_addr: Nwk,
+    /// Our tree depth, advertised in beacons. The coordinator is the root, at 0.
+    pub depth: u8,
 
     pub ieee_address: Eui64,
     pub network_address: Nwk,
     pub extended_pan_id: Eui64,
 
-    pub is_concentrator: bool,
     pub security_level: u8,
 
     /// A flag that determines if a timestamp indication is provided on incoming and
@@ -504,7 +534,19 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(config: &NetworkConfig, aps_counter: u8) -> Self {
+    pub fn new(config: &NetworkConfig, application: Application, aps_counter: u8) -> Self {
+        let mut descriptors =
+            Descriptors::new(config.network_address, config.ieee_address, config.role);
+        for descriptor in application.simple_descriptors() {
+            descriptors.add_endpoint(descriptor);
+        }
+
+        assert!(
+            config.depth <= MAX_DEPTH,
+            "depth {} is deeper than nwkcMaxDepth",
+            config.depth
+        );
+
         Self {
             core: Mutex::new(ZigbeeCore {
                 nib: Nib {
@@ -512,6 +554,8 @@ impl State {
                     update_id: config.update_id,
                     tx_total: 0,
                     neighbors: Neighbors::default(),
+                    link_status_debouncer: Debouncer::default(),
+                    mtorr_debouncer: Debouncer::default(),
                     routing: Routing::default(),
                     broadcasts: Broadcasts::default(),
                     nwk_security: NwkSecurity::new(
@@ -521,6 +565,9 @@ impl State {
                         FRAME_COUNTER_NOTIFY_INTERVAL,
                     ),
                     address_map: AddressMap::new(config.network_address, config.ieee_address),
+                    manager_address: Nwk(0x0000),
+                    channel_change_pending: false,
+                    is_concentrator: config.concentrator,
                 },
                 aib: Aib {
                     aps_counter,
@@ -530,6 +577,7 @@ impl State {
                         config.tclk_seed.clone(),
                         FRAME_COUNTER_NOTIFY_INTERVAL,
                     ),
+                    channel_mask: ALL_2400_MHZ_CHANNELS,
                 },
                 mac: MacState {
                     channel: config.channel,
@@ -538,6 +586,8 @@ impl State {
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
+                descriptors,
+                application,
                 permitting_joins_until: None,
                 trust_center_joins_until: None,
                 beacon_spam_until: None,
@@ -547,9 +597,12 @@ impl State {
             hack_ignore_broadcast_startup_wait_period: true,
             hack_disable_tx: false,
             hack_force_route_discovery: false,
-            hack_beacon_spam_duration: Duration::from_millis(100),
 
             role: config.role,
+            depth: match config.role {
+                NwkDeviceType::Coordinator => 0,
+                NwkDeviceType::Router | NwkDeviceType::EndDevice => config.depth,
+            },
             capability_information: NwkCapabilityInformation {
                 alternate_pan_coordinator: false,
                 device_type: match config.role {
@@ -565,10 +618,8 @@ impl State {
                 security_capability: NwkSecurityCapability::Capable,
                 allocate_address: true,
             },
-            nwk_manager_addr: Nwk(0x0000),
             network_address: config.network_address,
             extended_pan_id: config.extended_pan_id,
-            is_concentrator: config.source_routing,
             security_level: 5,
             time_stamp: false,
             leave_request_allowed: false,
@@ -721,13 +772,18 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// network-wide broadcast storm (spec 2.4.3.1.12.2)
     pub(crate) parent_annce_received: Mutex<Option<CoreInstant>>,
 
-    /// Wakes the MTORR scheduler before its max interval when accumulated route
-    /// errors or delivery failures cross their thresholds
-    pub(crate) mtorr_kick: Notify,
+    /// Wakes the many-to-one route request task when its next advertisement moved
+    /// earlier
+    pub(crate) mtorr_wake: Notify,
+    /// Wakes the many-to-one advertiser when the client turns concentrator behavior on
+    /// or off
+    pub(crate) concentrator_changed: Notify,
 
     /// Signaled whenever a link status command is digested; the MTORR startup wait
     /// uses it to advertise as soon as a neighbor link is established
     pub(crate) link_status_received: Notify,
+    /// Wakes the link status task when the next link status broadcast moved earlier
+    pub(crate) link_status_wake: Notify,
     pub(crate) address_conflict_wake: Notify,
     /// Wakes the beacon-spam reactor when a beacon request opens its spray window.
     pub(crate) beacon_spam_wake: Notify,
@@ -803,6 +859,34 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         R::sleep(deadline.saturating_duration_since(self.core_now())).await;
     }
 
+    /// What the tables need to keep their activity counters.
+    pub fn activity_params(&self) -> ActivityParams {
+        ActivityParams {
+            initial_count: self.tunables.router_age_limit(),
+            period: self.tunables.link_status_period(),
+        }
+    }
+
+    /// Sleep until a debouncer fires. `wake` signals that a request moved its next
+    /// firing earlier: the sleep then starts again, until the new time.
+    async fn wait_for_debouncer(
+        &self,
+        debouncer: impl Fn(&Nib) -> &Debouncer + Send,
+        wake: &Notify,
+    ) {
+        loop {
+            let next = debouncer(&self.core().nib).next();
+            let due = core::pin::pin!(self.sleep_until_core(next));
+            let moved = core::pin::pin!(wake.notified());
+
+            if let futures::future::Either::Left(((), _)) =
+                futures::future::select(due, moved).await
+            {
+                return;
+            }
+        }
+    }
+
     /// Run `future`, failing with [`Elapsed`] if a [`CoreInstant`] deadline passes first.
     async fn timeout_at_core<F>(
         &self,
@@ -816,9 +900,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         R::timeout(deadline.saturating_duration_since(self.core_now()), future).await
     }
 
+    /// `application` holds the endpoints the stack serves itself, on a router. The
+    /// coordinator passes an empty one: the client answers ZCL there.
     pub fn new(
         radio: Arc<P>,
         config: NetworkConfig,
+        application: Application,
         tunables: Tunables,
         spawner: R::Spawner,
     ) -> Arc<Self> {
@@ -830,7 +917,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Arc::new_cyclic(|weak_self| Self {
             self_weak: weak_self.clone(),
             start_time: R::now(),
-            state: State::new(&config, crate::rng::random_u8::<R>()),
+            state: State::new(&config, application, crate::rng::random_u8::<R>()),
             config,
             tunables,
             radio,
@@ -846,8 +933,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             src_match_sync: Notify::new(),
             src_match_written: Mutex::new(SrcMatchTable::default()),
             parent_annce_received: Mutex::new(None),
-            mtorr_kick: Notify::new(),
+            mtorr_wake: Notify::new(),
+            concentrator_changed: Notify::new(),
             link_status_received: Notify::new(),
+            link_status_wake: Notify::new(),
             address_conflict_wake: Notify::new(),
             beacon_spam_wake: Notify::new(),
             maintenance_wake: Notify::new(),
@@ -1019,10 +1108,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         continue;
                     }
 
-                    // The ZDP commands that maintain stack state (the neighbor and
-                    // address tables live here, not in the client) are consumed by
-                    // the stack; the client still observes the frames
-                    self.handle_zdp_frame(&nwk_frame, &aps_frame);
+                    // If the application has not registered any endpoints, we should
+                    // assume it expects to handle ZCL and ZDO itself. This will be
+                    // removed by Home Assistant Core 2027.1.0.
+                    let passthrough_zcl_zdo = !self.core().descriptors.has_endpoints();
+                    self.handle_zdp_frame(
+                        &nwk_frame,
+                        &aps_frame,
+                        aps_source_eui64,
+                        passthrough_zcl_zdo,
+                    );
+
+                    if !passthrough_zcl_zdo {
+                        self.handle_zcl_frame(&nwk_frame, &aps_frame, aps_source_eui64);
+                    }
 
                     let notification = ZigbeeNotification::ReceivedApsCommand {
                         source: nwk_frame.nwk_header.source,
@@ -1094,18 +1193,22 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let _ = link_status.handed_off().await;
         }
 
+        if self.state.role != NwkDeviceType::Coordinator
+            || !self.tunables.hack_skip_coordinator_device_annce()
+        {
+            self.send_device_annce();
+        }
+
         // Start the background link status broadcaster task
         self.spawn_tracked(|arc_self| async move {
             arc_self.periodic_link_status_broadcast_task().await;
         });
 
         // Advertise many-to-one routes to ourselves so that devices can route inbound
-        // traffic without per-device route discoveries
-        if self.state.is_concentrator {
-            self.spawn_tracked(|arc_self| async move {
-                arc_self.periodic_many_to_one_route_request_task().await;
-            });
-        }
+        // traffic without per-device route discoveries, while we are a concentrator
+        self.spawn_tracked(|arc_self| async move {
+            arc_self.periodic_many_to_one_route_request_task().await;
+        });
 
         // Reprogram the radio whenever it resets out from under us
         self.spawn_tracked(|arc_self| async move {

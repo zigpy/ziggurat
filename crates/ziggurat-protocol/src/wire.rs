@@ -80,6 +80,9 @@ pub enum RequestCommand {
     SetProvisionalKey = 0x37,
     SetTunable = 0x38,
     SendGpdf = 0x39,
+    AddEndpoint = 0x3A,
+    SetManufacturerCodes = 0x3B,
+    SetConcentrator = 0x3C,
     // Radio scans and packet capture.
     EnergyScan = 0x40,
     NetworkScan = 0x41,
@@ -297,8 +300,13 @@ pub struct NetworkState {
 #[derive(Debug, Clone)]
 pub struct ConfigurePayload {
     pub role: NodeRole,
+    /// Deprecated: use `SetConcentrator`. Still honored as the starting concentrator
+    /// state, for clients that predate the command.
     pub source_routing: bool,
-    pub reserved: u7,
+    /// A router's tree depth; the coordinator's is always 0. Older clients leave these
+    /// bits reserved, as 0.
+    pub depth: u4,
+    pub reserved: u3,
     pub state: NetworkState,
 }
 
@@ -463,6 +471,7 @@ pub struct SendUnicastPayload {
     /// assigns one, so host sends cannot collide with stack-originated frames (ZDP, APS
     /// commands).
     pub aps_seq: u8,
+    /// The NWK radius (maximum hops); 0 selects the default, twice `nwkcMaxDepth` (30).
     pub radius: u8,
     pub priority: i8,
     pub route: RouteControl,
@@ -505,6 +514,7 @@ pub struct SendBroadcastPayload {
     pub dst_ep: u8,
     /// Ignored: the stack owns the APS counter space.
     pub _aps_seq: u8,
+    /// The NWK radius (maximum hops); 0 selects the default, twice `nwkcMaxDepth` (30).
     pub radius: u8,
     pub priority: i8,
     pub asdu_len: u16,
@@ -530,6 +540,7 @@ pub struct SendGroupcastPayload {
     pub src_ep: u8,
     /// Ignored: the stack owns the APS counter space.
     pub _aps_seq: u8,
+    /// The NWK radius (maximum hops); 0 selects the default, twice `nwkcMaxDepth` (30).
     pub radius: u8,
     pub priority: i8,
     pub asdu_len: u16,
@@ -626,6 +637,57 @@ pub struct SetTunablePayload {
     #[abstract_bits(length_from = name_len)]
     pub name: Vec<u8>,
     pub value: u64,
+}
+
+/// Registers a local endpoint, which the stack describes in its answers to ZDP
+/// discovery requests. It replaces an earlier registration of the same endpoint. Valid
+/// endpoints are 1 to 254.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct AddEndpointPayload {
+    pub endpoint: u8,
+    pub profile_id: u16,
+    pub device_id: u16,
+    pub device_version: u4,
+    pub reserved: u4,
+    pub input_count: u8,
+    #[abstract_bits(length_from = input_count)]
+    pub input_clusters: Vec<u16>,
+    pub output_count: u8,
+    #[abstract_bits(length_from = output_count)]
+    pub output_clusters: Vec<u16>,
+}
+
+/// The manufacturer code reported in our node descriptor to devices whose EUI64 starts
+/// with `prefix` (most significant byte first, at most 8 bytes). An empty prefix
+/// matches every device.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct ManufacturerCodeEntry {
+    pub prefix_len: u8,
+    #[abstract_bits(length_from = prefix_len)]
+    pub prefix: Vec<u8>,
+    pub code: u16,
+}
+
+/// Replaces the whole manufacturer code table. For each device, the entry with the
+/// longest matching prefix wins.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct SetManufacturerCodesPayload {
+    pub count: u8,
+    #[abstract_bits(length_from = count)]
+    pub entries: Vec<ManufacturerCodeEntry>,
+}
+
+/// Become a concentrator, advertising many-to-one routes to the node and
+/// source-routing through the route records they bring back, or stop being one. It
+/// takes effect at once.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct ConcentratorPayload {
+    pub enabled: bool,
+    pub reserved: u7,
 }
 
 #[abstract_bits]
@@ -880,6 +942,9 @@ pub enum Request {
     SetTunable(SetTunablePayload),
     CancelRequest(CancelRequestPayload),
     SendGpdf(SendGpdfPayload),
+    AddEndpoint(AddEndpointPayload),
+    SetManufacturerCodes(SetManufacturerCodesPayload),
+    SetConcentrator(ConcentratorPayload),
 }
 
 impl Request {
@@ -915,6 +980,9 @@ impl Request {
             RequestCommand::SetTunable => Self::SetTunable(require(payload)?),
             RequestCommand::CancelRequest => Self::CancelRequest(require(payload)?),
             RequestCommand::SendGpdf => Self::SendGpdf(require(payload)?),
+            RequestCommand::AddEndpoint => Self::AddEndpoint(require(payload)?),
+            RequestCommand::SetManufacturerCodes => Self::SetManufacturerCodes(require(payload)?),
+            RequestCommand::SetConcentrator => Self::SetConcentrator(require(payload)?),
         })
     }
 }

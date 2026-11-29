@@ -24,6 +24,10 @@ const DESTINATION: Nwk = Nwk(0x1234);
 const NEXT_HOP: Nwk = Nwk(0x5678);
 const GPD: GpdfTarget = GpdfTarget::Gpd(GpdId::SrcId(0x87654321));
 
+/// A sleepy device polling for its frames.
+const CHILD_NWK: Nwk = Nwk(0x2468);
+const CHILD_EUI64: Eui64 = Eui64([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+
 /// How long a held GPDF waits for its GPD to listen.
 const GPDF_LIFETIME: Duration = Duration::from_secs(1);
 
@@ -56,6 +60,40 @@ impl Fixture {
 
     fn advance(&mut self, duration: Duration) {
         self.now = self.now + duration;
+    }
+
+    /// Hold a frame for the child until it polls under `poll_address`.
+    fn hold_for_poll(&mut self, frame: &'static str, poll_address: Ieee802154Address) -> SendId {
+        let id = self.sends.enqueue_unicast(
+            Unicast {
+                frame,
+                priority: TxPriority::StackCritical,
+                confirm: Confirm::OnHandoff,
+                next_hop: CHILD_NWK,
+                poll_address: Some(poll_address),
+            },
+            self.now,
+            &self.tunables,
+        );
+        assert!(self.settled().is_empty());
+
+        id
+    }
+
+    /// The child polls, as the driver reports a MAC Data Request: under both of its
+    /// addresses. Returns the frame the poll extracts, transmitted, and what that
+    /// settles.
+    fn child_polls(&mut self) -> Option<(&'static str, Vec<Verdict>)> {
+        if !self
+            .sends
+            .poll(Some(CHILD_EUI64), Some(CHILD_NWK), self.now)
+        {
+            return None;
+        }
+
+        let mut in_flight = self.dequeue().unwrap();
+        let frame = *in_flight.frame_mut();
+        Some((frame, self.transmitted(in_flight)))
     }
 
     /// Hold a unicast to `DESTINATION` until a route to it is known.
@@ -110,11 +148,36 @@ impl Fixture {
         (request, self.settled())
     }
 
+    /// Relay a copy of another router's route request, as the driver does: three copies,
+    /// the first due now. Returns the relay and what registering it settles.
+    fn relay_route_request(&mut self) -> (SendId, Vec<Verdict>) {
+        let relay = self.sends.enqueue_broadcast(
+            Broadcast {
+                frame: "relayed route request",
+                priority: TxPriority::UserNormal,
+                schedule: Schedule::FixedInterval {
+                    interval: Duration::from_millis(254),
+                    copies_remaining: 3,
+                    next_attempt: self.now,
+                },
+            },
+            self.now,
+            &self.tunables,
+        );
+        assert!(self.settled().is_empty());
+
+        self.sends.route_request_relayed(NEXT_HOP, 1, relay);
+        (relay, self.settled())
+    }
+
     /// Run a timer pass in which the routing table offers this next hop toward
     /// `DESTINATION`. Returns what the pass settles.
     fn pass(&mut self, next_hop: Option<Nwk>) -> Vec<Verdict> {
         self.sends.tick(self.now, &self.tunables, |_| {
-            next_hop.map(|next_hop| (next_hop, None))
+            next_hop.map(|next_hop| Routed {
+                next_hop,
+                poll_address: None,
+            })
         });
         self.settled()
     }
@@ -204,6 +267,36 @@ fn test_held_unicast_waits_without_a_next_hop() {
     assert!(fixture.pass(None).is_empty());
     assert!(fixture.holding());
     assert!(fixture.dequeue().is_none());
+}
+
+// Only a unicast's first transmit is marked as such; its retries are not
+#[test]
+fn test_retry_is_not_a_first_attempt() {
+    let mut fixture = Fixture::new();
+    fixture.hold_unicast();
+    assert!(fixture.pass(Some(NEXT_HOP)).is_empty());
+
+    let in_flight = fixture.dequeue().unwrap();
+    assert!(matches!(
+        in_flight.transmit(),
+        Transmit::Unicast {
+            first_attempt: true,
+            ..
+        }
+    ));
+    let failed = Err(TransmitError::Failed(SendFailure::Cancelled));
+    assert!(fixture.report(in_flight, failed).is_empty());
+    assert!(fixture.pass(None).is_empty());
+
+    let in_flight = fixture.dequeue().unwrap();
+    assert!(matches!(
+        in_flight.transmit(),
+        Transmit::Unicast {
+            first_attempt: false,
+            ..
+        }
+    ));
+    assert_eq!(fixture.transmitted(in_flight).len(), 1);
 }
 
 // A held unicast waits for a next hop, not for a discovery: any pass that finds one
@@ -314,6 +407,61 @@ fn test_new_route_request_stops_the_one_it_replaces() {
     // Only the new request has a copy to send
     assert!(fixture.pass(None).is_empty());
     assert!(fixture.transmit_next().is_empty());
+    assert!(fixture.dequeue().is_none());
+}
+
+// A relay of a cheaper copy of a route request stops the relay of the costlier copy,
+// including the copies it has yet to send
+#[test]
+fn test_relayed_route_request_stops_the_costlier_relay() {
+    let mut fixture = Fixture::new();
+    let (first_relay, settled) = fixture.relay_route_request();
+    assert!(settled.is_empty());
+    assert!(fixture.pass(None).is_empty());
+    assert!(fixture.transmit_next().is_empty());
+
+    let (_, settled) = fixture.relay_route_request();
+    assert_eq!(settled, [cancelled(first_relay)]);
+
+    // Only the new relay has a copy to send
+    assert!(fixture.pass(None).is_empty());
+    assert!(fixture.transmit_next().is_empty());
+    assert!(fixture.dequeue().is_none());
+}
+
+// A schedule with no copies at all never reaches the air: it fails as a handoff timeout
+// on its first pass instead of looking for a radio failure that never happened.
+#[test]
+fn test_broadcast_without_copies_fails_on_first_pass() {
+    let mut fixture = Fixture::new();
+    let schedules = [
+        Schedule::PassiveAck {
+            key: (DESTINATION, 1),
+            copies_remaining: 0,
+            next_attempt: fixture.now,
+        },
+        Schedule::FixedInterval {
+            interval: Duration::from_millis(254),
+            copies_remaining: 0,
+            next_attempt: fixture.now,
+        },
+    ];
+    let ids = schedules.map(|schedule| {
+        fixture.sends.enqueue_broadcast(
+            Broadcast {
+                frame: "broadcast",
+                priority: TxPriority::UserNormal,
+                schedule,
+            },
+            fixture.now,
+            &fixture.tunables,
+        )
+    });
+
+    assert_eq!(
+        fixture.pass(None),
+        ids.map(|id| (id, Err(SendFailure::HandoffTimeout)))
+    );
     assert!(fixture.dequeue().is_none());
 }
 
@@ -519,4 +667,48 @@ fn test_gpdf_cancel_and_abandon() {
     let (second, _) = fixture.hold_gpdf("second");
     fixture.sends.abandon();
     assert_eq!(fixture.settled(), [cancelled(second)]);
+}
+
+// The leave answering a poll from an unknown device waits under its short address,
+// every other held frame under the EUI64. A poll matches both and extracts the oldest
+// first.
+#[test]
+fn test_poll_extracts_the_oldest_frame_under_either_address() {
+    let mut fixture = Fixture::new();
+    let leave = fixture.hold_for_poll("stale leave", Ieee802154Address::Nwk(CHILD_NWK));
+    let response = fixture.hold_for_poll("rejoin response", Ieee802154Address::Eui64(CHILD_EUI64));
+
+    let (frame, settled) = fixture.child_polls().unwrap();
+    assert_eq!(frame, "stale leave");
+    assert_eq!(settled, [(leave, Ok(()))]);
+    let (frame, settled) = fixture.child_polls().unwrap();
+    assert_eq!(frame, "rejoin response");
+    assert_eq!(settled, [(response, Ok(()))]);
+    assert!(fixture.child_polls().is_none());
+}
+
+// A rejoin drops the leave held under the device's short address, so the device's
+// next poll extracts its rejoin response instead of being told to leave again. The
+// frames held under its EUI64 are kept.
+#[test]
+fn test_dropping_by_short_address_keeps_frames_held_under_the_eui64() {
+    let mut fixture = Fixture::new();
+    let leave = fixture.hold_for_poll("stale leave", Ieee802154Address::Nwk(CHILD_NWK));
+    let response = fixture.hold_for_poll("rejoin response", Ieee802154Address::Eui64(CHILD_EUI64));
+
+    fixture.sends.drop_indirect_unicasts(None, CHILD_NWK);
+    assert_eq!(
+        fixture.settled(),
+        [(
+            leave,
+            Err(SendFailure::IndirectExpired {
+                destination: Ieee802154Address::Nwk(CHILD_NWK)
+            })
+        )]
+    );
+
+    let (frame, settled) = fixture.child_polls().unwrap();
+    assert_eq!(frame, "rejoin response");
+    assert_eq!(settled, [(response, Ok(()))]);
+    assert!(fixture.child_polls().is_none());
 }

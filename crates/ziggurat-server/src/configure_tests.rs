@@ -27,6 +27,7 @@ fn payload(
     proto::ConfigurePayload {
         role: proto::NodeRole::Coordinator,
         source_routing: false,
+        depth: 0,
         state: proto::NetworkState {
             channel: 15,
             nwk_update_id: 0,

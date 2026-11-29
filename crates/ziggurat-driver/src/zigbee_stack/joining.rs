@@ -111,9 +111,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 device_type,
                 rx_on_when_idle: request.receive_on_when_idle,
                 device_timeout,
-                relationship: neighbors::Relationship::Child,
+                // Spec 3.6.1.6.1.3: only a NWK-secured rejoin authenticates a child on
+                // attachment; an associated one is authenticated by its first
+                // NWK-secured frame (4.3.1.2 step 8)
+                relationship: neighbors::Relationship::UnauthenticatedChild,
             },
             self.core_now(),
+            self.activity_params(),
         );
 
         // A new child deadline may precede everything the maintenance task knows
@@ -397,10 +401,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
     }
 
-    pub(super) fn is_neighbor(&self, nwk: Nwk) -> bool {
-        self.core().nib.neighbors.has_network_address(nwk)
-    }
-
     /// Register an install-code-derived link key for a device expected to join:
     /// an `apsDeviceKeyPairSet` entry with `PROVISIONAL_KEY` attributes that
     /// replaces the well-known key for that device's network key delivery.
@@ -624,8 +624,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Send a serialized APS frame to an on-network device, with NWK security. Direct
-    /// children do not participate in route discovery, so they are addressed directly.
+    /// Send a serialized APS frame to an on-network device, with NWK security.
     fn send_secured_aps_payload(
         &self,
         destination: Nwk,
@@ -640,7 +639,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.send_unicast(Unicast {
             frame: nwk_frame,
             security: NwkSecurityMode::NetworkKey,
-            mode: if self.is_neighbor(destination) {
+            mode: if self.sends_directly_to(destination) {
                 SendMode::Direct
             } else {
                 SendMode::Route(RouteDirective::StackDecides)
@@ -706,13 +705,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
+        // Spec 4.7.3.8 step 2: the request must be secured with the device's key-pair
+        // entry. The network key is no such entry and any device on the network holds
+        // it, so it must not replace a pending key the device may already have received.
+        if !applied_key.is_link_key() {
+            tracing::warn!("Ignoring request key from {source_ieee:?} not secured with a link key");
+            return;
+        }
+
         tracing::info!("Sending a new trust center link key to {source_ieee:?}");
 
-        let new_key = self
-            .core()
-            .aib
-            .aps_security
-            .issue_device_key(source_ieee, Key(crate::rng::random_array::<R, 16>()));
+        let new_key = self.core().aib.aps_security.issue_device_key(
+            source_ieee,
+            Key(crate::rng::random_array::<R, 16>()),
+            applied_key,
+        );
 
         // The key is persisted only once the device proves possession via Verify-Key
         // (see `handle_verify_key`); a device that never completes the exchange must not
@@ -1138,6 +1145,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         tracing::info!("Device {source_ieee:?} is rejoining as {assigned_nwk:?}");
 
+        // A poll the device sent while it had no neighbor entry queued a leave under
+        // its short address, telling it to rejoin. It just did, and a poll extracts the
+        // oldest frame first: a sleepy device would get that leave ahead of its rejoin
+        // response and leave again. Only such leaves wait for a poll under a short
+        // address (every other held frame waits under the EUI64). One meant for another
+        // device claiming the same address is queued again on that device's next poll.
+        self.drop_indirect_transactions(None, requested_nwk);
+
         self.update_nwk_eui64_mapping(assigned_nwk, source_ieee);
 
         // Spec 3.6.10.5: end device children start with the default keepalive
@@ -1161,6 +1176,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 },
             },
             self.core_now(),
+            self.activity_params(),
         );
 
         // A new child deadline may precede everything the maintenance task knows

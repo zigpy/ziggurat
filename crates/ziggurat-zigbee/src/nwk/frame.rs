@@ -15,6 +15,7 @@ use num_enum::TryFromPrimitive;
 use educe::Educe;
 
 use crate::ParseError;
+use crate::constants::MAX_DEPTH;
 use crate::nwk::commands::NwkCommand;
 
 use crate::crypto::{DecryptionError, MIC_LENGTH, decrypt_ccm, encrypt_ccm, split_mic};
@@ -36,6 +37,11 @@ pub const BROADCAST_ALL_DEVICES: Nwk = Nwk(0xFFFF);
 pub const BROADCAST_RX_ON_WHEN_IDLE: Nwk = Nwk(0xFFFD);
 pub const BROADCAST_ALL_ROUTERS_AND_COORDINATOR: Nwk = Nwk(0xFFFC);
 pub const BROADCAST_LOW_POWER_ROUTERS: Nwk = Nwk(0xFFFB);
+
+/// Spec Table 3-80: addresses 0xFFF8 to 0xFFFF are broadcast addresses.
+pub const fn is_broadcast(address: Nwk) -> bool {
+    address.as_u16() >= 0xFFF8
+}
 
 #[abstract_bits(bits = 2)]
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Clone, Copy)]
@@ -398,6 +404,12 @@ impl NwkFrame {
         self
     }
 
+    /// Set the radius from an `NLDE-DATA.request` Radius parameter: 0 keeps the default
+    /// of twice `nwkcMaxDepth` (spec 3.2.1.1.3), anything else is used as is.
+    pub const fn with_requested_radius(self, radius: u8) -> Self {
+        self.with_radius(if radius == 0 { 2 * MAX_DEPTH } else { radius })
+    }
+
     /// Frames sent via `transmit_*` (relays, retried route request broadcasts) keep
     /// this sequence number; frames sent via `send_*` have it rewritten.
     pub const fn with_sequence_number(mut self, sequence_number: u8) -> Self {
@@ -606,6 +618,34 @@ impl NwkFrame {
         write_frame(|writer| self.serialize(writer, Some(key)))
             .expect("the NWK frame fits in an MSDU")
     }
+
+    /// The bytes the frame leaves free in an 802.15.4 frame with short addresses, or
+    /// `None` if it does not fit. A secured frame is measured with its auxiliary header
+    /// and MIC. Encryption does not change the length, so the frame is only serialized.
+    pub fn spare_room(&self) -> Option<usize> {
+        let aux_header = self.nwk_header.frame_control.security.then(|| {
+            self.aux_header
+                .as_ref()
+                .expect("a secured frame is measured with its auxiliary header")
+        });
+
+        let bytes = write_frame::<MAX_PHY_PACKET_SIZE>(|writer| {
+            self.nwk_header.serialize(writer)?;
+            if let Some(aux_header) = aux_header {
+                aux_header.serialize(writer)?;
+            }
+            self.payload.serialize(writer)
+        })
+        .ok()?;
+
+        let mic = if aux_header.is_some() { MIC_LENGTH } else { 0 };
+        MAX_PHY_PACKET_SIZE.checked_sub(MAC_FRAME_OVERHEAD + bytes.len() + mic)
+    }
+
+    /// Whether the frame fits an 802.15.4 frame with short addresses.
+    pub fn fits(&self) -> bool {
+        self.spare_room().is_some()
+    }
 }
 
 /// A NWK frame ready to go into an 802.15.4 data frame, encrypted under `key` as it is
@@ -692,6 +732,29 @@ mod test {
         assert_eq!(decrypted_nwk_frame.encrypt(&key), bytes);
     }
 
+    // The size check without encryption agrees with the encrypted frame at every
+    // payload length
+    #[test]
+    fn test_fits_matches_the_encrypted_length() {
+        let bytes =
+            hex!("0802426b00000f2e287a0a0000a8ef171e004b120000f7a7e37b47adb47593c8a375c98ba6");
+        let key = Key::from_hex("e8785a1ed5996b3ef715cb3fbdd69187");
+        let mut frame = EncryptedNwkFrame::from_bytes(&bytes)
+            .unwrap()
+            .decrypt(&key)
+            .unwrap();
+
+        for length in 0..=MAX_NSDU_SIZE {
+            frame.payload = NwkPayload::Opaque(Nsdu::from_slice(&vec![0; length]).unwrap());
+
+            let encrypted_fits =
+                write_frame::<MAX_PHY_PACKET_SIZE>(|writer| frame.serialize(writer, Some(&key)))
+                    .is_ok_and(|bytes| MAC_FRAME_OVERHEAD + bytes.len() <= MAX_PHY_PACKET_SIZE);
+
+            assert_eq!(frame.fits(), encrypted_fits, "payload length {length}");
+        }
+    }
+
     #[test]
     fn test_source_route() {
         let bytes =
@@ -754,5 +817,51 @@ mod test {
         // Make sure encryption is round trip
         assert_eq!(nwk_frame.to_bytes(), bytes);
         assert_eq!(decrypted_nwk_frame.encrypt(&key), bytes);
+    }
+
+    #[test]
+    fn test_requested_radius_zero_selects_default() {
+        let frame = NwkFrame {
+            nwk_header: NwkHeader {
+                frame_control: NwkFrameControl {
+                    frame_type: NwkFrameType::Data,
+                    protocol_version: 2,
+                    discover_route: NwkRouteDiscovery::Enable,
+                    multicast: false,
+                    security: true,
+                    source_route: false,
+                    destination: false,
+                    extended_source: false,
+                    end_device_initiator: false,
+                    reserved1: 0,
+                },
+                destination: Nwk(0x1234),
+                source: Nwk(0x0000),
+                radius: 7,
+                sequence_number: 0,
+                destination_ieee: None,
+                source_ieee: None,
+                multicast_control: None,
+                source_route: None,
+            },
+            aux_header: None,
+            payload: NwkPayload::Opaque(Nsdu::new()),
+        };
+
+        let radius = |requested| {
+            frame
+                .clone()
+                .with_requested_radius(requested)
+                .nwk_header
+                .radius
+        };
+
+        // Spec 3.2.1.1.3: a radius of 0 means twice nwkcMaxDepth
+        assert_eq!(radius(0), 2 * MAX_DEPTH);
+
+        // Any other radius is used as is
+        assert_eq!(radius(1), 1);
+        assert_eq!(radius(10), 10);
+        assert_eq!(radius(u8::MAX), u8::MAX);
     }
 }
