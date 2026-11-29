@@ -1108,7 +1108,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     // If the application has not registered any endpoints, we should
                     // assume it expects to handle ZCL and ZDO itself. This will be
                     // removed by Home Assistant Core 2027.1.0.
-                    let passthrough_zcl_zdo = self.core().descriptors.has_endpoints();
+                    let passthrough_zcl_zdo = !self.core().descriptors.has_endpoints();
                     self.handle_zdp_frame(
                         &nwk_frame,
                         &aps_frame,
