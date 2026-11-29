@@ -1,0 +1,50 @@
+[package]
+name = "ziggurat-idf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Ziggurat as a C staticlib for an ESP-IDF app, driving an OpenThread RCP over Spinel"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ziggurat-phy = { path = "../ziggurat-phy" }
+ziggurat-phy-spinel = { path = "../ziggurat-phy-spinel", default-features = false, features = ["embassy"] }
+ziggurat-ieee-802154 = { path = "../ziggurat-ieee-802154" }
+ziggurat-zigbee = { path = "../ziggurat-zigbee" }
+ziggurat-driver = { path = "../ziggurat-driver", default-features = false, features = ["embassy"] }
+ziggurat-protocol = { path = "../ziggurat-protocol" }
+cobs = { version = "0.5", default-features = false, features = ["alloc"] }
+# No arch/executor feature: the raw executor is polled from a FreeRTOS task via
+# ziggurat_process(), with __pender provided here.
+embassy-executor = "0.10"
+embassy-sync = "0.8"
+embassy-time-driver = "0.2"
+# The stack polls timers inside its own combinators, whose wakers the integrated timer
+# queue rejects
+embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
+embedded-io-async = "0.7"
+critical-section = "1"
+subtle = { version = "2", default-features = false }
+tracing = { version = "0.1", default-features = false }
+
+[build-dependencies]
+cbindgen = "0.29"
+
+[profile.release]
+opt-level = "s"
+debug = false
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# Standalone workspace: only builds for xtensa-esp32s3-none-elf; excluded from the host
+# workspace.
+[workspace]
+
+# radium 0.7 (under bitvec, under abstract-bits) guesses its atomic widths from the target
+# name and assumes 64-bit atomics on Xtensa; the vendored copy knows better.
+[patch.crates-io]
+radium = { path = "vendor/radium" }

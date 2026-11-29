@@ -1,0 +1,8 @@
+# The second ZBT-2 router (USB serial 1020BA755DA8): zbt2-ziggurat.yaml with its own name.
+
+substitutions:
+  name: zbt2-ziggurat-b
+  friendly_name: ZBT-2 Ziggurat B
+
+packages:
+  base: !include zbt2-ziggurat.yaml
