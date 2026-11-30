@@ -4,6 +4,7 @@
 //! `configure`, `send_aps`, beacons, and notifications. Shared verbatim by the
 //! embedded firmware and the host server so the two cannot drift.
 
+use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -11,13 +12,12 @@ use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::zigbee_stack::aps_security::TclkFlavor;
 use ziggurat_driver::zigbee_stack::{
     ApsAck, DeliveryError, DeviceLeaveReason, EnqueueError, GpdId, GpdfTarget, HostRoute,
-    NetworkBeacon, NetworkConfig, NwkDeviceType, RouteDirective, SendHandle, TclkSeed, TxPriority,
-    ZigbeeNotification, ZigbeeStack,
+    NetworkBeacon, NetworkParams, NwkDeviceType, Persisted, RouteDirective, SendHandle, TclkSeed,
+    TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::nwk::frame::NwkSecurityHeaderKeyId;
-use ziggurat_zigbee::nwk::neighbors::{ChildDescriptor, Relationship};
 use ziggurat_zigbee::nwk::routing;
 use ziggurat_zigbee::zdp::descriptors::ManufacturerCode;
 use ziggurat_zigbee::zdp::{SimpleDescriptor, MAX_DESCRIPTOR_SIZE};
@@ -26,41 +26,38 @@ use crate::send_tracker::{ConfirmKind, SendTracker};
 
 use crate::wire::*;
 
-/// Child entries restored from a backup re-negotiate their real timeout at the
-/// first keepalive; until then they age out after a conservative day.
-const RESTORED_CHILD_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Map a `configure` payload to the driver's `NetworkConfig`. The caller restores
-/// the APS frame counter from `payload.state.aps_frame_counter` after construction.
-pub fn network_config(payload: &ConfigurePayload) -> NetworkConfig {
+/// The persisted state a `configure` payload carries.
+pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
     let state = &payload.state;
-    NetworkConfig {
-        role: match payload.role {
-            NodeRole::Router => NwkDeviceType::Router,
-            NodeRole::Coordinator => NwkDeviceType::Coordinator,
-        },
-        channel: state.channel,
-        update_id: state.nwk_update_id,
-        pan_id: state.pan_id,
-        extended_pan_id: state.extended_pan_id,
-        network_address: state.nwk_address,
-        ieee_address: state.ieee_address,
-        network_key: state.network_key.clone(),
-        network_key_seq_number: state.network_key_seq,
-        network_key_tx_counter: state.network_key_tx_counter,
-        tc_link_key: state.tc_link_key.clone(),
-        aps_frame_counter: state.aps_frame_counter,
-        tclk_seed: state.has_tclk_seed.then(|| TclkSeed {
-            seed: state.tclk_seed.clone(),
-            flavor: match state.tclk_flavor {
-                TclkFlavorId::Ezsp => TclkFlavor::Ezsp,
-                TclkFlavorId::ZStack => TclkFlavor::ZStack,
+    vec![
+        Persisted::Network(NetworkParams {
+            role: match payload.role {
+                NodeRole::Router => NwkDeviceType::Router,
+                NodeRole::Coordinator => NwkDeviceType::Coordinator,
             },
+            pan_id: state.pan_id,
+            extended_pan_id: state.extended_pan_id,
+            network_address: state.nwk_address,
+            ieee_address: state.ieee_address,
+            network_key: state.network_key.clone(),
+            network_key_seq_number: state.network_key_seq,
+            tc_link_key: state.tc_link_key.clone(),
+            tclk_seed: state.has_tclk_seed.then(|| TclkSeed {
+                seed: state.tclk_seed.clone(),
+                flavor: match state.tclk_flavor {
+                    TclkFlavorId::Ezsp => TclkFlavor::Ezsp,
+                    TclkFlavorId::ZStack => TclkFlavor::ZStack,
+                },
+            }),
+            depth: payload.depth,
         }),
-        depth: payload.depth,
-        concentrator: payload.source_routing,
-        tx_power: Some(state.tx_power),
-    }
+        Persisted::Channel {
+            channel: state.channel,
+            update_id: state.nwk_update_id,
+        },
+        Persisted::NwkFrameCounter(state.network_key_tx_counter),
+        Persisted::ApsFrameCounter(state.aps_frame_counter),
+    ]
 }
 
 pub fn network_info_payload<P: RadioPhy, R: Runtime>(
@@ -170,16 +167,12 @@ pub fn apply_key_table<P: RadioPhy, R: Runtime>(
     stack: &ZigbeeStack<P, R>,
     payload: LoadKeyTablePayload,
 ) {
-    let mut core = stack.state.core.lock();
     for entry in payload.entries {
-        core.aib
-            .aps_security
-            .restore_device_key(entry.partner_ieee, entry.key);
-        if entry.rx_counter != 0 {
-            core.aib
-                .aps_security
-                .restore_incoming_frame_counter(entry.partner_ieee, entry.rx_counter);
-        }
+        stack.restore(Persisted::LinkKey {
+            ieee: entry.partner_ieee,
+            key: entry.key,
+            rx_counter: entry.rx_counter,
+        });
     }
 }
 
@@ -187,28 +180,17 @@ pub fn apply_children<P: RadioPhy, R: Runtime>(
     stack: &ZigbeeStack<P, R>,
     payload: LoadChildrenPayload,
 ) {
-    let now = stack.core_now();
-    let mut core = stack.state.core.lock();
     for entry in payload.entries {
-        let device_type = match entry.flags.device_type {
-            ChildDeviceType::Router => NwkDeviceType::Router,
-            // Unknown restores as an end device (the safe frame-pending default).
-            ChildDeviceType::Unknown | ChildDeviceType::EndDevice => NwkDeviceType::EndDevice,
-        };
-        core.nib.neighbors.restore_child(
-            ChildDescriptor {
-                eui64: entry.ieee,
-                network_address: entry.nwk,
-                device_type,
-                rx_on_when_idle: entry.flags.rx_on_when_idle,
-                device_timeout: (device_type == NwkDeviceType::EndDevice)
-                    .then_some(RESTORED_CHILD_TIMEOUT),
-                relationship: Relationship::Child,
+        stack.restore(Persisted::Child {
+            ieee: entry.ieee,
+            nwk: entry.nwk,
+            device_type: match entry.flags.device_type {
+                ChildDeviceType::Router => NwkDeviceType::Router,
+                // Unknown restores as an end device (the safe frame-pending default).
+                ChildDeviceType::Unknown | ChildDeviceType::EndDevice => NwkDeviceType::EndDevice,
             },
-            now,
-            stack.activity_params(),
-        );
-        core.nib.address_map.update_mapping(entry.ieee, entry.nwk);
+            rx_on_when_idle: entry.flags.rx_on_when_idle,
+        });
     }
 }
 
@@ -216,9 +198,11 @@ pub fn apply_address_cache<P: RadioPhy, R: Runtime>(
     stack: &ZigbeeStack<P, R>,
     payload: LoadAddressCachePayload,
 ) {
-    let mut core = stack.state.core.lock();
     for entry in payload.entries {
-        core.nib.address_map.update_mapping(entry.ieee, entry.nwk);
+        stack.restore(Persisted::Address {
+            ieee: entry.ieee,
+            nwk: entry.nwk,
+        });
     }
 }
 
@@ -226,15 +210,12 @@ pub fn apply_route_table<P: RadioPhy, R: Runtime>(
     stack: &ZigbeeStack<P, R>,
     payload: LoadRouteTablePayload,
 ) {
-    let mut core = stack.state.core.lock();
     for entry in payload.entries {
-        core.nib.routing.restore_route(
-            entry.destination,
-            entry.next_hop,
-            entry.path_cost,
-            stack.core_now(),
-            stack.activity_params(),
-        );
+        stack.restore(Persisted::Route {
+            destination: entry.destination,
+            next_hop: entry.next_hop,
+            path_cost: entry.path_cost,
+        });
     }
 }
 
@@ -242,11 +223,11 @@ pub fn apply_source_routes<P: RadioPhy, R: Runtime>(
     stack: &ZigbeeStack<P, R>,
     payload: LoadSourceRoutesPayload,
 ) {
-    let mut core = stack.state.core.lock();
     for entry in payload.entries {
-        core.nib
-            .routing
-            .store_route_record(entry.destination, entry.relays);
+        stack.restore(Persisted::SourceRoute {
+            destination: entry.destination,
+            relays: entry.relays,
+        });
     }
 }
 

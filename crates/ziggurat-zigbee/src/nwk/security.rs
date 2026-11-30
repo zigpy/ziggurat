@@ -46,16 +46,11 @@ pub struct NwkSecurity {
 }
 
 impl NwkSecurity {
-    pub fn new(
-        key: Key,
-        key_seq_number: u8,
-        outgoing_frame_counter: u32,
-        persist_interval: u32,
-    ) -> Self {
+    pub fn new(key: Key, key_seq_number: u8, persist_interval: u32) -> Self {
         Self {
             primary: NwkSecurityDescriptor {
                 key_seq_number,
-                outgoing_frame_counter,
+                outgoing_frame_counter: 0,
                 incoming_frame_counter_set: FlatMap::new(),
                 key,
                 network_key_type: NetworkKeyType::Standard,
@@ -87,6 +82,12 @@ impl NwkSecurity {
 
     pub const fn outgoing_frame_counter(&self) -> u32 {
         self.primary.outgoing_frame_counter
+    }
+
+    /// Restore the outgoing frame counter persisted by the client. Never moves it
+    /// backwards.
+    pub fn restore_outgoing_frame_counter(&mut self, counter: u32) {
+        self.primary.outgoing_frame_counter = self.primary.outgoing_frame_counter.max(counter);
     }
 
     /// Advance the outgoing security frame counter. The counter must never wrap:

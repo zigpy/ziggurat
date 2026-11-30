@@ -34,8 +34,8 @@ use ziggurat_zigbee::nwk::commands::{
 
 use super::{
     AddrConflictSource, Broadcast, Confirm, DeviceLeaveReason, EnqueueError, Frame, JoinKind,
-    NwkDeviceType, NwkSecurityMode, RadioPhy, RouteDirective, SendHandle, SendMode, TxPolicy,
-    TxPriority, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
+    NwkDeviceType, NwkSecurityMode, Persisted, RadioPhy, RouteDirective, SendHandle, SendMode,
+    TxPolicy, TxPriority, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -411,14 +411,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Reset a joining device's link key state. The provisional key kept in effect,
-    /// if any, is sent to the client so the device survives a stack restart.
+    /// if any, is persisted so the device survives a stack restart.
     fn begin_join(&self, ieee: Eui64) {
         let provisional_key = self.core().aib.aps_security.begin_join(ieee);
 
         if let Some(key) = provisional_key {
             tracing::info!("Device {ieee:?} is joining with its provisional link key");
 
-            self.push_notification(ZigbeeNotification::LinkKeyUpdate { ieee, key });
+            self.persist(Persisted::LinkKey {
+                ieee,
+                key,
+                rx_counter: 0,
+            });
         }
     }
 
@@ -824,10 +828,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
                 // Persist only now that the device has proven possession (spec 4.7.3.3):
                 // the pending key has been promoted to the device's active key.
-                let key = self.core().aib.aps_security.device_link_key(source_ieee);
-                self.push_notification(ZigbeeNotification::LinkKeyUpdate {
+                let core = self.core();
+                let key = core.aib.aps_security.device_link_key(source_ieee);
+                let rx_counter = core
+                    .aib
+                    .aps_security
+                    .incoming_frame_counter(source_ieee)
+                    .unwrap_or(0);
+                drop(core);
+
+                self.persist(Persisted::LinkKey {
                     ieee: source_ieee,
                     key,
+                    rx_counter,
                 });
 
                 APS_STATUS_SUCCESS

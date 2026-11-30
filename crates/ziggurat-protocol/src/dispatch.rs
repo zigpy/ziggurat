@@ -15,7 +15,7 @@ use core::time::Duration;
 use futures::future::{join, join3, select, Either};
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
-use ziggurat_driver::zigbee_stack::{SendHandle, ZigbeeStack};
+use ziggurat_driver::zigbee_stack::{Nvram, SendHandle, ZigbeeStack};
 use ziggurat_driver::ziggurat::{StackState, StartError, Subscription, Ziggurat};
 use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
 
@@ -48,8 +48,8 @@ pub trait Frames: Send {
 pub struct Closed;
 
 /// Serves any number of sessions on one `Ziggurat`.
-pub struct Server<P: RadioPhy, R: Runtime> {
-    ziggurat: Arc<Ziggurat<P, R>>,
+pub struct Server<P: RadioPhy, R: Runtime, N: Nvram> {
+    ziggurat: Arc<Ziggurat<P, R, N>>,
     /// The platform field of the version string, e.g. `EFR32`.
     platform_info: &'static str,
     /// Reboots the board on a hard reset. Without one, a hard reset resets the radio.
@@ -58,9 +58,9 @@ pub struct Server<P: RadioPhy, R: Runtime> {
     last_reset: Mutex<Option<Vec<u8>>>,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Server<P, R> {
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Server<P, R, N> {
     pub const fn new(
-        ziggurat: Arc<Ziggurat<P, R>>,
+        ziggurat: Arc<Ziggurat<P, R, N>>,
         platform_info: &'static str,
         reboot: Option<fn() -> !>,
     ) -> Self {
@@ -153,8 +153,8 @@ enum CaptureChange<C> {
 }
 
 /// What one connection owns, for as long as it is served.
-struct Session<'a, P: RadioPhy, R: Runtime> {
-    server: &'a Server<P, R>,
+struct Session<'a, P: RadioPhy, R: Runtime, N: Nvram> {
+    server: &'a Server<P, R, N>,
     /// Every frame bound for the client, in the order it is written.
     outbound: Outbound,
     /// The sends of this session, by its request IDs. Its wake says a send resolved.
@@ -166,8 +166,8 @@ struct Session<'a, P: RadioPhy, R: Runtime> {
     client_gone: Notify,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
-    fn ziggurat(&self) -> &Ziggurat<P, R> {
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P, R, N> {
+    fn ziggurat(&self) -> &Ziggurat<P, R, N> {
         &self.server.ziggurat
     }
 
@@ -529,8 +529,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
         Ok(Response::Empty)
     }
 
-    /// Replace any network. The transmit power reaches the radio when the network
-    /// starts. This session's capture stops.
+    /// Replace any network. This session's capture stops.
     async fn handle_configure(
         &self,
         request: ConfigurePayload,
@@ -538,11 +537,25 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
     ) -> Result<Response, Error> {
         *capture_change = Some(CaptureChange::Stop);
 
-        self.ziggurat()
-            .configure(bridge::network_config(&request))
+        let built = self
+            .ziggurat()
+            .configure(
+                bridge::configure_state(&request),
+                request.source_routing,
+                request.state.tx_power,
+            )
             .await;
 
-        Ok(Response::Empty)
+        match built {
+            Ok(stack) => {
+                stack.expect("Configure carries a network");
+                Ok(Response::Empty)
+            }
+            Err(e) => {
+                tracing::warn!("Failed to set the transmit power: {e}");
+                Err(Status::RadioError.into())
+            }
+        }
     }
 
     async fn handle_start_network(&self) -> Result<Response, Error> {

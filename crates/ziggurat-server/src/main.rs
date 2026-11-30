@@ -31,7 +31,8 @@ type Phy = SpinelPhy<TokioRuntime>;
 /// How long to wait before asking a starting RCP again.
 const STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-type HostServer = Server<Phy, TokioRuntime>;
+// The client keeps the network's state and pushes it back through commands
+type HostServer = Server<Phy, TokioRuntime, ()>;
 
 async fn listen(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     match listen_addr.strip_prefix("unix:") {
@@ -449,7 +450,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             phy,
             TokioSpawner::default(),
             Application::default,
+            || (),
         ));
+        // The NVRAM stores nothing, so no network starts and the settings are unused
+        ziggurat.boot(false, 0).await?;
+
         // The host cannot reboot: a hard reset resets the RCP
         let server = Arc::new(Server::new(ziggurat, "POSIX", None));
 

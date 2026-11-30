@@ -315,11 +315,17 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     let phy = Arc::new(OtLinkPhy::new(&LINK_OPS));
 
     // The client answers ZCL for the coordinator: the stack serves no endpoints
-    let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime>::new(
+    let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime, ()>::new(
         phy,
         EmbassySpawner::new(spawner),
         Application::default,
+        || (),
     ));
+    // The NVRAM stores nothing, so no network starts and the settings are unused
+    ziggurat
+        .boot(false, 0)
+        .await
+        .expect("No stored network to start");
     let server = Server::new(ziggurat, PLATFORM_INFO, Some(reboot));
 
     let mut reset_info = [0u8; 512];
