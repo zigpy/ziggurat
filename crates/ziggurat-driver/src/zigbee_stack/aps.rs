@@ -155,7 +155,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 return;
             };
 
-            self.persist_aps_frame_counter();
+            self.reserve_aps_frame_counters();
             encrypted.to_bytes()
         } else {
             ack_frame.to_bytes()
@@ -305,7 +305,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 .encrypt_data(destination_eui64, &aps_frame);
             match encrypted {
                 Some(encrypted) => {
-                    self.persist_aps_frame_counter();
+                    self.reserve_aps_frame_counters();
                     write_frame(|writer| encrypted.serialize(writer))
                 }
                 None => return Err(EnqueueError::SecurityUnavailable),
