@@ -1020,6 +1020,7 @@ impl Response {
 
 /// A failed reply. The client always branches on the `Status` byte that leads the
 /// body; each variant serializes that status's tail (nothing, for most of them).
+#[derive(Debug)]
 pub enum Error {
     Status(Status),
     /// `Status::RateLimited` with a machine-readable retry delay, so the host can pace

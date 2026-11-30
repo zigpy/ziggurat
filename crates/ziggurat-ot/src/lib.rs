@@ -7,8 +7,8 @@
 //! from OpenThread's main-loop context, never an ISR.
 //!
 //! Everything above the FFI boundary is the same machinery as the standalone ESP
-//! firmware: `ziggurat-driver` on the embassy runtime, the `ziggurat-ncp-api`
-//! protocol, and a `RadioPhy` (here `ziggurat-phy-otlink` over `otLinkRaw*`).
+//! firmware: `ziggurat-driver` on the embassy runtime, the `ziggurat-protocol`
+//! dispatcher, and a `RadioPhy` (here `ziggurat-phy-otlink` over `otLinkRaw*`).
 
 #![no_std]
 
@@ -67,11 +67,13 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 
-use ziggurat_driver::runtime::{install_random_source, EmbassySpawner};
+use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner};
 use ziggurat_ieee_802154::types::Eui64;
-use ziggurat_ncp_api::{self as api, App, Platform, OUTBOUND};
 use ziggurat_phy::TxResult;
 use ziggurat_phy_otlink::OtLinkPhy;
+use ziggurat_protocol::dispatch::{App, Platform};
+use ziggurat_protocol::outbound::Outbound;
+use ziggurat_zigbee::zcl::application::Application;
 
 use link_ops::LINK_OPS;
 
@@ -304,7 +306,9 @@ mod executor {
 struct OtPlatform;
 
 impl Platform for OtPlatform {
-    fn hw_eui64(&self) -> Eui64 {
+    type Runtime = EmbassyRuntime;
+
+    async fn hw_eui64(&self) -> Eui64 {
         let mut bytes = [0u8; 8];
         unsafe { platform::ziggurat_platform_hw_eui64(bytes.as_mut_ptr()) };
         Eui64::from_be_bytes(bytes)
@@ -314,7 +318,7 @@ impl Platform for OtPlatform {
         PLATFORM_INFO
     }
 
-    fn hard_reset(&self) -> ! {
+    fn hard_reset(&self) {
         unsafe { platform::ziggurat_platform_hard_reset() };
         loop {
             core::hint::spin_loop();
@@ -327,25 +331,21 @@ impl Platform for OtPlatform {
             ziggurat_phy_otlink::rx_dropped(),
         )
     }
-}
 
-static PLATFORM: OtPlatform = OtPlatform;
+    // The client answers ZCL for the coordinator: the stack serves no endpoints
+    fn application(&self) -> Application {
+        Application::default()
+    }
+}
 
 #[embassy_executor::task]
 async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     let phy = Arc::new(OtLinkPhy::new(&LINK_OPS));
 
-    let mut app = App {
-        phy,
-        spawner: EmbassySpawner::new(spawner),
-        platform: &PLATFORM,
-        stack: None,
-        started: false,
-        capture_stop: None,
-        sends: api::new_send_tracker(),
-    };
+    let mut app = App::new(phy, EmbassySpawner::new(spawner), OtPlatform);
+    spawner.spawn(host_pump(app.outbound()).unwrap());
 
-    api::emit_hello(false).await;
+    app.emit_hello();
 
     let mut reset_info = [0u8; 512];
     let len = unsafe {
@@ -353,21 +353,21 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     };
     if let Ok(message) = core::str::from_utf8(&reset_info[..len]) {
         if !message.is_empty() {
-            api::emit_last_reset(message).await;
+            app.emit_last_reset(message);
         }
     }
 
     loop {
         let frame = INBOUND.receive().await;
-        api::handle_frame(&mut app, &frame).await;
+        app.handle_frame(&frame).await;
     }
 }
 
-/// Drain outbound JSON lines into the host tunnel, honoring NCP-buffer backpressure.
+/// Drain outbound frames into the host tunnel, honoring NCP-buffer backpressure.
 #[embassy_executor::task]
-async fn host_pump() {
+async fn host_pump(outbound: Arc<Outbound>) {
     loop {
-        let line = OUTBOUND.receive().await;
+        let line = outbound.recv().await;
         loop {
             HOST_READY.reset();
             if unsafe { platform::ziggurat_platform_host_send(line.as_ptr(), line.len()) } {
@@ -398,7 +398,6 @@ pub extern "C" fn ziggurat_start() {
     let spawner = executor::init();
     let send_spawner = spawner.make_send();
     spawner.spawn(ziggurat_main(send_spawner).unwrap());
-    spawner.spawn(host_pump().unwrap());
 }
 
 /// Poll the executor. Call from the superloop whenever `ziggurat_platform_wake` was

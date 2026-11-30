@@ -1,947 +1,318 @@
 mod reconnect;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use embedded_io_adapters::tokio_1::FromTokio;
+use futures_util::future::select;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_serial::{FlowControl, SerialPortBuilderExt};
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::Instrument;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::time::ChronoLocal;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
-use ziggurat_driver::zigbee_stack::{SendHandle, Tunables, ZigbeeNotification, ZigbeeStack};
-use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
-use ziggurat_phy::{RadioConfig, RadioPhy, Receiver};
+use ziggurat_driver::ziggurat_ieee_802154::types::Eui64;
 use ziggurat_phy_spinel::SpinelPhy;
-use ziggurat_protocol::{self as proto};
+use ziggurat_protocol::dispatch::{App, Platform};
+use ziggurat_protocol::outbound::Outbound;
 use ziggurat_zigbee::zcl::application::Application;
 
 use reconnect::{Outage, ReconnectPolicy};
 
 type Phy = SpinelPhy<TokioRuntime>;
-type Stack = ZigbeeStack<Phy, TokioRuntime>;
 
-/// Outbound frames a connection can queue before it is considered too slow and
-/// disconnected. Received frames dominate the traffic; a client that cannot keep up
-/// with them is broken.
-const OUTBOUND_QUEUE_DEPTH: usize = 1024;
+/// Frames a client can have queued before it is considered too slow and disconnected.
+/// Received frames dominate the traffic; a client that cannot keep up with them is
+/// broken.
+const CLIENT_FRAMES_DEPTH: usize = 1024;
 
-/// The server-level notification hub buffers this many notifications for slow
-/// connection forwarders before they start lagging.
-const NOTIFICATION_HUB_DEPTH: usize = 1024;
+/// Requests read from a client before reading waits for the app to take them.
+const CLIENT_REQUESTS_DEPTH: usize = 64;
 
-/// Radio programming for promiscuous capture: receive every frame on `channel`, no PAN/
-/// address filtering, no network required (dummy addresses).
-const fn capture_config(channel: u8) -> RadioConfig {
-    RadioConfig {
-        channel,
-        short_address: Nwk(0xFFFF),
-        extended_address: Eui64([0; 8]),
-        pan_id: PanId(0xFFFF),
-        promiscuous: true,
-        rx_on_when_idle: true,
-        frame_pending_short: Vec::new(),
-        frame_pending_extended: Vec::new(),
+/// The host's platform hooks for the dispatcher.
+struct Host {
+    eui64: Eui64,
+}
+
+impl Platform for Host {
+    type Runtime = TokioRuntime;
+
+    async fn hw_eui64(&self) -> Eui64 {
+        self.eui64
+    }
+
+    fn platform_info(&self) -> &'static str {
+        "POSIX"
+    }
+
+    // The soft reset already stopped everything the host can reset
+    fn hard_reset(&self) {}
+
+    // The client answers ZCL for the coordinator: the stack serves no endpoints
+    fn application(&self) -> Application {
+        Application::default()
     }
 }
 
-/// Log a radio-layer failure and map it to its wire error. The diagnostic stays in
-/// the log (correlated by the request span); the wire carries only the status.
-fn radio_error(e: impl std::fmt::Display) -> proto::Error {
-    tracing::warn!("Radio error: {e}");
-    proto::Status::RadioError.into()
+/// A connected client, as the app task sees it.
+struct Client {
+    requests: mpsc::Receiver<Vec<u8>>,
+    frames: mpsc::Sender<Vec<u8>>,
 }
 
-/// One connection's send-confirmation machinery: a per-connection [`proto::SendTracker`]
-/// and its shared wake. Confirms are per-connection (no cross-client `request_id`
-/// collisions on the shared hub) and lossless (they bypass the drop-oldest notification
-/// queue). Cheap to clone into each spawned request handler.
-#[derive(Clone)]
-struct Sends {
-    tracker: Arc<Mutex<proto::SendTracker>>,
-    wake: Arc<ziggurat_driver::sync::Notify>,
+/// Own the app: handle the client's requests one at a time and forward every frame
+/// bound for it. A new client replaces the current one.
+async fn run_app(mut app: App<Phy, Host>, mut clients: mpsc::Receiver<Client>) {
+    let outbound = app.outbound();
+    let mut client: Option<Client> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            Some(new) = clients.recv() => {
+                // Dropping the replaced client's channels ends its connection
+                if client.is_some() {
+                    tracing::info!("A new client replaces the connected one");
+                }
+                let hello = app.new_session();
+                client = Some(new);
+                forward(&mut client, hello);
+            }
+            frame = outbound.recv() => forward(&mut client, frame),
+            request = next_request(&mut client) => match request {
+                Some(request) => {
+                    // Frames keep flowing to the client while the request is handled
+                    let handled = pin!(app.handle_frame(&request));
+                    let forwarded = pin!(forward_all(&outbound, &mut client));
+                    select(handled, forwarded).await;
+                }
+                None => client = None,
+            },
+        }
+    }
 }
 
-pub struct ZigguratServer {
-    serial: SerialConfig,
-    /// The radio transport owns the RCP link for the lifetime of the process: it is
-    /// opened lazily by the first command that needs it and reopened only after it was
-    /// lost (see [`run_link`]), never for a new stack, so stack replacement cannot race
-    /// a straggling handle — a serial port re-open failing
-    /// with `EBUSY`, or a second concurrent connection to the same TCP endpoint
-    phy: AsyncMutex<Option<Arc<Phy>>>,
-    stack: Mutex<Option<Arc<Stack>>>,
-    started: AtomicBool,
-    notification_tx: broadcast::Sender<ZigbeeNotification>,
-    notification_forwarder: Mutex<Option<JoinHandle<()>>>,
+/// The client's next request, or `None` once it has disconnected. Never ready without
+/// a client.
+async fn next_request(client: &mut Option<Client>) -> Option<Vec<u8>> {
+    match client {
+        Some(client) => client.requests.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
-impl ZigguratServer {
-    /// The RCP transport is not opened and the Zigbee stack is not created until a
-    /// client sends a command that needs them.
-    pub fn new(serial: SerialConfig) -> Self {
-        let (notification_tx, _) = broadcast::channel(NOTIFICATION_HUB_DEPTH);
+/// Hand a frame to the client's transport. Without a client the frame is dropped. A
+/// client that has disconnected, or that is too slow to keep up, is dropped.
+fn forward(client: &mut Option<Client>, frame: Vec<u8>) {
+    let Some(connected) = client else {
+        return;
+    };
 
-        Self {
-            serial,
-            phy: AsyncMutex::new(None),
-            stack: Mutex::new(None),
-            started: AtomicBool::new(false),
-            notification_tx,
-            notification_forwarder: Mutex::new(None),
+    match connected.frames.try_send(frame) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!("Client is not keeping up, disconnecting it");
+            *client = None;
         }
+        Err(TrySendError::Closed(_)) => *client = None,
+    }
+}
+
+async fn forward_all(outbound: &Outbound, client: &mut Option<Client>) {
+    loop {
+        let frame = outbound.recv().await;
+        forward(client, frame);
+    }
+}
+
+/// Register a new client with the app task. Returns the transport's ends: where the
+/// client's requests go, and where the frames bound for it come from.
+async fn connect(
+    clients: &mpsc::Sender<Client>,
+) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+    let (requests_tx, requests) = mpsc::channel(CLIENT_REQUESTS_DEPTH);
+    let (frames, frames_rx) = mpsc::channel(CLIENT_FRAMES_DEPTH);
+
+    clients
+        .send(Client { requests, frames })
+        .await
+        .expect("the app task runs for the process lifetime");
+
+    (requests_tx, frames_rx)
+}
+
+async fn listen(listen_addr: &str, clients: mpsc::Sender<Client>) -> std::io::Result<()> {
+    match listen_addr.strip_prefix("unix:") {
+        Some(path) => listen_unix(path, clients).await,
+        None => listen_tcp(listen_addr, clients).await,
+    }
+}
+
+async fn listen_tcp(listen_addr: &str, clients: mpsc::Sender<Client>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(listen_addr).await?;
+    tracing::info!("Listening for WebSocket clients on {listen_addr}");
+
+    loop {
+        let (socket, addr) = listener.accept().await?;
+        tokio::spawn(serve_websocket(socket, addr.to_string(), clients.clone()));
+    }
+}
+
+async fn listen_unix(path: &str, clients: mpsc::Sender<Client>) -> std::io::Result<()> {
+    // A previous run's socket file would make the bind fail with AddrInUse
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
 
-    pub async fn run(self: Arc<Self>, listen_addr: &str) -> std::io::Result<()> {
-        match listen_addr.strip_prefix("unix:") {
-            Some(path) => self.run_unix(path).await,
-            None => self.run_tcp(listen_addr).await,
+    let listener = UnixListener::bind(path)?;
+    tracing::info!("Listening for WebSocket clients on unix:{path}");
+
+    // Peer addresses of UNIX sockets are unnamed: number the clients instead
+    for client in 0u64.. {
+        let (socket, _) = listener.accept().await?;
+        tokio::spawn(serve_websocket(
+            socket,
+            format!("unix#{client}"),
+            clients.clone(),
+        ));
+    }
+
+    unreachable!()
+}
+
+/// Move frames between one WebSocket client and the app task, one protocol frame per
+/// binary message, until either side ends the connection.
+async fn serve_websocket<S>(socket: S, addr: String, clients: mpsc::Sender<Client>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Health probes open a TCP connection and close it without a handshake
+    let websocket = match tokio_tungstenite::accept_async(socket).await {
+        Ok(websocket) => websocket,
+        Err(e) => {
+            tracing::debug!("Connection {addr} closed before the WebSocket handshake: {e}");
+            return;
         }
-    }
+    };
 
-    async fn run_tcp(self: Arc<Self>, listen_addr: &str) -> std::io::Result<()> {
-        let listener = TcpListener::bind(listen_addr).await?;
-        tracing::info!("Listening for WebSocket clients on {listen_addr}");
+    tracing::info!("Client {addr} connected");
 
-        loop {
-            let (socket, addr) = listener.accept().await?;
-            self.spawn_connection(socket, addr.to_string());
-        }
-    }
+    let (mut sink, mut stream) = websocket.split();
+    let (requests, mut frames) = connect(&clients).await;
 
-    async fn run_unix(self: Arc<Self>, path: &str) -> std::io::Result<()> {
-        // A previous run's socket file would make the bind fail with AddrInUse
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-
-        let listener = UnixListener::bind(path)?;
-        tracing::info!("Listening for WebSocket clients on unix:{path}");
-
-        // Peer addresses of UNIX sockets are unnamed: number the clients instead
-        for client in 0u64.. {
-            let (socket, _) = listener.accept().await?;
-            self.spawn_connection(socket, format!("unix#{client}"));
-        }
-
-        unreachable!()
-    }
-
-    fn spawn_connection<S>(self: &Arc<Self>, socket: S, addr: String)
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let server = self.clone();
-
-        tokio::spawn(async move {
-            // Health probes open a TCP connection and close it without a handshake
-            let websocket = match tokio_tungstenite::accept_async(socket).await {
-                Ok(websocket) => websocket,
-                Err(e) => {
-                    tracing::debug!("Connection {addr} closed before the WebSocket handshake: {e}");
-                    return;
-                }
-            };
-
-            if let Err(e) = server.handle_connection(websocket, &addr).await {
-                tracing::warn!("Connection {addr} ended with error: {e}");
-            }
-
-            tracing::info!("Client {addr} disconnected");
-        });
-    }
-
-    fn current_stack(&self) -> Option<Arc<Stack>> {
-        self.stack.lock().unwrap().clone()
-    }
-
-    /// The process-lifetime radio transport, opening the RCP link on first use.
-    async fn phy(&self) -> std::io::Result<Arc<Phy>> {
-        let mut phy = self.phy.lock().await;
-
-        if let Some(phy) = &*phy {
-            return Ok(phy.clone());
-        }
-
-        let transport = open_transport(&self.serial).await?;
-        let new_phy = Arc::new(Phy::new());
-        new_phy.set_close_when_unresponsive(self.serial.reconnect_on_unresponsive);
-
-        tokio::spawn(run_link(new_phy.clone(), self.serial.clone(), transport));
-
-        *phy = Some(new_phy.clone());
-        drop(phy);
-
-        Ok(new_phy)
-    }
-
-    /// The `hello` notification sent to every client on connect, advertising whether
-    /// the stack is already configured.
-    fn hello_frame(&self) -> Vec<u8> {
-        proto::Notification::Hello(proto::HelloPayload {
-            protocol_version: proto::PROTOCOL_VERSION,
-            configured: self.current_stack().is_some(),
-        })
-        .frame()
-        .unwrap_or_default()
-    }
-
-    /// Fan hub notifications out to one connection's outbound queue until it closes.
-    fn spawn_notification_forwarder(
-        self: &Arc<Self>,
-        outbound: mpsc::Sender<Vec<u8>>,
-        addr: String,
-    ) -> JoinHandle<()> {
-        let mut notification_rx = self.notification_tx.subscribe();
-        tokio::spawn(async move {
-            loop {
-                match notification_rx.recv().await {
-                    Ok(event) => {
-                        if let Some(frame) = proto::notification_frame(&event)
-                            && outbound.send(frame).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(count)) => {
-                        tracing::warn!("Client {addr} lagged {count} notifications");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        })
-    }
-
-    /// Set up one connection's [`Sends`] and spawn its confirm reactor: the task waits on
-    /// the tracker's shared wake, then writes every confirm frame now owed to this
-    /// connection's outbound queue.
-    fn spawn_send_sweeper(&self, outbound: mpsc::Sender<Vec<u8>>) -> (Sends, JoinHandle<()>) {
-        let wake = Arc::new(ziggurat_driver::sync::Notify::new());
-        let tracker = Arc::new(Mutex::new(proto::SendTracker::new(wake.clone())));
-
-        let confirm_tracker = tracker.clone();
-        let confirm_wake = wake.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                confirm_wake.notified().await;
-                loop {
-                    // The lock is held for one call, never across the send
-                    let next = confirm_tracker.lock().unwrap().next_confirm();
-                    let Some(notification) = next else {
-                        break;
-                    };
-                    let Some(frame) = notification.frame() else {
-                        continue;
-                    };
-                    if outbound.send(frame).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-
-        (Sends { tracker, wake }, task)
-    }
-
-    /// Register a freshly-issued send in this connection's tracker, then self-notify so
-    /// the reactor runs even if the send resolved before registration (it re-checks
-    /// everything, closing the race).
-    fn register_send(
-        &self,
-        request_id: proto::RequestId,
-        sends: &Sends,
-        tracked: (SendHandle, proto::ConfirmKind),
-    ) {
-        let (handle, confirm_kind) = tracked;
-        sends
-            .tracker
-            .lock()
-            .unwrap()
-            .insert(request_id, handle, confirm_kind);
-        sends.wake.notify_one();
-    }
-
-    async fn handle_connection<S>(
-        self: &Arc<Self>,
-        websocket: WebSocketStream<S>,
-        addr: &str,
-    ) -> Result<(), Box<dyn std::error::Error>>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let (mut sink, mut stream) = websocket.split();
-
-        tracing::info!("Client {addr} connected");
-
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE_DEPTH);
-
-        // All outbound traffic (responses, events, notifications) converges on a
-        // single writer task, so concurrent commands never contend on the socket. One
-        // protocol frame per WebSocket binary message.
-        let writer = tokio::spawn(async move {
-            while let Some(frame) = outbound_rx.recv().await {
-                if sink.send(Message::Binary(frame.into())).await.is_err() {
-                    break;
-                }
-            }
-
-            let _ = sink.close().await;
-        });
-
-        outbound_tx.send(self.hello_frame()).await?;
-        let notification_forwarder =
-            self.spawn_notification_forwarder(outbound_tx.clone(), addr.to_owned());
-        let (sends, send_sweeper) = self.spawn_send_sweeper(outbound_tx.clone());
-
+    let read = async {
         while let Some(message) = stream.next().await {
             match message {
                 Ok(Message::Binary(data)) => {
-                    if !self.handle_frame(&data, addr, &outbound_tx, &sends).await {
+                    if requests.send(data.into()).await.is_err() {
                         break;
                     }
                 }
                 Ok(Message::Close(_)) => break,
-                Ok(_) => {} // Text, pings and pongs are ignored / handled by tungstenite
+                // Tungstenite answers pings itself
+                Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
                 Err(e) => {
                     tracing::warn!("WebSocket error from {addr}: {e}");
                     break;
                 }
             }
         }
+    };
 
-        notification_forwarder.abort();
-        send_sweeper.abort();
-        drop(outbound_tx);
-        let _ = writer.await;
-
-        Ok(())
-    }
-
-    /// Serve the binary API over any byte stream (stdio, or a serial port on an
-    /// eventual embedded host). Frames are COBS-encoded and zero-delimited; the
-    /// dispatch and notification machinery is shared verbatim with the WebSocket
-    /// transport.
-    async fn handle_stream_connection<R, W>(
-        self: &Arc<Self>,
-        reader: R,
-        mut writer: W,
-        addr: &str,
-    ) -> std::io::Result<()>
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        tracing::info!("Client {addr} connected");
-
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE_DEPTH);
-
-        let writer_task = tokio::spawn(async move {
-            while let Some(frame) = outbound_rx.recv().await {
-                let mut encoded = cobs::encode_vec(&frame);
-                encoded.push(0); // frame delimiter
-                if writer.write_all(&encoded).await.is_err() {
-                    break;
-                }
-                let _ = writer.flush().await;
-            }
-        });
-
-        let _ = outbound_tx.send(self.hello_frame()).await;
-        let notification_forwarder =
-            self.spawn_notification_forwarder(outbound_tx.clone(), addr.to_owned());
-        let (sends, send_sweeper) = self.spawn_send_sweeper(outbound_tx.clone());
-
-        let mut reader = reader;
-        let mut buffer = [0u8; 1024];
-        let mut accumulator: Vec<u8> = Vec::new();
-        'read: loop {
-            let read = reader.read(&mut buffer).await?;
-            if read == 0 {
-                break;
-            }
-            for &byte in &buffer[..read] {
-                if byte != 0 {
-                    accumulator.push(byte);
-                    continue;
-                }
-                if accumulator.is_empty() {
-                    continue;
-                }
-                let decoded = cobs::decode_vec(&accumulator);
-                accumulator.clear();
-                match decoded {
-                    Ok(frame) => {
-                        if !self.handle_frame(&frame, addr, &outbound_tx, &sends).await {
-                            break 'read;
-                        }
-                    }
-                    // Unframeable input is attributable to no request, so nothing
-                    // useful can be sent back; it only merits a log line.
-                    Err(e) => tracing::warn!("COBS decode failed: {e:?}"),
-                }
-            }
-        }
-
-        notification_forwarder.abort();
-        send_sweeper.abort();
-        drop(outbound_tx);
-        let _ = writer_task.await;
-
-        Ok(())
-    }
-
-    async fn run_stdio(self: Arc<Self>) -> std::io::Result<()> {
-        tracing::info!("Serving COBS-framed binary API on stdin/stdout");
-        self.handle_stream_connection(tokio::io::stdin(), tokio::io::stdout(), "stdio")
-            .await
-    }
-
-    /// Parse one inbound frame and dispatch it. Returns `false` once the outbound
-    /// queue is gone and the connection should be torn down.
-    async fn handle_frame(
-        self: &Arc<Self>,
-        bytes: &[u8],
-        addr: &str,
-        outbound: &mpsc::Sender<Vec<u8>>,
-        sends: &Sends,
-    ) -> bool {
-        let Some((header, consumed)) = proto::Header::parse(bytes) else {
-            tracing::warn!("Frame from {addr} is shorter than a header");
-            return true;
-        };
-        let payload = &bytes[consumed..];
-
-        if header.frame_type != proto::FrameType::Request {
-            tracing::warn!("Inbound frame from {addr} is not a request");
-            return outbound
-                .send(
-                    proto::Error::from(proto::Status::InvalidRequest)
-                        .frame(header.command, header.request_id),
-                )
-                .await
-                .is_ok();
-        }
-
-        let request = proto::RequestCommand::try_from(header.command)
-            .map_err(|_| proto::Error::from(proto::Status::UnknownCommand))
-            .and_then(|command| proto::Request::parse(command, payload));
-
-        tracing::debug!("Request from {addr}: command={:#04x}", header.command);
-
-        match request {
-            Ok(request) => {
-                self.dispatch(header, request, outbound.clone(), sends.clone());
-                true
-            }
-            Err(e) => outbound
-                .send(e.frame(header.command, header.request_id))
-                .await
-                .is_ok(),
-        }
-    }
-
-    /// Dispatches a request, spawning everything that can block on network activity:
-    /// a command waiting on a slow device must never delay other commands. Every path
-    /// emits exactly one response or error, preceded by any streamed events.
-    fn dispatch(
-        self: &Arc<Self>,
-        header: proto::Header,
-        request: proto::Request,
-        outbound: mpsc::Sender<Vec<u8>>,
-        sends: Sends,
-    ) {
-        let server = self.clone();
-
-        // One span per request so the handler work nests under it and the close line
-        // reports the full request-to-response latency.
-        let span = tracing::info_span!("request", id = header.request_id, command = header.command);
-
-        tokio::spawn(
-            async move {
-                let request_id = header.request_id;
-                let reply = server.handle(request_id, request, &outbound, &sends).await;
-                let frame = match reply {
-                    Ok(response) => response.frame(header.command, request_id),
-                    Err(e) => e.frame(header.command, request_id),
-                };
-                let _ = outbound.send(frame).await;
-            }
-            .instrument(span),
-        );
-    }
-
-    // -- guards --------------------------------------------------------------------
-
-    /// The stack, in any state after `configure`.
-    fn configured(&self) -> Result<Arc<Stack>, proto::Error> {
-        self.current_stack()
-            .ok_or(proto::Error::Status(proto::Status::NotConfigured))
-    }
-
-    /// The stack, if it is in the load window (configured but not started).
-    fn loadable(&self) -> Result<Arc<Stack>, proto::Error> {
-        match self.current_stack() {
-            Some(_) if self.started.load(Ordering::SeqCst) => {
-                Err(proto::Status::AlreadyStarted.into())
-            }
-            Some(stack) => Ok(stack),
-            None => Err(proto::Status::NotConfigured.into()),
-        }
-    }
-
-    /// The stack, if it is running.
-    fn running(&self) -> Result<Arc<Stack>, proto::Error> {
-        match self.current_stack() {
-            Some(stack) if self.started.load(Ordering::SeqCst) => Ok(stack),
-            Some(_) => Err(proto::Status::NotStarted.into()),
-            None => Err(proto::Status::NotConfigured.into()),
-        }
-    }
-
-    // -- dispatch table ------------------------------------------------------------
-
-    async fn handle(
-        self: &Arc<Self>,
-        request_id: proto::RequestId,
-        request: proto::Request,
-        outbound: &mpsc::Sender<Vec<u8>>,
-        sends: &Sends,
-    ) -> Result<proto::Response, proto::Error> {
-        use proto::Request as R;
-        match request {
-            R::Reset(payload) => self.handle_reset(payload).await,
-            R::GetFirmwareInfo => Ok(proto::Response::FirmwareInfo(proto::FirmwareInfoPayload {
-                protocol_version: proto::PROTOCOL_VERSION,
-                version: proto::version_string("POSIX").into_bytes(),
-            })),
-            R::GetHwAddress => self.handle_get_hw_address().await,
-            R::Shutdown => self.handle_shutdown().await,
-            R::Configure(payload) => self.handle_configure(payload).await,
-            R::LoadKeyTable(payload) => {
-                proto::apply_key_table(&*self.loadable()?, payload);
-                Ok(proto::Response::Empty)
-            }
-            R::LoadChildren(payload) => {
-                proto::apply_children(&*self.loadable()?, payload);
-                Ok(proto::Response::Empty)
-            }
-            R::LoadAddressCache(payload) => {
-                proto::apply_address_cache(&*self.loadable()?, payload);
-                Ok(proto::Response::Empty)
-            }
-            R::LoadRouteTable(payload) => {
-                proto::apply_route_table(&*self.loadable()?, payload);
-                Ok(proto::Response::Empty)
-            }
-            R::LoadSourceRoutes(payload) => {
-                proto::apply_source_routes(&*self.loadable()?, payload);
-                Ok(proto::Response::Empty)
-            }
-            R::StartNetwork => self.handle_start_network().await,
-            R::GetNetworkInfo => Ok(proto::Response::NetworkInfo(proto::network_info_payload(
-                &*self.configured()?,
-                self.started.load(Ordering::SeqCst),
-            ))),
-            R::ScanKeyTable => {
-                let events = proto::key_entries(&*self.configured()?)
-                    .into_iter()
-                    .map(proto::Event::KeyEntry)
-                    .collect();
-                self.stream_scan(request_id, outbound, events).await
-            }
-            R::ScanChildren => {
-                let events = proto::child_entries(&*self.configured()?)
-                    .into_iter()
-                    .map(proto::Event::Child)
-                    .collect();
-                self.stream_scan(request_id, outbound, events).await
-            }
-            R::ScanAddressCache => {
-                let events = proto::address_entries(&*self.configured()?)
-                    .into_iter()
-                    .map(proto::Event::Address)
-                    .collect();
-                self.stream_scan(request_id, outbound, events).await
-            }
-            R::ScanRouteTable => {
-                let events = proto::route_entries(&*self.configured()?)
-                    .into_iter()
-                    .map(proto::Event::Route)
-                    .collect();
-                self.stream_scan(request_id, outbound, events).await
-            }
-            R::SendUnicast(payload) => {
-                let (tracked, result) = proto::send_unicast(&*self.running()?, payload)?;
-                self.register_send(request_id, sends, tracked);
-                Ok(proto::Response::SendUnicastResult(result))
-            }
-            R::SendBroadcast(payload) => {
-                let tracked = proto::send_broadcast(&*self.running()?, payload)?;
-                self.register_send(request_id, sends, tracked);
-                Ok(proto::Response::Empty)
-            }
-            R::SendGroupcast(payload) => {
-                let tracked = proto::send_groupcast(&*self.running()?, payload)?;
-                self.register_send(request_id, sends, tracked);
-                Ok(proto::Response::Empty)
-            }
-            R::SendGpdf(payload) => {
-                let tracked = proto::send_gpdf(&*self.running()?, payload)?;
-                self.register_send(request_id, sends, tracked);
-                Ok(proto::Response::Empty)
-            }
-            R::PermitJoins(payload) => {
-                self.running()?
-                    .permit_joins(u64::from(payload.duration), payload.accept_direct_joins);
-                Ok(proto::Response::Empty)
-            }
-            R::SetChannel(payload) => {
-                self.running()?
-                    .set_channel(payload.channel)
-                    .await
-                    .map_err(radio_error)?;
-                Ok(proto::Response::Empty)
-            }
-            R::SetNwkUpdateId(payload) => {
-                self.running()?.set_nwk_update_id(payload.nwk_update_id);
-                Ok(proto::Response::Empty)
-            }
-            R::SetProvisionalKey(payload) => {
-                self.running()?
-                    .set_provisional_key(payload.ieee, payload.key);
-                Ok(proto::Response::Empty)
-            }
-            R::EnergyScan(payload) => self.handle_energy_scan(request_id, payload, outbound).await,
-            R::NetworkScan(payload) => {
-                self.handle_network_scan(request_id, payload, outbound)
-                    .await
-            }
-            R::PacketCapture(payload) => {
-                self.handle_packet_capture(request_id, payload, outbound)
-                    .await
-            }
-            R::PacketCaptureChannel(payload) => self.handle_packet_capture_channel(payload).await,
-            R::SetTunable(payload) => {
-                proto::set_tunable(&*self.configured()?, &payload)?;
-                Ok(proto::Response::Empty)
-            }
-            R::AddEndpoint(payload) => {
-                proto::add_endpoint(&*self.configured()?, payload)?;
-                Ok(proto::Response::Empty)
-            }
-            R::SetManufacturerCodes(payload) => {
-                proto::set_manufacturer_codes(&*self.configured()?, payload)?;
-                Ok(proto::Response::Empty)
-            }
-            R::SetConcentrator(payload) => {
-                self.configured()?.set_concentrator(payload.enabled);
-                Ok(proto::Response::Empty)
-            }
-            R::CancelRequest(payload) => {
-                let stack = self.running()?;
-                let mut tracker = sends.tracker.lock().unwrap();
-                Ok(proto::Response::CancelResult(proto::cancel_request(
-                    &*stack,
-                    &mut tracker,
-                    &payload,
-                )))
-            }
-        }
-    }
-
-    // -- handlers ------------------------------------------------------------------
-
-    /// Soft reset is a host no-op (no transient radio state outlives a connection
-    /// here); hard reset resets the radio (RCP), whose recovery task reprograms it.
-    async fn handle_reset(
-        &self,
-        payload: proto::ResetPayload,
-    ) -> Result<proto::Response, proto::Error> {
-        if payload.hard {
-            let phy = self.phy().await.map_err(radio_error)?;
-            phy.reset().await.map_err(radio_error)?;
-        }
-
-        Ok(proto::Response::Empty)
-    }
-
-    async fn handle_get_hw_address(&self) -> Result<proto::Response, proto::Error> {
-        let phy = self.phy().await.map_err(radio_error)?;
-        let ieee = phy.hw_address().await.map_err(radio_error)?;
-        Ok(proto::Response::HwAddress(proto::HwAddressPayload { ieee }))
-    }
-
-    /// Tear the stack fully down and clear the source-match table.
-    async fn handle_shutdown(&self) -> Result<proto::Response, proto::Error> {
-        self.teardown_stack().await;
-
-        let phy = self.phy().await.map_err(radio_error)?;
-        phy.set_frame_pending_table(&[], &[])
-            .await
-            .map_err(radio_error)?;
-
-        Ok(proto::Response::Empty)
-    }
-
-    /// (Re)initializes the Zigbee stack, but does not start it: `load_*` then
-    /// `start_network` follow. The stack deliberately outlives client connections;
-    /// reconfiguring replaces it wholesale.
-    async fn handle_configure(
-        &self,
-        payload: proto::ConfigurePayload,
-    ) -> Result<proto::Response, proto::Error> {
-        // A replaced stack must be fully stopped before its successor registers its
-        // own receivers with the shared radio transport.
-        self.teardown_stack().await;
-
-        tracing::info!("Initializing Zigbee stack with new settings...");
-        let phy = self.phy().await.map_err(radio_error)?;
-
-        let aps_frame_counter = payload.state.aps_frame_counter;
-        // The client answers ZCL for the coordinator: the stack serves no endpoints
-        let stack = ZigbeeStack::new(
-            phy,
-            proto::network_config(&payload),
-            Application::default(),
-            Tunables::default(),
-            TokioSpawner::default(),
-        );
-        stack
-            .state
-            .core
-            .lock()
-            .aib
-            .aps_security
-            .restore_outgoing_frame_counter(aps_frame_counter);
-        stack.set_concentrator(payload.source_routing);
-        stack
-            .set_tx_power(payload.state.tx_power)
-            .await
-            .map_err(radio_error)?;
-
-        *self.stack.lock().unwrap() = Some(stack);
-        self.started.store(false, Ordering::SeqCst);
-
-        Ok(proto::Response::Empty)
-    }
-
-    /// Bring up the network on the loaded stack. The success response is the client's
-    /// permission to send commands: the network must be fully up (RCP reset handled,
-    /// radio programmed) before replying, or the client's first command would race
-    /// with the boot-time reset.
-    async fn handle_start_network(&self) -> Result<proto::Response, proto::Error> {
-        let stack = self.loadable()?;
-
-        if let Err(e) = stack.start_network().await {
-            tracing::warn!("Network start failed: {e}");
-            return Err(proto::Status::NetworkStartFailed.into());
-        }
-
-        stack.spawn_tracked(|arc_self| async move {
-            arc_self.run().await;
-        });
-
-        // Drain the stack's notification outbox into the server-level hub. The task is
-        // aborted when the stack is replaced, so it doesn't need to observe a closed
-        // channel to stop.
-        let hub_tx = self.notification_tx.clone();
-        let notification_stack = stack.clone();
-        let forwarder = tokio::spawn(async move {
-            loop {
-                for event in notification_stack.next_notifications().await {
-                    // Send errors just mean no client is connected right now
-                    let _ = hub_tx.send(event);
-                }
-            }
-        });
-        *self.notification_forwarder.lock().unwrap() = Some(forwarder);
-
-        self.started.store(true, Ordering::SeqCst);
-        tracing::info!("Zigbee stack initialized and running.");
-
-        Ok(proto::Response::Empty)
-    }
-
-    /// Stop and drop the running stack and its notification forwarder, if any.
-    async fn teardown_stack(&self) {
-        let old_stack = self.stack.lock().unwrap().take();
-        if let Some(old_stack) = old_stack {
-            tracing::info!("Stopping the running Zigbee stack");
-            old_stack.shutdown().await;
-        }
-
-        let old_forwarder = self.notification_forwarder.lock().unwrap().take();
-        if let Some(old_forwarder) = old_forwarder {
-            old_forwarder.abort();
-        }
-
-        self.started.store(false, Ordering::SeqCst);
-    }
-
-    /// Stream a table scan's events, then respond with the count.
-    async fn stream_scan(
-        &self,
-        request_id: proto::RequestId,
-        outbound: &mpsc::Sender<Vec<u8>>,
-        events: Vec<proto::Event>,
-    ) -> Result<proto::Response, proto::Error> {
-        let count = events.len() as u16;
-        for event in events {
-            if let Some(frame) = event.frame(request_id)
-                && outbound.send(frame).await.is_err()
-            {
+    let write = async {
+        while let Some(frame) = frames.recv().await {
+            if sink.send(Message::Binary(frame.into())).await.is_err() {
                 break;
             }
         }
-        Ok(proto::Response::ScanCount(proto::ScanCountPayload {
-            count,
-        }))
+    };
+
+    tokio::select! {
+        () = read => {
+            let _ = sink.close().await;
+        }
+        () = write => {}
+        // The app task dropped this client: a newer one replaced it
+        () = requests.closed() => {}
     }
 
-    async fn handle_energy_scan(
-        &self,
-        request_id: proto::RequestId,
-        payload: proto::ScanRequestPayload,
-        outbound: &mpsc::Sender<Vec<u8>>,
-    ) -> Result<proto::Response, proto::Error> {
-        // An energy detect is a radio operation, not a network one: it drives the
-        // radio directly and needs no configured stack.
-        let phy = self.phy().await.map_err(radio_error)?;
+    tracing::info!("Client {addr} disconnected");
+}
 
-        let duration = Duration::from_millis(u64::from(payload.duration_per_channel_ms));
-        for channel in payload.channels {
-            match phy.energy_detect(channel, duration).await {
-                Ok(rssi) => {
-                    let event =
-                        proto::Event::EnergyResult(proto::EnergyResultPayload { channel, rssi });
-                    if let Some(frame) = event.frame(request_id) {
-                        let _ = outbound.send(frame).await;
+/// Serve the binary API to one client over stdin/stdout. Frames are COBS-encoded and
+/// zero-delimited.
+async fn serve_stdio(clients: mpsc::Sender<Client>) -> std::io::Result<()> {
+    tracing::info!("Serving COBS-framed binary API on stdin/stdout");
+
+    let (requests, mut frames) = connect(&clients).await;
+
+    tokio::select! {
+        result = read_cobs(tokio::io::stdin(), &requests) => result,
+        result = write_cobs(tokio::io::stdout(), &mut frames) => result,
+    }
+}
+
+/// Decode COBS frames from `reader` into requests until it ends or the app drops the
+/// client.
+async fn read_cobs(
+    mut reader: impl AsyncRead + Unpin,
+    requests: &mpsc::Sender<Vec<u8>>,
+) -> std::io::Result<()> {
+    let mut buffer = [0u8; 1024];
+    let mut accumulator: Vec<u8> = Vec::new();
+
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        for &byte in &buffer[..read] {
+            if byte != 0 {
+                accumulator.push(byte);
+                continue;
+            }
+            if accumulator.is_empty() {
+                continue;
+            }
+            let decoded = cobs::decode_vec(&accumulator);
+            accumulator.clear();
+            match decoded {
+                Ok(frame) => {
+                    if requests.send(frame).await.is_err() {
+                        return Ok(());
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("Energy scan failed: {e}");
-                    return Err(proto::Status::ScanFailed.into());
-                }
-            }
-        }
-
-        Ok(proto::Response::Empty)
-    }
-
-    async fn handle_network_scan(
-        &self,
-        request_id: proto::RequestId,
-        payload: proto::ScanRequestPayload,
-        outbound: &mpsc::Sender<Vec<u8>>,
-    ) -> Result<proto::Response, proto::Error> {
-        let stack = self.running()?;
-
-        // Open the collection window before spawning, so the drain loop below cannot
-        // race ahead of the scan starting. The scan runs on its own task so it always
-        // reaches its channel restore even if this request's task is dropped.
-        let Some(_scan) = stack.begin_network_scan() else {
-            tracing::warn!("Network scan refused: another scan is running");
-            return Err(proto::Status::ScanFailed.into());
-        };
-        let duration = Duration::from_millis(u64::from(payload.duration_per_channel_ms));
-        let scan_stack = stack.clone();
-        let channels = payload.channels;
-        let scan =
-            tokio::spawn(async move { scan_stack.run_network_scan(&channels, duration).await });
-
-        // `next_scan_beacons` delivers beacons as they arrive and returns empty once
-        // the window has closed and the queue is drained, which ends the loop.
-        loop {
-            let batch = stack.next_scan_beacons().await;
-            if batch.is_empty() {
-                break;
-            }
-            for beacon in batch {
-                let event = proto::Event::Beacon((&beacon).into());
-                if let Some(frame) = event.frame(request_id) {
-                    let _ = outbound.send(frame).await;
-                }
-            }
-        }
-
-        match scan.await {
-            Ok(Ok(())) => Ok(proto::Response::Empty),
-            Ok(Err(e)) => {
-                tracing::warn!("Network scan failed: {e}");
-                Err(proto::Status::ScanFailed.into())
-            }
-            Err(e) => {
-                tracing::warn!("Network scan task failed: {e}");
-                Err(proto::Status::ScanFailed.into())
+                // Unframeable input is attributable to no request, so nothing useful
+                // can be sent back; it only merits a log line.
+                Err(e) => tracing::warn!("COBS decode failed: {e:?}"),
             }
         }
     }
+}
 
-    /// Put the radio in promiscuous mode and stream every received frame as a
-    /// `PacketCapture` event to this connection until it disconnects. No network is
-    /// required (it reprograms the radio directly), so a running stack is disrupted.
-    /// The terminal `Ok` reply is sent immediately; captured frames follow as events.
-    async fn handle_packet_capture(
-        &self,
-        request_id: proto::RequestId,
-        payload: proto::ChannelPayload,
-        outbound: &mpsc::Sender<Vec<u8>>,
-    ) -> Result<proto::Response, proto::Error> {
-        let phy = self.phy().await.map_err(radio_error)?;
-
-        phy.reconfigure(&capture_config(payload.channel))
-            .await
-            .map_err(radio_error)?;
-
-        // The stream outlives this request, ending when the connection's outbound
-        // queue closes (the client disconnected).
-        let outbound = outbound.clone();
-        tokio::spawn(async move {
-            let mut rx = phy.subscribe_rx();
-            while let Some(frame) = rx.recv().await {
-                let event = proto::Event::CapturedPacket(proto::CapturedPacketPayload {
-                    channel: frame.channel,
-                    rssi: frame.rssi,
-                    lqi: frame.lqi,
-                    psdu: frame.psdu.to_vec(),
-                });
-                // A frame too large to encode is dropped; a closed queue ends the stream.
-                if let Some(bytes) = event.frame(request_id)
-                    && outbound.send(bytes).await.is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        Ok(proto::Response::Empty)
+/// Encode frames bound for the client as COBS onto `writer`.
+async fn write_cobs(
+    mut writer: impl AsyncWrite + Unpin,
+    frames: &mut mpsc::Receiver<Vec<u8>>,
+) -> std::io::Result<()> {
+    while let Some(frame) = frames.recv().await {
+        let mut encoded = cobs::encode_vec(&frame);
+        encoded.push(0); // frame delimiter
+        writer.write_all(&encoded).await?;
+        writer.flush().await?;
     }
 
-    async fn handle_packet_capture_channel(
-        &self,
-        payload: proto::ChannelPayload,
-    ) -> Result<proto::Response, proto::Error> {
-        let phy = self.phy().await.map_err(radio_error)?;
-
-        phy.reconfigure(&capture_config(payload.channel))
-            .await
-            .map_err(radio_error)?;
-
-        Ok(proto::Response::Empty)
-    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1029,8 +400,12 @@ async fn run_link(phy: Arc<Phy>, serial: SerialConfig, transport: Box<dyn RcpTra
 /// A local network hop should establish in well under this; past it, something (a
 /// blackholed host, a firewall silently dropping packets) is wrong. Without a bound,
 /// `TcpStream::connect` rides out the kernel's full SYN-retry window (minutes, by
-/// default) while `phy()`'s lock is held, wedging every other command behind it.
+/// default).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A link to the RCP: a serial port or a TCP socket.
+trait RcpTransport: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> RcpTransport for T {}
 
 /// Connects to the RCP per `serial.device`: a `tcp://host:port` (or `socket://host:port`,
 /// accepted for parity with pyserial-style tools) address for a raw TCP socket — e.g. a
@@ -1040,10 +415,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The TCP path is meant for a wired (Ethernet) link. Wi-Fi's latency variance is not
 /// supported: a spike can spuriously trip `MAX_CONSECUTIVE_TIMEOUTS` and force a
 /// reset-recovery against a perfectly healthy radio.
-/// A link to the RCP: a serial port or a TCP socket.
-trait RcpTransport: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> RcpTransport for T {}
-
 async fn open_transport(serial: &SerialConfig) -> std::io::Result<Box<dyn RcpTransport>> {
     let tcp_addr = serial
         .device
@@ -1153,17 +524,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .init();
         }
 
-        let server = Arc::new(ZigguratServer::new(SerialConfig {
+        let serial = SerialConfig {
             device: args.device,
             baudrate: args.baudrate,
             flow_control: args.flow_control,
             reconnect_timeout: Duration::from_secs(args.reconnect_timeout),
             reconnect_on_unresponsive: args.reconnect_on_unresponsive,
-        }));
+        };
 
-        match args.api {
-            ApiMode::Ws => server.run(&args.listen).await?,
-            ApiMode::Stdio => server.run_stdio().await?,
+        // The process owns the RCP link for its lifetime: a reconfigured stack is
+        // replaced, the link is reopened only after it was lost
+        let transport = open_transport(&serial).await?;
+        let phy = Arc::new(Phy::new());
+        phy.set_close_when_unresponsive(serial.reconnect_on_unresponsive);
+        tokio::spawn(run_link(phy.clone(), serial, transport));
+
+        let eui64 = phy.hw_address().await?;
+        let app = App::new(phy, TokioSpawner::default(), Host { eui64 });
+
+        let (clients, clients_rx) = mpsc::channel(1);
+        let api = async {
+            match args.api {
+                ApiMode::Ws => listen(&args.listen, clients).await,
+                ApiMode::Stdio => serve_stdio(clients).await,
+            }
+        };
+
+        tokio::select! {
+            () = run_app(app, clients_rx) => {}
+            result = api => result?,
         }
 
         Ok(())
