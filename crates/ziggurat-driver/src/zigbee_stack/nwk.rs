@@ -405,7 +405,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 "Delivering frame to ourselves locally: cluster {:#06x}",
                 aps_frame.cluster_id
             );
-            self.handle_zdp_frame(nwk_frame, &aps_frame);
+            // As for a received frame: without endpoints the client handles ZCL and ZDO
+            let passthrough_zcl_zdo = !self.core().descriptors.has_endpoints();
+            self.handle_zdp_frame(nwk_frame, &aps_frame, None, passthrough_zcl_zdo);
+            if !passthrough_zcl_zdo {
+                self.handle_zcl_frame(nwk_frame, &aps_frame, None);
+            }
             self.push_notification(super::ZigbeeNotification::ReceivedApsCommand {
                 source: nwk_frame.nwk_header.source,
                 destination: nwk_frame.nwk_header.destination,

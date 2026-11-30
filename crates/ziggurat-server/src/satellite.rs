@@ -5,6 +5,8 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_protocol::{self as proto};
+use ziggurat_zigbee::zcl::application::{Application, Endpoint};
+use ziggurat_zigbee::zcl::clusters::basic::Basic;
 
 use crate::ZigguratServer;
 
@@ -87,6 +89,8 @@ async fn start_router(
     let payload = proto::ConfigurePayload {
         role: proto::NodeRole::Router,
         source_routing: false,
+        // One backbone hop from the coordinator
+        depth: 1,
         state: proto::NetworkState {
             nwk_address: nwk,
             ieee_address: ieee,
@@ -99,8 +103,9 @@ async fn start_router(
         },
     };
 
+    // The stack answers the interview zigpy starts after the Device_annce it sends
     server
-        .handle_configure(payload)
+        .handle_configure_with(payload, application("Satellite router"))
         .await
         .map_err(|_| "configure failed")?;
     server
@@ -108,8 +113,6 @@ async fn start_router(
         .await
         .map_err(|_| "start_network failed")?;
 
-    spawn_zdp_responder(server, nwk);
-    announce(server, nwk, ieee);
     tracing::info!("Satellite: router is up");
     Ok(())
 }
@@ -210,6 +213,7 @@ pub async fn test_coordinator(
     let payload = proto::ConfigurePayload {
         role: proto::NodeRole::Coordinator,
         source_routing: true,
+        depth: 0,
         state: proto::NetworkState {
             channel: get("channel")?.parse()?,
             nwk_update_id: 0,
@@ -229,8 +233,10 @@ pub async fn test_coordinator(
         },
     };
     tracing::info!("Test network: coordinator {ieee:?} from {path}");
+    // No client answers ZDP here: ZBOSS joiners leave when the coordinator's
+    // Node_Desc_req goes unanswered, so the stack serves an endpoint and answers
     server
-        .handle_configure(payload)
+        .handle_configure_with(payload, application("Test coordinator"))
         .await
         .map_err(|_| "configure failed")?;
     server
@@ -238,133 +244,18 @@ pub async fn test_coordinator(
         .await
         .map_err(|_| "start_network failed")?;
     tracing::info!("Test network: coordinator is up");
-    spawn_zdp_responder(server, Nwk(0x0000));
     Ok(())
 }
 
-/// SPIKE: answer the ZDP requests of a device interview ourselves, for nodes without
-/// a client to do it: the test-network coordinator (zigpy's job normally; ZBOSS joiners
-/// leave when the coordinator's Node_Desc_req goes unanswered) and satellites (zigpy
-/// interviews them after their Device_annce and gives up otherwise).
-///
-/// Answers Node_Desc_req and Active_EP_req (no endpoints) for our own address.
-fn spawn_zdp_responder(server: &std::sync::Arc<ZigguratServer>, own: Nwk) {
-    use ziggurat_driver::zigbee_stack::{ApsAck, RouteDirective, TxPriority, ZigbeeNotification};
-
-    let coordinator = own == Nwk(0x0000);
-    let mut notifications = server.notification_tx.subscribe();
-    let server = server.clone();
-    tokio::spawn(async move {
-        loop {
-            let notification = match notifications.recv().await {
-                Ok(n) => n,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => return,
-            };
-            let ZigbeeNotification::ReceivedApsCommand {
-                source,
-                profile_id: 0x0000,
-                cluster_id,
-                dst_ep: 0,
-                data,
-                ..
-            } = notification
-            else {
-                continue;
-            };
-            let [seq, lo, hi, ..] = data[..] else {
-                continue;
-            };
-            if Nwk(u16::from_le_bytes([lo, hi])) != own {
-                continue;
-            }
-            let Some(stack) = server.current_stack() else {
-                continue;
-            };
-
-            let (rsp_cluster, rsp) = match cluster_id {
-                // Node descriptor: 2.4 GHz, buffer 82, transfer sizes 128, stack
-                // compliance revision 22. Coordinator: logical type 0, MAC caps 0x8F,
-                // server mask primary TC + network manager. Router: type 1, caps 0x8E
-                0x0002 => {
-                    let (logical_type, caps, mask) = if coordinator {
-                        (0x00, 0x8F, 0x0001 | 0x0040)
-                    } else {
-                        (0x01, 0x8E, 0x0000)
-                    };
-                    let server_mask: u16 = mask | (22 << 9);
-                    let mut rsp = vec![
-                        seq,
-                        0x00,
-                        lo,
-                        hi,
-                        logical_type,
-                        0x40,
-                        caps,
-                        0x00,
-                        0x00,
-                        0x52,
-                    ];
-                    rsp.extend_from_slice(&128u16.to_le_bytes());
-                    rsp.extend_from_slice(&server_mask.to_le_bytes());
-                    rsp.extend_from_slice(&128u16.to_le_bytes());
-                    rsp.push(0x00);
-                    (0x8002, rsp)
-                }
-                // Active endpoints: none
-                0x0005 => (0x8005, vec![seq, 0x00, lo, hi, 0x00]),
-                _ => continue,
-            };
-
-            let result = stack.send_aps_unicast(
-                source,
-                0x0000,
-                rsp_cluster,
-                0,
-                0,
-                ApsAck::None,
-                None,
-                30,
-                rsp,
-                None,
-                false,
-                TxPriority::StackCritical,
-                RouteDirective::StackDecides,
-            );
-            tracing::info!(
-                "ZDP responder: answered {cluster_id:#06x} from {source:?}: {:?}",
-                result.map(|_| ())
-            );
-        }
-    });
-}
-
-/// ZDP Device_annce (spec 2.4.3.1.11), as any router does after (re)joining: maps our
-/// EUI64 to our (possibly new) NWK address in every node's address and neighbor
-/// tables, and lets the coordinator's client (ZHA) learn about the satellite.
-fn announce(server: &std::sync::Arc<ZigguratServer>, nwk: Nwk, ieee: Eui64) {
-    use ziggurat_driver::zigbee_stack::TxPriority;
-
-    let Some(stack) = server.current_stack() else {
-        return;
-    };
-    // Capability: router, mains powered, receiver on when idle, allocate address
-    let mut payload = vec![0x00];
-    payload.extend_from_slice(&nwk.0.to_le_bytes());
-    payload.extend_from_slice(&ieee.0);
-    payload.push(0x8E);
-    let result = stack.send_aps_broadcast(
-        Nwk(0xFFFD),
-        0x0000,
-        0x0013,
-        0,
-        0,
-        30,
-        payload,
-        TxPriority::StackCritical,
-    );
-    tracing::info!(
-        "Satellite: Device_annce for {nwk:?}: {:?}",
-        result.map(|_| ())
-    );
+/// The endpoint a node without a client serves itself: Basic, for zigpy's interview
+/// and ZHA's availability check, on a Home Automation range extender.
+fn application(model: &str) -> Application {
+    Application::new(vec![Endpoint {
+        endpoint: 1,
+        profile_id: 0x0104,
+        device_id: 0x0008,
+        device_version: 0,
+        servers: vec![Box::new(Basic::new("Ziggurat", model))],
+        client_clusters: Vec::new(),
+    }])
 }

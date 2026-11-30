@@ -716,6 +716,18 @@ impl ZigguratServer {
         &self,
         payload: proto::ConfigurePayload,
     ) -> Result<proto::Response, proto::Error> {
+        // The client answers ZCL for the coordinator: the stack serves no endpoints
+        self.handle_configure_with(payload, Application::default())
+            .await
+    }
+
+    /// SPIKE: configure with the endpoints the stack serves itself, for nodes without
+    /// a client (satellites, the test-network coordinator)
+    pub(crate) async fn handle_configure_with(
+        &self,
+        payload: proto::ConfigurePayload,
+        application: Application,
+    ) -> Result<proto::Response, proto::Error> {
         // A replaced stack must be fully stopped before its successor registers its
         // own receivers with the shared radio transport.
         self.teardown_stack().await;
@@ -735,11 +747,10 @@ impl ZigguratServer {
         ) {
             tracing::warn!("ZLOE/QUIC: cannot set up security: {e}");
         }
-        // The client answers ZCL for the coordinator: the stack serves no endpoints
         let stack = ZigbeeStack::new(
             phy,
             proto::network_config(&payload),
-            Application::default(),
+            application,
             Tunables::default(),
             TokioSpawner::default(),
         );
