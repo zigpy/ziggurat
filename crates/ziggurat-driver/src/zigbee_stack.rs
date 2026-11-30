@@ -66,7 +66,7 @@ pub use ziggurat_zigbee::nwk::broadcasts::Broadcasts;
 pub use ziggurat_zigbee::nwk::neighbors::Neighbors;
 pub use ziggurat_zigbee::nwk::next_hop::{HostRoute, RouteDirective, SendMode};
 pub use ziggurat_zigbee::nwk::routing::Routing;
-pub use ziggurat_zigbee::nwk::security::NwkSecurity;
+pub use ziggurat_zigbee::nwk::security::{Exhausted, NwkSecurity};
 pub use ziggurat_zigbee::nwk::{neighbors, routing};
 pub use ziggurat_zigbee::sends::{
     ApsAckData, Confirm, GpdfTrigger, Schedule, SendFailure, SendFrame, SendId, Sends,
@@ -77,10 +77,6 @@ pub use ziggurat_zigbee::sends::{
 const RESET_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 const RESET_ATTEMPTS: u32 = 5;
 const RADIO_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
-/// How often (in frames) the client is notified of the outgoing NWK security frame
-/// counter, so that its persisted copy never lags far behind.
-const FRAME_COUNTER_NOTIFY_INTERVAL: u32 = 100;
 
 /// Upper bound on the unsent notification queue. The drainer stalls whenever the client
 /// stops reading the serial/WS link (e.g. a disconnected client), but the stack keeps
@@ -572,7 +568,6 @@ impl State {
                     nwk_security: NwkSecurity::new(
                         config.network_key.clone(),
                         config.network_key_seq_number,
-                        FRAME_COUNTER_NOTIFY_INTERVAL,
                     ),
                     address_map: AddressMap::new(config.network_address, config.ieee_address),
                     // The coordinator, until a network manager is restored
@@ -586,7 +581,6 @@ impl State {
                         config.tc_link_key.clone(),
                         config.ieee_address,
                         config.tclk_seed.clone(),
-                        FRAME_COUNTER_NOTIFY_INTERVAL,
                     ),
                     channel_mask: ALL_2400_MHZ_CHANNELS,
                 },
@@ -690,8 +684,8 @@ pub enum ZigbeeNotification {
         rssi: i8,
         data: Vec<u8>,
     },
-    /// The outgoing NWK security frame counter has advanced; the client should persist
-    /// it to prevent a rollback on restart
+    /// A new outgoing NWK security frame counter reservation; the client persists it to
+    /// prevent a rollback on restart
     FrameCounterUpdate { frame_counter: u32 },
     /// A unique trust center link key was negotiated with a device; the client should
     /// persist it so the device survives a stack restart
@@ -708,7 +702,7 @@ pub enum ZigbeeNotification {
     },
     /// A source route (relay list) to a destination was learned or cleared
     RouteRecord { destination: Nwk, relays: Vec<Nwk> },
-    /// The outgoing APS security frame counter has advanced; the client persists it to
+    /// A new outgoing APS security frame counter reservation; the client persists it to
     /// prevent a rollback on restart
     ApsFrameCounterUpdate { frame_counter: u32 },
     /// A device left the network. The EUI64 is unknown when the leaving device never
@@ -886,6 +880,8 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     pub(crate) send_watches: Arc<SendWatches>,
     /// Persisted state waiting for `run_nvram`.
     outbox: Arc<Outbox>,
+    /// Wakes the sender when a frame counter reservation is stored.
+    frame_counter_reserved: Notify,
 
     /// Spawns and owns the stack's background tasks, so that a replaced stack can be fully
     /// stopped: a leaked background task would keep the replaced stack processing frames
@@ -1028,6 +1024,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             send_watches: Arc::new(SendWatches::default()),
             send_timer_wake: Notify::new(),
             outbox: Arc::new(Outbox::default()),
+            frame_counter_reserved: Notify::new(),
             spawner,
             closed: AtomicBool::new(false),
             cancels: Mutex::new(FlatMap::new()),
@@ -1058,14 +1055,42 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Persist the outgoing APS frame counter when the key table asks for it, so a
-    /// restart can't roll it back. Called after each APS encryption.
-    fn persist_aps_frame_counter(&self) {
-        let counter = self.core().aib.aps_security.take_counter_to_persist();
+    /// Reserve more outgoing APS frame counters when the key table asks for it. Called
+    /// after each APS encryption.
+    fn reserve_aps_frame_counters(&self) {
+        let reservation = self
+            .core()
+            .aib
+            .aps_security
+            .request_frame_counter_reservation();
 
-        if let Some(frame_counter) = counter {
-            self.persist(Persisted::ApsFrameCounter(frame_counter));
+        if let Some(reservation) = reservation {
+            self.reserve_frame_counters(Persisted::ApsFrameCounter(reservation), move |core| {
+                core.aib
+                    .aps_security
+                    .frame_counter_reservation_stored(reservation);
+            });
         }
+    }
+
+    /// Store a frame counter reservation, then let `stored` raise the usable limit.
+    fn reserve_frame_counters(
+        &self,
+        reservation: Persisted,
+        stored: impl FnOnce(&mut ZigbeeCore) + Send + 'static,
+    ) {
+        let handle = self.persist(reservation);
+        let arc_self = self
+            .self_weak
+            .upgrade()
+            .expect("Unable to upgrade self reference");
+
+        self.push_tasklet(async move {
+            if handle.stored().await.is_ok() {
+                stored(&mut arc_self.core());
+                arc_self.frame_counter_reserved.notify_one();
+            }
+        });
     }
 
     /// Spawn the task that hands each network event to `deliver`. `shutdown` stops it
@@ -1278,6 +1303,30 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             arc_self.send_timer_task().await;
         })?;
 
+        // Drive the in-flight tasklets (multi-step flows like the join) on one task. Frame
+        // counter reservations are stored by tasklets, so it must run before anything is
+        // transmitted.
+        self.spawn_tracked(|arc_self| async move {
+            arc_self.tasklet_task().await;
+        })?;
+
+        // APS encryption cannot wait for a reservation, so the first one is stored before
+        // anything is sent
+        let reservation = self
+            .core()
+            .aib
+            .aps_security
+            .request_frame_counter_reservation();
+        if let Some(reservation) = reservation {
+            self.persist(Persisted::ApsFrameCounter(reservation))
+                .stored()
+                .await?;
+            self.core()
+                .aib
+                .aps_security
+                .frame_counter_reservation_stored(reservation);
+        }
+
         // Sprays beacons while a beacon-spam window is open (the hack_beacon_spam_duration
         // hack). Idle unless beacon requests open the window.
         self.spawn_tracked(|arc_self| async move {
@@ -1322,11 +1371,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // Age out silent children
         self.spawn_tracked(|arc_self| async move {
             arc_self.child_timeout_task().await;
-        })?;
-
-        // Drive the in-flight tasklets (multi-step flows like the join) on one task
-        self.spawn_tracked(|arc_self| async move {
-            arc_self.tasklet_task().await;
         })?;
 
         // Announce our end device children to the other routers after boot. A finite
@@ -1685,14 +1729,30 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         core.aib.aps_counter
     }
 
-    pub fn next_nwk_frame_counter(&self) -> u32 {
-        let advance = self.core().nib.nwk_security.next_outgoing_frame_counter();
+    /// The next outgoing NWK frame counter, waiting while its reservation is exhausted.
+    pub async fn next_nwk_frame_counter(&self) -> u32 {
+        loop {
+            let (counter, reservation) = {
+                let mut core = self.core();
+                (
+                    core.nib.nwk_security.next_outgoing_frame_counter(),
+                    core.nib.nwk_security.request_frame_counter_reservation(),
+                )
+            };
 
-        if advance.should_persist {
-            self.persist(Persisted::NwkFrameCounter(advance.value));
+            if let Some(reservation) = reservation {
+                self.reserve_frame_counters(Persisted::NwkFrameCounter(reservation), move |core| {
+                    core.nib
+                        .nwk_security
+                        .frame_counter_reservation_stored(reservation);
+                });
+            }
+
+            match counter {
+                Ok(counter) => return counter,
+                Err(Exhausted) => self.frame_counter_reserved.notified().await,
+            }
         }
-
-        advance.value
     }
 }
 

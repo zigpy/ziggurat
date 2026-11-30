@@ -485,7 +485,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .to_bytes();
         drop(core);
 
-        self.persist_aps_frame_counter();
+        self.reserve_aps_frame_counters();
         encrypted
     }
 
@@ -765,7 +765,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
-        self.persist_aps_frame_counter();
+        self.reserve_aps_frame_counters();
         self.send_secured_aps_payload(nwk_frame.nwk_header.source, encrypted_command.to_bytes())
             .map_err(|err| tracing::warn!("Failed to send transport key to {source_ieee:?}: {err}"))
             .ok();
@@ -887,7 +887,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 &confirm_key_command,
             );
 
-            self.persist_aps_frame_counter();
+            self.reserve_aps_frame_counters();
             encrypted.to_bytes()
         } else {
             confirm_key_command.to_bytes()

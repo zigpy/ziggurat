@@ -504,10 +504,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Give the frame the auxiliary header for this attempt and return the key to
     /// encrypt it with, or `None` for a frame sent unsecured.
-    fn secure_nwk_frame(&self, nwk_frame: &mut NwkFrame, security: NwkSecurityMode) -> Option<Key> {
+    async fn secure_nwk_frame(
+        &self,
+        nwk_frame: &mut NwkFrame,
+        security: NwkSecurityMode,
+    ) -> Option<Key> {
         if security == NwkSecurityMode::NetworkKey {
             // The encryption frame counter always increments
-            nwk_frame.aux_header = Some(self.outgoing_aux_header(self.next_nwk_frame_counter()));
+            let frame_counter = self.next_nwk_frame_counter().await;
+            nwk_frame.aux_header = Some(self.outgoing_aux_header(frame_counter));
 
             Some(self.core().nib.nwk_security.network_key())
         } else {
@@ -642,7 +647,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         security: NwkSecurityMode,
         frame_pending: bool,
     ) -> Result<(), DeliveryError> {
-        let key = self.secure_nwk_frame(nwk_frame, security);
+        let key = self.secure_nwk_frame(nwk_frame, security).await;
         let mut ieee802154_frame = self.build_unicast_802154_data_frame(
             next_hop_address,
             OutgoingNwkFrame {
@@ -881,7 +886,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         nwk_frame: &mut NwkFrame,
         security: NwkSecurityMode,
     ) -> Result<(), DeliveryError> {
-        let key = self.secure_nwk_frame(nwk_frame, security);
+        let key = self.secure_nwk_frame(nwk_frame, security).await;
 
         let (ieee802154_sequence_number, pan_id) = {
             let core = self.core();
