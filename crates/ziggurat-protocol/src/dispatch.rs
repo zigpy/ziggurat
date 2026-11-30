@@ -15,7 +15,7 @@ use core::time::Duration;
 use futures::future::{select, Either};
 use ziggurat_driver::runtime::{Runtime, Spawn};
 use ziggurat_driver::sync::{Mutex, Notify};
-use ziggurat_driver::zigbee_stack::{SendHandle, Tunables, ZigbeeStack};
+use ziggurat_driver::zigbee_stack::{SendHandle, ShutDown, Tunables, ZigbeeStack};
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_phy::{RadioConfig, RadioPhy, Receiver};
 use ziggurat_zigbee::zcl::application::Application;
@@ -431,26 +431,25 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             return Err(Status::NetworkStartFailed.into());
         }
 
-        self.spawn_stack_pumps(&stack);
+        if let Err(e) = self.spawn_stack_pumps(&stack) {
+            tracing::warn!("Network start failed: {e}");
+            return Err(Status::NetworkStartFailed.into());
+        }
         self.stack = StackState::Running(stack);
         Ok(Response::Empty)
     }
 
-    /// Start the receive loop, the notification pump, and the send-confirm reactor for a
+    /// Start the receive loop, the notifier, and the send-confirm reactor for a
     /// freshly-started stack.
-    fn spawn_stack_pumps(&self, stack: &Stack<P, N>) {
+    fn spawn_stack_pumps(&self, stack: &Stack<P, N>) -> Result<(), ShutDown> {
         stack.spawn_tracked(|arc_self| async move {
             arc_self.run().await;
-        });
+        })?;
 
         let outbound = self.outbound.clone();
-        stack.spawn_tracked(|arc_self| async move {
-            loop {
-                for notification in arc_self.next_notifications().await {
-                    if let Some(frame) = bridge::notification_frame(&notification) {
-                        outbound.push(frame);
-                    }
-                }
+        stack.spawn_notifier(move |notification| {
+            if let Some(frame) = bridge::notification_frame(&notification) {
+                outbound.push(frame);
             }
         });
 
@@ -474,7 +473,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
                     }
                 }
             }
-        });
+        })
     }
 
     /// Stream one table scan: snapshot under the core lock, then stream outside it

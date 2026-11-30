@@ -130,7 +130,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .upgrade()
             .expect("Unable to upgrade self reference");
 
-        self.tasklets.push(async move {
+        self.push_tasklet(async move {
             stack.run_join(source_eui64, short_address).await;
         });
     }
@@ -1198,7 +1198,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 .upgrade()
                 .expect("Unable to upgrade self reference");
 
-            self.tasklets.push(async move {
+            self.push_tasklet(async move {
                 stack
                     .deliver_key_and_announce(assigned_nwk, source_ieee, JoinKind::Rejoin)
                     .await;

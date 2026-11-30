@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::Ordering as AtomicOrdering;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -22,15 +23,6 @@ pub struct Tasklets {
     wake: Notify,
 }
 
-impl Tasklets {
-    /// Hand a tasklet to the runner. The future must own its stack reference (capture
-    /// an `Arc`); it starts on the runner's next pass.
-    pub fn push(&self, tasklet: impl Future<Output = ()> + Send + 'static) {
-        self.injected.lock().push(Box::pin(tasklet));
-        self.wake.notify_one();
-    }
-}
-
 impl core::fmt::Debug for Tasklets {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Tasklets")
@@ -40,6 +32,26 @@ impl core::fmt::Debug for Tasklets {
 }
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+    /// Hand a tasklet to the runner, or drop it if the stack is shut down. The future
+    /// must own its stack reference (capture an `Arc`); it starts on the runner's next
+    /// pass.
+    pub(crate) fn push_tasklet(&self, tasklet: impl Future<Output = ()> + Send + 'static) {
+        let mut injected = self.tasklets.injected.lock();
+        if self.closed.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        injected.push(Box::pin(tasklet));
+        drop(injected);
+
+        self.tasklets.wake.notify_one();
+    }
+
+    /// Drop the tasklets that have not started.
+    pub(super) fn drop_queued_tasklets(&self) {
+        let queued = core::mem::take(&mut *self.tasklets.injected.lock());
+        drop(queued);
+    }
+
     /// Drive every in-flight tasklet, multiplexed on this one task.
     pub(super) async fn tasklet_task(&self) {
         let mut running: FuturesUnordered<Tasklet> = FuturesUnordered::new();
