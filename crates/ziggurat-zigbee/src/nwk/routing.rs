@@ -584,6 +584,11 @@ impl Routing {
         changed
     }
 
+    /// The stored source route to `destination`.
+    pub fn route_record(&self, destination: Nwk) -> Option<&[Nwk]> {
+        self.route_record_table.get(&destination).map(Vec::as_slice)
+    }
+
     pub fn remove_route_record(&mut self, destination: Nwk) -> bool {
         self.route_record_table.remove(&destination).is_some()
     }

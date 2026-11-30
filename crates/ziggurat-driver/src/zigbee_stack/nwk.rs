@@ -24,9 +24,9 @@ use ziggurat_zigbee::sends::{Unicast as UnicastRecord, UnroutedUnicast};
 
 use super::{
     AddrConflictSource, Broadcast, Confirm, CoreGuard, DeliveryError, EnqueueError,
-    FailedNwkUnicast, Frame, MAX_DEPTH, Nib, NwkSecurityMode, PROTOCOL_VERSION, RouteDirective,
-    Schedule, SendHandle, SendId, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore,
-    ZigbeeNotification, ZigbeeStack,
+    FailedNwkUnicast, Frame, MAX_DEPTH, Nib, NwkSecurityMode, PROTOCOL_VERSION, PersistedKey,
+    RouteDirective, Schedule, SendHandle, SendId, SendMode, TxPolicy, TxPriority, Unicast,
+    ZigbeeCore, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -272,10 +272,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         .store_route_record(source, cmd.relays.clone());
 
                     if change.source {
-                        self.push_notification(ZigbeeNotification::RouteRecord {
-                            destination: source,
-                            relays: cmd.relays.clone(),
-                        });
+                        self.mark_dirty(PersistedKey::SourceRoute(source));
                     }
 
                     // Sends held for the device, or for a relay on its path, can now be
