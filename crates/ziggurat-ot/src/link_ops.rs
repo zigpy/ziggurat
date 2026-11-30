@@ -25,7 +25,6 @@ impl LinkOps for PlatformLinkOps {
     fn configure(&self, config: &RadioConfig) -> Result<(), RadioError> {
         let raw = ZigguratRadioConfig {
             channel: config.channel,
-            tx_power_dbm: config.tx_power,
             short_address: config.short_address.as_u16(),
             pan_id: config.pan_id.0,
             extended_address: config.extended_address.to_be_bytes(),
@@ -49,6 +48,13 @@ impl LinkOps for PlatformLinkOps {
         check(
             unsafe { platform::ziggurat_platform_radio_set_promiscuous(promiscuous) },
             "radio_set_promiscuous failed",
+        )
+    }
+
+    fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        check(
+            unsafe { platform::ziggurat_platform_radio_set_tx_power(dbm) },
+            "radio_set_tx_power failed",
         )
     }
 

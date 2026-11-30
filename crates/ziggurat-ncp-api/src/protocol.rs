@@ -282,6 +282,11 @@ async fn handle_configure<P: RadioPhy>(
         .aib
         .aps_security
         .restore_outgoing_frame_counter(request.state.aps_frame_counter);
+    stack.set_concentrator(request.source_routing);
+    if let Err(e) = stack.set_tx_power(request.state.tx_power).await {
+        tracing::warn!("Failed to set the transmit power: {e}");
+        return Err(Status::RadioError.into());
+    }
     app.stack = Some(stack);
 
     Ok(Response::Empty)

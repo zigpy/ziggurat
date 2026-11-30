@@ -42,15 +42,11 @@ const OUTBOUND_QUEUE_DEPTH: usize = 1024;
 /// connection forwarders before they start lagging.
 const NOTIFICATION_HUB_DEPTH: usize = 1024;
 
-/// The radio transmit power (in dBm) when not overridden by the application.
-const DEFAULT_TX_POWER: i8 = 8;
-
 /// Radio programming for promiscuous capture: receive every frame on `channel`, no PAN/
 /// address filtering, no network required (dummy addresses).
 const fn capture_config(channel: u8) -> RadioConfig {
     RadioConfig {
         channel,
-        tx_power: DEFAULT_TX_POWER,
         short_address: Nwk(0xFFFF),
         extended_address: Eui64([0; 8]),
         pan_id: PanId(0xFFFF),
@@ -730,6 +726,11 @@ impl ZigguratServer {
             .aib
             .aps_security
             .restore_outgoing_frame_counter(aps_frame_counter);
+        stack.set_concentrator(payload.source_routing);
+        stack
+            .set_tx_power(payload.state.tx_power)
+            .await
+            .map_err(radio_error)?;
 
         *self.stack.lock().unwrap() = Some(stack);
         self.started.store(false, Ordering::SeqCst);

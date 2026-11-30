@@ -70,7 +70,6 @@ pub enum TxResult {
 #[derive(Debug, Clone)]
 pub struct RadioConfig {
     pub channel: u8,
-    pub tx_power: i8,
     pub short_address: Nwk,
     pub extended_address: Eui64,
     pub pan_id: PanId,
@@ -119,6 +118,9 @@ pub trait RadioPhy: Send + Sync + 'static {
         &self,
         config: &RadioConfig,
     ) -> impl Future<Output = Result<(), RadioError>> + Send;
+
+    /// Set the transmit power in dBm. [`reconfigure`](Self::reconfigure) leaves it as is.
+    fn set_tx_power(&self, dbm: i8) -> impl Future<Output = Result<(), RadioError>> + Send;
 
     fn set_frame_pending_table(
         &self,

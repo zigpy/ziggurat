@@ -269,10 +269,6 @@ pub struct NetworkConfig {
     /// The TCLK seed of the stack the network was taken over from, if any: unique
     /// link keys are derived from it instead of generated randomly
     pub tclk_seed: Option<TclkSeed>,
-    /// The radio transmit power in dBm
-    pub tx_power: i8,
-    /// Whether we start out as a concentrator (see [`ZigbeeStack::set_concentrator`]).
-    pub concentrator: bool,
     /// A router's tree depth: one more than its parent's when it joined. The
     /// coordinator's is always 0, whatever this says.
     pub depth: u8,
@@ -416,6 +412,8 @@ pub struct MacState {
     pub channel: u8,
     pub ieee802154_sequence_number: u8,
     pub pan_id: PanId,
+    /// The transmit power in dBm. `None` leaves the radio at its own power.
+    pub tx_power: Option<i8>,
 }
 
 /// The driver's unified mutable protocol state, behind a single lock.
@@ -567,7 +565,7 @@ impl State {
                     address_map: AddressMap::new(config.network_address, config.ieee_address),
                     manager_address: Nwk(0x0000),
                     channel_change_pending: false,
-                    is_concentrator: config.concentrator,
+                    is_concentrator: false,
                 },
                 aib: Aib {
                     aps_counter,
@@ -583,6 +581,7 @@ impl State {
                     channel: config.channel,
                     ieee802154_sequence_number: 0,
                     pan_id: config.pan_id,
+                    tx_power: None,
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
@@ -1280,7 +1279,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             let config = RadioConfig {
                 channel: core.mac.channel,
-                tx_power: self.config.tx_power,
                 short_address: self.state.network_address,
                 extended_address: self.state.ieee_address,
                 pan_id: core.mac.pan_id,
@@ -1299,7 +1297,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         *self.src_match_written.lock() = table;
 
+        let tx_power = self.core().mac.tx_power;
+        if let Some(dbm) = tx_power {
+            self.radio.set_tx_power(dbm).await?;
+        }
+
         Ok(())
+    }
+
+    /// Set the transmit power in dBm. The radio is given it again whenever it is
+    /// programmed.
+    pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        self.core().mac.tx_power = Some(dbm);
+        self.radio.set_tx_power(dbm).await
     }
 
     /// Watches for radio resets (announced or synthesized from persistent command

@@ -39,7 +39,7 @@ const RX_DEPTH: usize = 16;
 /// (or a simulator in host tests). Each call is a synchronous submit; completions come
 /// back through the `deliver_*` functions.
 pub trait LinkOps: Send + Sync {
-    /// Apply the complete radio programming: addresses, PAN, channel, TX power,
+    /// Apply the complete radio programming: addresses, PAN, channel,
     /// promiscuous mode, PAN-coordinator filtering (short address 0x0000), and enable
     /// receive. The frame-pending table is delivered separately via
     /// [`set_frame_pending_table`](Self::set_frame_pending_table).
@@ -49,6 +49,8 @@ pub trait LinkOps: Send + Sync {
     fn set_channel(&self, channel: u8) -> Result<(), RadioError>;
 
     fn set_promiscuous(&self, promiscuous: bool) -> Result<(), RadioError>;
+
+    fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError>;
 
     /// Replace the source-match (frame-pending) table.
     fn set_frame_pending_table(&self, short: &[Nwk], extended: &[Eui64]) -> Result<(), RadioError>;
@@ -225,6 +227,11 @@ impl RadioPhy for OtLinkPhy {
         self.ops.configure(config)?;
         state.config = Some(config.clone());
         Ok(())
+    }
+
+    async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        let _state = self.state.lock().await;
+        self.ops.set_tx_power(dbm)
     }
 
     async fn set_frame_pending_table(

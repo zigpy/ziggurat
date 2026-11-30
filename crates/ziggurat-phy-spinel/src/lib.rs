@@ -394,12 +394,6 @@ async fn apply_config<R: Runtime>(
 ) -> Result<(), RadioError> {
     set_spinel_prop(client, SpinelPropertyId::PhyEnabled, &[1]).await?;
     set_spinel_prop(client, SpinelPropertyId::PhyChan, &[config.channel]).await?;
-    set_spinel_prop(
-        client,
-        SpinelPropertyId::PhyTxPower,
-        &[config.tx_power as u8],
-    )
-    .await?;
 
     let promiscuous = if config.promiscuous {
         SpinelMacPromiscuousMode::Full
@@ -505,6 +499,11 @@ impl<R: Runtime> RadioPhy for SpinelPhy<R> {
     async fn lock(&self) -> SpinelExclusive<'_, R> {
         let guard = self.client.lock_radio().await;
         SpinelExclusive { phy: self, guard }
+    }
+
+    async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        set_spinel_prop(&self.client, SpinelPropertyId::PhyTxPower, &[dbm as u8]).await?;
+        Ok(())
     }
 
     async fn set_frame_pending_table(

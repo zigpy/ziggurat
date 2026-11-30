@@ -27,8 +27,6 @@ use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_phy::{RadioConfig, RadioPhy};
 use ziggurat_protocol::{ConfirmKind, RequestId, SendTracker};
 
-pub(crate) const DEFAULT_TX_POWER: i8 = 8;
-
 /// Outbound protocol frames converge here; the transport drains them.
 const OUTBOUND_DEPTH: usize = 64;
 pub static OUTBOUND: Channel<CriticalSectionRawMutex, Vec<u8>, OUTBOUND_DEPTH> = Channel::new();
@@ -202,7 +200,6 @@ pub(crate) fn spawn_stack_pumps<P: RadioPhy>(
 pub(crate) const fn capture_config(channel: u8) -> RadioConfig {
     RadioConfig {
         channel,
-        tx_power: DEFAULT_TX_POWER,
         short_address: Nwk(0xFFFF),
         extended_address: Eui64([0; 8]),
         pan_id: PanId(0xFFFF),
