@@ -15,7 +15,7 @@ use core::time::Duration;
 use futures::future::{join, join4, select, Either};
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
-use ziggurat_driver::zigbee_stack::{Nvram, SendHandle, ZigbeeStack};
+use ziggurat_driver::zigbee_stack::{Nvram, SendHandle, ShutDown, StackError, ZigbeeStack};
 use ziggurat_driver::ziggurat::{StackState, StartError, Subscription, Ziggurat};
 use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
 
@@ -383,7 +383,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
             }
             Request::PermitJoins(payload) => self.handle_permit_joins(payload),
             Request::SetChannel(payload) => self.handle_set_channel(payload).await,
-            Request::SetNwkUpdateId(payload) => self.handle_set_nwk_update_id(payload),
+            Request::SetNwkUpdateId(payload) => self.handle_set_nwk_update_id(payload).await,
             Request::SetProvisionalKey(payload) => self.handle_set_provisional_key(payload),
             Request::EnergyScan(payload) => self.handle_energy_scan(request_id, payload).await,
             Request::NetworkScan(payload) => self.handle_network_scan(request_id, payload).await,
@@ -567,10 +567,11 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
 
         match stack.set_channel(request.channel).await {
             Ok(()) => Ok(Response::Empty),
-            Err(e) => {
+            Err(StackError::Radio(e)) => {
                 tracing::warn!("set_channel failed: {e}");
                 Err(Status::RadioError.into())
             }
+            Err(StackError::ShutDown(ShutDown)) => Err(Status::NotStarted.into()),
         }
     }
 
@@ -586,10 +587,16 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         }
     }
 
-    fn handle_set_nwk_update_id(&self, request: NwkUpdateIdPayload) -> Result<Response, Error> {
+    async fn handle_set_nwk_update_id(
+        &self,
+        request: NwkUpdateIdPayload,
+    ) -> Result<Response, Error> {
         let stack = self.running()?;
 
-        stack.set_nwk_update_id(request.nwk_update_id);
+        stack
+            .set_nwk_update_id(request.nwk_update_id)
+            .await
+            .map_err(|ShutDown| Status::NotStarted)?;
         Ok(Response::Empty)
     }
 

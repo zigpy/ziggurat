@@ -264,6 +264,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 /// What to tell the client once `persisted` is committed.
 fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
     match persisted {
+        Persisted::Channel { channel, update_id } => Some(ZigbeeNotification::ChannelChanged {
+            channel: *channel,
+            update_id: *update_id,
+        }),
         Persisted::NwkFrameCounter(frame_counter) => Some(ZigbeeNotification::FrameCounterUpdate {
             frame_counter: *frame_counter,
         }),
@@ -276,11 +280,9 @@ fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
             ieee: *ieee,
             key: key.clone(),
         }),
-        // The client cannot restore these: the identity does not change at run time, a
-        // coordinator is its own network manager after a restart, and the client sets the
-        // channel itself
+        // The client cannot restore these: the identity does not change at run time,
+        // and a coordinator is its own network manager after a restart
         Persisted::Network(_)
-        | Persisted::Channel { .. }
         | Persisted::NetworkManager { .. }
         | Persisted::Child { .. }
         | Persisted::Address { .. }
