@@ -632,6 +632,12 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
                 frame_counter: *frame_counter,
             })
         }
+        ZigbeeNotification::ChannelChanged { channel, update_id } => {
+            Notification::ChannelChanged(ChannelChangedPayload {
+                channel: *channel,
+                nwk_update_id: *update_id,
+            })
+        }
         ZigbeeNotification::ApsDecryptionFailure {
             source,
             source_ieee,

@@ -705,6 +705,9 @@ pub enum ZigbeeNotification {
     /// A new outgoing APS security frame counter reservation; the client persists it to
     /// prevent a rollback on restart
     ApsFrameCounterUpdate { frame_counter: u32 },
+    /// The channel or the update ID is about to change; the client persists both
+    /// before the stack applies them
+    ChannelChanged { channel: u8, update_id: u8 },
     /// A device left the network. The EUI64 is unknown when the leaving device never
     /// made it into the address map. `reason` records how we learned of the departure.
     DeviceLeft {
@@ -886,6 +889,9 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     outbox: Arc<Outbox>,
     /// Wakes the sender when a frame counter reservation is stored.
     frame_counter_reserved: Notify,
+    /// Held from storing a change of the channel or the network manager until it is
+    /// applied.
+    network_change: AsyncMutex<()>,
 
     /// Spawns and owns the stack's background tasks, so that a replaced stack can be fully
     /// stopped: a leaked background task would keep the replaced stack processing frames
@@ -1030,6 +1036,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             send_timer_wake: Notify::new(),
             outbox: Arc::new(Outbox::default()),
             frame_counter_reserved: Notify::new(),
+            network_change: AsyncMutex::new(()),
             spawner,
             closed: AtomicBool::new(false),
             cancels: Mutex::new(FlatMap::new()),
@@ -1638,8 +1645,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Retune the radio to a new channel, the coordinator's half of a network-wide
     /// channel migration. Mesh state is untouched; subsequent resets and energy scans
-    /// return to the new channel.
-    pub async fn set_channel(&self, channel: u8) -> Result<(), RadioError> {
+    /// return to the new channel. The channel is stored first.
+    pub async fn set_channel(&self, channel: u8) -> Result<(), StackError> {
+        let _change = self
+            .store_network_change(|core| Persisted::Channel {
+                channel,
+                update_id: core.nib.update_id,
+            })
+            .await?;
+        self.retune(channel).await?;
+        Ok(())
+    }
+
+     async fn retune(&self, channel: u8) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
         self.radio.lock().await.set_channel(channel).await?;
         self.core().mac.channel = channel;
@@ -1647,9 +1665,17 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Update the `nwkUpdateId` advertised in our beacons, bumped alongside a channel
-    /// migration so devices comparing network instances pick the current one.
-    pub fn set_nwk_update_id(&self, update_id: u8) {
+    /// migration so devices comparing network instances pick the current one. The
+    /// update id is stored first.
+    pub async fn set_nwk_update_id(&self, update_id: u8) -> Result<(), ShutDown> {
+        let _change = self
+            .store_network_change(|core| Persisted::Channel {
+                channel: core.mac.channel,
+                update_id,
+            })
+            .await?;
         self.core().nib.update_id = update_id;
+        Ok(())
     }
 
     /// Spawns a task tied to the stack's lifetime: it is stopped on `shutdown`. Once the

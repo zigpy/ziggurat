@@ -1,4 +1,5 @@
 use crate::runtime::Runtime;
+use crate::sync::AsyncMutexGuard;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -8,7 +9,7 @@ use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::neighbors::{ChildDescriptor, Relationship};
 use ziggurat_zigbee::zcl::application::Application;
 
-use super::{NetworkParams, Tunables, ZigbeeStack};
+use super::{NetworkParams, ShutDown, Tunables, ZigbeeCore, ZigbeeStack};
 
 /// Child entries restored from a backup re-negotiate their real timeout at the
 /// first keepalive; until then they age out after a conservative day.
@@ -178,5 +179,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 core.nib.routing.store_route_record(destination, relays);
             }
         }
+    }
+
+    /// Store the state that `change` builds from the core, so that the caller can then
+    /// apply it. Changes go one at a time, each from the state the last one left: the
+    /// caller holds the returned guard until it has applied the change.
+    pub(super) async fn store_network_change(
+        &self,
+        change: impl FnOnce(&ZigbeeCore) -> Persisted + Send,
+    ) -> Result<AsyncMutexGuard<'_, ()>, ShutDown> {
+        let guard = self.network_change.lock().await;
+
+        let persisted = change(&self.core());
+        self.persist(persisted).stored().await?;
+
+        Ok(guard)
     }
 }
