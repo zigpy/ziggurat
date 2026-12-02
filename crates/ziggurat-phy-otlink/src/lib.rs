@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Channel, Receiver as ChannelReceiver};
+use embassy_sync::pubsub::{PubSubChannel, Subscriber, WaitResult};
 use embassy_sync::signal::Signal;
 use ziggurat_ieee_802154::Psdu;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
@@ -34,6 +34,9 @@ use ziggurat_phy::{
 use ziggurat_runtime::sync::{AsyncMutex, AsyncMutexGuard};
 
 const RX_DEPTH: usize = 16;
+
+/// The most streams open at once, per stream kind: the stack, and a capture or a scan.
+const SUBSCRIBERS: usize = 4;
 
 /// The outbound radio operations, implemented over `otLinkRaw*` by the firmware glue
 /// (or a simulator in host tests). Each call is a synchronous submit; completions come
@@ -74,16 +77,20 @@ pub trait LinkOps: Send + Sync {
     fn energy_scan(&self, channel: u8, duration: Duration) -> Result<(), RadioError>;
 }
 
-static RX_CHANNEL: Channel<CriticalSectionRawMutex, RxFrame, RX_DEPTH> = Channel::new();
-static RESET_CHANNEL: Channel<CriticalSectionRawMutex, ResetEvent, 1> = Channel::new();
+// Every subscriber reads every item. A subscriber that falls `RX_DEPTH` frames behind
+// loses the oldest ones.
+type RxChannel = PubSubChannel<CriticalSectionRawMutex, RxFrame, RX_DEPTH, SUBSCRIBERS, 0>;
+type ResetChannel = PubSubChannel<CriticalSectionRawMutex, ResetEvent, 1, SUBSCRIBERS, 0>;
+
+static RX_CHANNEL: RxChannel = PubSubChannel::new();
+static RESET_CHANNEL: ResetChannel = PubSubChannel::new();
 static TX_COMPLETE: Signal<CriticalSectionRawMutex, TxResult> = Signal::new();
 static ENERGY_COMPLETE: Signal<CriticalSectionRawMutex, i8> = Signal::new();
 
 /// The channel the receiver is currently tuned to, for stamping [`RxFrame::channel`]
 /// and resolving per-frame channel overrides.
 static CURRENT_CHANNEL: AtomicU8 = AtomicU8::new(0);
-/// Diagnostics: total received frames handed to the queue, and frames dropped on a full
-/// queue.
+/// Diagnostics: total received frames, and frames a subscriber lost by falling behind.
 static RX_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static RX_DROPPED: AtomicUsize = AtomicUsize::new(0);
 
@@ -112,9 +119,7 @@ pub fn deliver_rx(
         acked_frame_pending,
     };
     RX_TOTAL.fetch_add(1, Ordering::Relaxed);
-    if RX_CHANNEL.try_send(frame).is_err() {
-        RX_DROPPED.fetch_add(1, Ordering::Relaxed);
-    }
+    RX_CHANNEL.immediate_publisher().publish_immediate(frame);
 }
 
 /// The in-flight transmit finished. Called from the link-raw transmit-done path.
@@ -167,19 +172,30 @@ impl OtLinkPhy {
     }
 }
 
-pub struct OtLinkRx(ChannelReceiver<'static, CriticalSectionRawMutex, RxFrame, RX_DEPTH>);
+pub struct OtLinkRx(
+    Subscriber<'static, CriticalSectionRawMutex, RxFrame, RX_DEPTH, SUBSCRIBERS, 0>,
+);
 
 impl Receiver<RxFrame> for OtLinkRx {
     async fn recv(&mut self) -> Option<RxFrame> {
-        Some(self.0.receive().await)
+        loop {
+            match self.0.next_message().await {
+                WaitResult::Message(frame) => return Some(frame),
+                WaitResult::Lagged(lost) => {
+                    RX_DROPPED.fetch_add(lost as usize, Ordering::Relaxed);
+                }
+            }
+        }
     }
 }
 
-pub struct OtLinkResetStream(ChannelReceiver<'static, CriticalSectionRawMutex, ResetEvent, 1>);
+pub struct OtLinkResetStream(
+    Subscriber<'static, CriticalSectionRawMutex, ResetEvent, 1, SUBSCRIBERS, 0>,
+);
 
 impl Receiver<ResetEvent> for OtLinkResetStream {
     async fn recv(&mut self) -> Option<ResetEvent> {
-        Some(self.0.receive().await)
+        Some(self.0.next_message_pure().await)
     }
 }
 
@@ -213,9 +229,11 @@ impl RadioPhy for OtLinkPhy {
     async fn reset(&self) -> Result<(), RadioError> {
         // OpenThread owns the radio; there is nothing to reset. Synthesize the reset
         // notification the driver waits for.
-        let _ = RESET_CHANNEL.try_send(ResetEvent {
-            reason: alloc::string::String::from("otlink ready"),
-        });
+        RESET_CHANNEL
+            .immediate_publisher()
+            .publish_immediate(ResetEvent {
+                reason: alloc::string::String::from("otlink ready"),
+            });
         Ok(())
     }
 
@@ -270,11 +288,15 @@ impl RadioPhy for OtLinkPhy {
     }
 
     fn subscribe_rx(&self) -> OtLinkRx {
-        OtLinkRx(RX_CHANNEL.receiver())
+        OtLinkRx(
+            RX_CHANNEL
+                .subscriber()
+                .expect("too many received-frame streams"),
+        )
     }
 
     fn subscribe_reset(&self) -> OtLinkResetStream {
-        OtLinkResetStream(RESET_CHANNEL.receiver())
+        OtLinkResetStream(RESET_CHANNEL.subscriber().expect("too many reset streams"))
     }
 }
 

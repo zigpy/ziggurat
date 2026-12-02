@@ -143,11 +143,11 @@ pub trait RadioPhy: Send + Sync + 'static {
     /// Take exclusive control of the radio until the returned guard is dropped.
     fn lock(&self) -> impl Future<Output = Self::Exclusive<'_>> + Send;
 
-    /// Open a fresh received-frame stream, redirecting delivery to it. Called once per
-    /// driver instance; a later call supersedes the previous stream.
+    /// Open a received-frame stream. Every received frame reaches every open stream; a
+    /// stream that falls behind drops frames and counts them.
     fn subscribe_rx(&self) -> Self::RxStream;
 
-    /// Open a fresh reset-notification stream, redirecting delivery to it.
+    /// Open a reset-notification stream. Every reset reaches every open stream.
     fn subscribe_reset(&self) -> Self::ResetStream;
 }
 

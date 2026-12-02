@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::ToString;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -123,10 +123,10 @@ impl<T: Send> Receiver<T> for QueueRx<T> {
     }
 }
 
-/// The queue of the currently-subscribed stream. `subscribe_*` swaps a fresh queue in
-/// here and closes the previous one.
+/// The queues of a stream's subscribers. Every item reaches every subscriber, each
+/// through its own queue; a dropped subscription is pruned on the next delivery.
 struct SlotState<T> {
-    queue: Option<Arc<Queue<T>>>,
+    queues: Vec<Weak<Queue<T>>>,
     /// The link ended. A later subscription gets a stream that has already ended.
     closed: bool,
 }
@@ -135,33 +135,40 @@ type Slot<T> = Mutex<SlotState<T>>;
 
 const fn new_slot<T>() -> Slot<T> {
     Mutex::new(SlotState {
-        queue: None,
+        queues: Vec::new(),
         closed: false,
     })
 }
 
 fn subscribe<T>(slot: &Slot<T>, name: &'static str, capacity: usize) -> QueueRx<T> {
     let queue = Arc::new(Queue::new(name, capacity));
-    let (previous, closed) = {
-        let mut slot = slot.lock();
-        (slot.queue.replace(Arc::clone(&queue)), slot.closed)
-    };
-    if let Some(previous) = previous {
-        previous.close();
-    }
-    if closed {
+    let mut slot = slot.lock();
+    if slot.closed {
         queue.close();
+    } else {
+        slot.queues.push(Arc::downgrade(&queue));
     }
+    drop(slot);
+
     QueueRx(queue)
 }
 
+/// The live subscribers' queues.
+fn subscribers<T>(slot: &Slot<T>) -> Vec<Arc<Queue<T>>> {
+    let mut slot = slot.lock();
+    slot.queues.retain(|queue| queue.strong_count() > 0);
+    slot.queues.iter().filter_map(Weak::upgrade).collect()
+}
+
+fn publish<T: Clone>(slot: &Slot<T>, item: T) {
+    for queue in subscribers(slot) {
+        queue.push(item.clone());
+    }
+}
+
 fn close_slot<T>(slot: &Slot<T>) {
-    let queue = {
-        let mut slot = slot.lock();
-        slot.closed = true;
-        slot.queue.clone()
-    };
-    if let Some(queue) = queue {
+    slot.lock().closed = true;
+    for queue in subscribers(slot) {
         queue.close();
     }
 }
@@ -195,14 +202,12 @@ impl Streams {
                 // scanned channel
                 property_id => tracing::debug!("Ignoring property update: {property_id:?}"),
             },
-            SpinelEvent::Reset(status) => {
-                let queue = self.reset.lock().queue.clone();
-                if let Some(queue) = queue {
-                    queue.push(ResetEvent {
-                        reason: format!("{status:?}"),
-                    });
-                }
-            }
+            SpinelEvent::Reset(status) => publish(
+                &self.reset,
+                ResetEvent {
+                    reason: format!("{status:?}"),
+                },
+            ),
             SpinelEvent::Response(_) | SpinelEvent::LateResponse(_) => {
                 unreachable!("responses stay inside the client")
             }
@@ -216,20 +221,20 @@ impl Streams {
         if frame.psdu.len() < 2 {
             return;
         }
-        let queue = self.rx.lock().queue.clone();
-        if let Some(queue) = queue {
-            let acked_frame_pending = frame.acked_frame_pending();
-            let mut psdu = frame.psdu;
-            psdu.truncate(psdu.len() - FCS_LENGTH);
-            queue.push(RxFrame {
+        let acked_frame_pending = frame.acked_frame_pending();
+        let mut psdu = frame.psdu;
+        psdu.truncate(psdu.len() - FCS_LENGTH);
+        publish(
+            &self.rx,
+            RxFrame {
                 psdu,
                 channel: frame.channel,
                 rssi: frame.rssi,
                 lqi: frame.lqi,
                 timestamp_us: frame.timestamp_us,
                 acked_frame_pending,
-            });
-        }
+            },
+        );
     }
 }
 
