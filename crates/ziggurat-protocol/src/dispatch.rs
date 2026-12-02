@@ -12,7 +12,7 @@ use core::future::Future;
 use core::pin::pin;
 use core::time::Duration;
 
-use futures::future::{select, Either};
+use futures::future::{join, select, Either};
 use ziggurat_driver::runtime::{Runtime, Spawn};
 use ziggurat_driver::sync::{Mutex, Notify};
 use ziggurat_driver::zigbee_stack::{SendHandle, ShutDown, Tunables, ZigbeeStack};
@@ -571,18 +571,23 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             return Err(Status::ScanFailed.into());
         };
         let duration = Duration::from_millis(u64::from(request.duration_per_channel_ms));
-        let result = stack.run_network_scan(&request.channels, duration).await;
 
-        loop {
-            let batch = stack.next_scan_beacons().await;
-            if batch.is_empty() {
-                break;
+        // Stream the beacons while the sweep runs. The drain ends once the sweep has
+        // closed the collection window and every beacon is sent.
+        let sweep = stack.run_network_scan(&request.channels, duration);
+        let drain = async {
+            loop {
+                let batch = stack.next_scan_beacons().await;
+                if batch.is_empty() {
+                    break;
+                }
+                for beacon in batch {
+                    self.send_event(request_id, Event::Beacon((&beacon).into()))
+                        .await;
+                }
             }
-            for beacon in batch {
-                self.send_event(request_id, Event::Beacon((&beacon).into()))
-                    .await;
-            }
-        }
+        };
+        let (result, ()) = join(sweep, drain).await;
 
         match result {
             Ok(()) => Ok(Response::Empty),
