@@ -235,15 +235,6 @@ pub struct SrcMatchTable {
     pub extended_addresses: FlatSet<Eui64>,
 }
 
-impl SrcMatchTable {
-    pub fn contains(&self, address: Ieee802154Address) -> bool {
-        match address {
-            Ieee802154Address::Nwk(nwk) => self.short_addresses.contains(&nwk),
-            Ieee802154Address::Eui64(eui64) => self.extended_addresses.contains(&eui64),
-        }
-    }
-}
-
 /// The four send tables behind one id space.
 ///
 /// Mutations queue the actions they cause instead of returning them. The driver takes

@@ -218,6 +218,7 @@ impl Streams {
         }
         let queue = self.rx.lock().queue.clone();
         if let Some(queue) = queue {
+            let acked_frame_pending = frame.acked_frame_pending();
             let mut psdu = frame.psdu;
             psdu.truncate(psdu.len() - FCS_LENGTH);
             queue.push(RxFrame {
@@ -226,6 +227,7 @@ impl Streams {
                 rssi: frame.rssi,
                 lqi: frame.lqi,
                 timestamp_us: frame.timestamp_us,
+                acked_frame_pending,
             });
         }
     }

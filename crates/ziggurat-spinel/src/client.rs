@@ -109,6 +109,9 @@ impl SpinelTxFrame {
     }
 }
 
+/// `SPINEL_MD_FLAG_ACKED_FP`: the frame was ACKed with frame-pending=1.
+const SPINEL_MD_FLAG_ACKED_FP: u32 = 0x0010;
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct SpinelRxFrame {
     pub psdu: Psdu,
@@ -202,6 +205,10 @@ impl SpinelRxFrame {
             timestamp_us,
             receive_error,
         })
+    }
+
+    pub const fn acked_frame_pending(&self) -> bool {
+        self.flags & SPINEL_MD_FLAG_ACKED_FP != 0
     }
 }
 

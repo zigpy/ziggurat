@@ -442,9 +442,10 @@ pub unsafe extern "C" fn ziggurat_radio_rx(
     rssi: i8,
     lqi: u8,
     timestamp_us: u64,
+    acked_frame_pending: bool,
 ) {
     let psdu = unsafe { core::slice::from_raw_parts(psdu, len) };
-    ziggurat_phy_otlink::deliver_rx(psdu, channel, rssi, lqi, timestamp_us);
+    ziggurat_phy_otlink::deliver_rx(psdu, channel, rssi, lqi, timestamp_us, acked_frame_pending);
 }
 
 /// The in-flight transmit finished.
