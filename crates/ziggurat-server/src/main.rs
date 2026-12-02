@@ -83,7 +83,7 @@ async fn run_app(mut app: App<Phy, Host>, mut clients: mpsc::Receiver<Client>) {
                 if client.is_some() {
                     tracing::info!("A new client replaces the connected one");
                 }
-                let hello = app.new_session();
+                let hello = app.new_session().await;
                 client = Some(new);
                 forward(&mut client, hello);
             }

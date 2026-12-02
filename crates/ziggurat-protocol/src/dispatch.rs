@@ -69,14 +69,20 @@ enum StackState<P: RadioPhy, N: Platform> {
     Running(Stack<P, N>),
 }
 
+/// A running packet capture.
+struct Capture {
+    stop: Arc<Notify>,
+    /// Notified once the capture task has returned.
+    done: Arc<Notify>,
+}
+
 /// The dispatcher's state, owned by the task that feeds it requests.
 pub struct App<P: RadioPhy, N: Platform> {
     phy: Arc<P>,
     spawner: Spawner<N>,
     platform: N,
     stack: StackState<P, N>,
-    /// Cancels an in-progress packet capture.
-    capture_stop: Option<Arc<Notify>>,
+    capture: Option<Capture>,
     /// Shared between the dispatcher and the confirm reactor. There is one client, so
     /// one tracker.
     sends: Arc<Mutex<SendTracker>>,
@@ -90,7 +96,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             spawner,
             platform,
             stack: StackState::Unconfigured,
-            capture_stop: None,
+            capture: None,
             sends: Arc::new(Mutex::new(SendTracker::new(Arc::new(Notify::new())))),
             outbound: Arc::new(Outbound::new()),
         }
@@ -116,10 +122,11 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         self.outbound.push(self.hello());
     }
 
-    /// Start a session for a newly connected client. Drops the frames queued and the
-    /// sends tracked for the previous client, and returns the hello that the new client
-    /// must receive before any queued frame.
-    pub fn new_session(&mut self) -> Vec<u8> {
+    /// Start a session for a newly connected client. Stops the previous client's
+    /// capture, drops the frames queued and the sends tracked for it, and returns the
+    /// hello that the new client must receive before any queued frame.
+    pub async fn new_session(&mut self) -> Vec<u8> {
+        self.stop_capture().await;
         self.outbound.clear();
         let mut sends = self.sends.lock();
         *sends = SendTracker::new(sends.wake());
@@ -182,7 +189,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         request: Request,
     ) -> Result<Response, Error> {
         match request {
-            Request::Reset(payload) => self.handle_reset(payload),
+            Request::Reset(payload) => self.handle_reset(payload).await,
             Request::GetFirmwareInfo => Ok(Response::FirmwareInfo(FirmwareInfoPayload {
                 protocol_version: PROTOCOL_VERSION,
                 version: version_string(self.platform.platform_info()).into_bytes(),
@@ -359,10 +366,8 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     // -- handlers ----------------------------------------------------------------------
 
     /// Soft reset stops transient radio activity; a hard reset then resets the platform.
-    fn handle_reset(&mut self, request: ResetPayload) -> Result<Response, Error> {
-        if let Some(stop) = self.capture_stop.take() {
-            stop.notify_one();
-        }
+    async fn handle_reset(&mut self, request: ResetPayload) -> Result<Response, Error> {
+        self.stop_capture().await;
 
         if request.hard {
             self.platform.hard_reset();
@@ -381,10 +386,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
 
     /// Tear the stack fully down.
     async fn handle_shutdown(&mut self) -> Result<Response, Error> {
-        if let Some(stop) = self.capture_stop.take() {
-            stop.notify_one();
-        }
-
+        self.stop_capture().await;
         self.shut_down_stack().await;
 
         // Clear the source-match table
@@ -397,6 +399,8 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     }
 
     async fn handle_configure(&mut self, request: ConfigurePayload) -> Result<Response, Error> {
+        // The new stack takes the radio's receive stream from the capture
+        self.stop_capture().await;
         self.shut_down_stack().await;
 
         let stack = ZigbeeStack::new(
@@ -600,9 +604,13 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         }
 
         // Already capturing: the reconfigure above retuned it; don't spawn a second task.
-        if self.capture_stop.is_none() {
+        if self.capture.is_none() {
             let stop = Arc::new(Notify::new());
-            self.capture_stop = Some(stop.clone());
+            let done = Arc::new(Notify::new());
+            self.capture = Some(Capture {
+                stop: stop.clone(),
+                done: done.clone(),
+            });
 
             let phy = self.phy.clone();
             let outbound = self.outbound.clone();
@@ -627,10 +635,20 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
                         Either::Left((None, _)) | Either::Right(((), _)) => break,
                     }
                 }
+                done.notify_one();
             }));
         }
 
         Ok(Response::Empty)
+    }
+
+    /// Stop any packet capture and wait for its task to return, so that no captured
+    /// packet is queued after this.
+    async fn stop_capture(&mut self) {
+        if let Some(capture) = self.capture.take() {
+            capture.stop.notify_one();
+            capture.done.notified().await;
+        }
     }
 
     async fn handle_packet_capture_channel(
