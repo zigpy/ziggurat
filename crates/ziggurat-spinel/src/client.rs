@@ -110,18 +110,20 @@ impl SpinelTxFrame {
 }
 
 /// `SPINEL_MD_FLAG_ACKED_FP`: the frame was ACKed with frame-pending=1.
-const SPINEL_MD_FLAG_ACKED_FP: u32 = 0x0010;
+const SPINEL_MD_FLAG_ACKED_FP: u16 = 0x0010;
 
+/// A received frame, as the RCP sends it in `PROP_STREAM_RAW`.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct SpinelRxFrame {
     pub psdu: Psdu,
     pub rssi: i8,
     pub noise_floor: i8,
-    pub flags: u32,
+    pub flags: u16,
     pub channel: u8,
     pub lqi: u8,
     pub timestamp_us: u64,
-    pub receive_error: u8,
+    /// The `otError` of the receive. A failed receive carries an empty PSDU.
+    pub receive_error: u32,
 }
 
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -130,70 +132,32 @@ pub enum SpinelRxFrameError {
     TooShort { expected: usize, got: usize },
     #[error("PSDU too long to fit its frame bound, got {got} bytes")]
     PsduTooLong { got: usize },
+    #[error(transparent)]
+    ReceiveError(#[from] SpinelFrameParsingError),
 }
 
 impl SpinelRxFrame {
+    /// The layout `NcpBase::PackRadioFrame` writes: the PSDU, then rssi, noise floor
+    /// and flags, then a PHY struct and a vendor struct. A MAC struct may follow; it
+    /// carries enhanced ACK security, which Zigbee does not use, and is not read.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SpinelRxFrameError> {
-        let mut offset = 0;
+        let mut reader = RxFrameReader::new(bytes);
 
-        // The 2-byte PSDU length prefix must be present before it can be read
-        if bytes.len() < 2 {
-            return Err(SpinelRxFrameError::TooShort {
-                expected: 2,
-                got: bytes.len(),
-            });
-        }
-        let psdu_len = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize;
-        offset += 2;
-
-        // The PSDU is followed by a fixed metadata trailer: rssi, noise floor, flags,
-        // channel, lqi, timestamp, and receive error
-        let expected = offset + psdu_len + (1 + 1 + 4 + 1 + 1 + 8 + 1);
-        if expected > bytes.len() {
-            return Err(SpinelRxFrameError::TooShort {
-                expected,
-                got: bytes.len(),
-            });
-        }
-
-        let psdu = Psdu::from_slice(&bytes[offset..offset + psdu_len])
+        let psdu_len = usize::from(reader.u16()?);
+        let psdu = Psdu::from_slice(reader.take(psdu_len)?)
             .map_err(|_| SpinelRxFrameError::PsduTooLong { got: psdu_len })?;
-        offset += psdu_len;
 
-        let rssi = bytes[offset] as i8;
-        offset += 1;
+        let rssi = reader.u8()? as i8;
+        let noise_floor = reader.u8()? as i8;
+        let flags = reader.u16()?;
 
-        let noise_floor = bytes[offset] as i8;
-        offset += 1;
+        let mut phy = reader.structure()?;
+        let channel = phy.u8()?;
+        let lqi = phy.u8()?;
+        let timestamp_us = phy.u64()?;
 
-        let flags = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]);
-        offset += 4;
-
-        let channel = bytes[offset];
-        offset += 1;
-
-        let lqi = bytes[offset];
-        offset += 1;
-
-        let timestamp_us = u64::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]);
-        offset += 8;
-
-        // Any vendor-specific bytes after it are not read
-        let receive_error = bytes[offset];
+        let vendor = reader.structure()?;
+        let (receive_error, _) = packed_uint21_deserialize(vendor.rest())?;
 
         Ok(Self {
             psdu,
@@ -209,6 +173,58 @@ impl SpinelRxFrame {
 
     pub const fn acked_frame_pending(&self) -> bool {
         self.flags & SPINEL_MD_FLAG_ACKED_FP != 0
+    }
+}
+
+/// Reads the fields of a [`SpinelRxFrame`] in order.
+struct RxFrameReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> RxFrameReader<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], SpinelRxFrameError> {
+        let end = self.offset + len;
+        let taken = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or(SpinelRxFrameError::TooShort {
+                expected: end,
+                got: self.bytes.len(),
+            })?;
+        self.offset = end;
+        Ok(taken)
+    }
+
+    fn u8(&mut self) -> Result<u8, SpinelRxFrameError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, SpinelRxFrameError> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, SpinelRxFrameError> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_le_bytes(
+            bytes.try_into().expect("take returns exactly 8 bytes"),
+        ))
+    }
+
+    /// A spinel struct: a u16 length, then that many bytes. Fields a newer RCP appends
+    /// to the struct are skipped with it.
+    fn structure(&mut self) -> Result<Self, SpinelRxFrameError> {
+        let len = usize::from(self.u16()?);
+        Ok(Self::new(self.take(len)?))
+    }
+
+    fn rest(&self) -> &'a [u8] {
+        &self.bytes[self.offset..]
     }
 }
 
@@ -1322,5 +1338,46 @@ mod tests {
 
         assert_eq!(resets(&events), vec![SpinelStatus::ResetUnknown]);
         assert!(!client.rcp_answered());
+    }
+
+    #[test]
+    fn test_rx_frame_layout() {
+        // A data poll, laid out as `NcpBase::PackRadioFrame` writes it
+        let psdu = [
+            0x63, 0x88, 0x66, 0x4b, 0x86, 0x00, 0x00, 0xe7, 0x4d, 0x04, 0x48, 0x65,
+        ];
+        let mut bytes = vec![];
+        bytes.extend((psdu.len() as u16).to_le_bytes());
+        bytes.extend(psdu);
+        bytes.push(-61i8 as u8); // RSSI
+        bytes.push(-128i8 as u8); // Noise floor
+        bytes.extend(0x0010u16.to_le_bytes()); // Flags: ACKed with frame pending
+        bytes.extend(10u16.to_le_bytes()); // PHY struct
+        bytes.push(15); // Channel
+        bytes.push(255); // LQI
+        bytes.extend(0x0102_0304_0506_0708u64.to_le_bytes()); // Timestamp
+        bytes.extend(1u16.to_le_bytes()); // Vendor struct
+        bytes.push(0); // Receive error
+        bytes.extend(5u16.to_le_bytes()); // MAC struct
+        bytes.extend([0, 0, 0, 0, 0]);
+
+        assert_eq!(
+            SpinelRxFrame::from_bytes(&bytes),
+            Ok(SpinelRxFrame {
+                psdu: Psdu::from_slice(&psdu).unwrap(),
+                rssi: -61,
+                noise_floor: -128,
+                flags: 0x0010,
+                channel: 15,
+                lqi: 255,
+                timestamp_us: 0x0102_0304_0506_0708,
+                receive_error: 0,
+            })
+        );
+        assert!(
+            SpinelRxFrame::from_bytes(&bytes)
+                .unwrap()
+                .acked_frame_pending()
+        );
     }
 }
