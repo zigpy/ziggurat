@@ -21,6 +21,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
 use ziggurat_driver::ziggurat_ieee_802154::types::Eui64;
+use ziggurat_phy::{RadioError, RadioPhy};
 use ziggurat_phy_spinel::SpinelPhy;
 use ziggurat_protocol::dispatch::{App, Platform};
 use ziggurat_protocol::outbound::Outbound;
@@ -41,6 +42,7 @@ const CLIENT_REQUESTS_DEPTH: usize = 64;
 /// The host's platform hooks for the dispatcher.
 struct Host {
     eui64: Eui64,
+    phy: Arc<Phy>,
 }
 
 impl Platform for Host {
@@ -54,8 +56,9 @@ impl Platform for Host {
         "POSIX"
     }
 
-    // The soft reset already stopped everything the host can reset
-    fn hard_reset(&self) {}
+    async fn hard_reset(&self) -> Result<(), RadioError> {
+        self.phy.reset().await
+    }
 
     // The client answers ZCL for the coordinator: the stack serves no endpoints
     fn application(&self) -> Application {
@@ -540,7 +543,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(run_link(phy.clone(), serial, transport));
 
         let eui64 = phy.hw_address().await?;
-        let app = App::new(phy, TokioSpawner::default(), Host { eui64 });
+        let host = Host {
+            eui64,
+            phy: phy.clone(),
+        };
+        let app = App::new(phy, TokioSpawner::default(), host);
 
         let (clients, clients_rx) = mpsc::channel(1);
         let api = async {

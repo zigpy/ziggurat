@@ -69,7 +69,7 @@ use embassy_sync::signal::Signal;
 
 use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner};
 use ziggurat_ieee_802154::types::Eui64;
-use ziggurat_phy::TxResult;
+use ziggurat_phy::{RadioError, TxResult};
 use ziggurat_phy_otlink::OtLinkPhy;
 use ziggurat_protocol::dispatch::{App, Platform};
 use ziggurat_protocol::outbound::Outbound;
@@ -318,7 +318,7 @@ impl Platform for OtPlatform {
         PLATFORM_INFO
     }
 
-    fn hard_reset(&self) {
+    async fn hard_reset(&self) -> Result<(), RadioError> {
         unsafe { platform::ziggurat_platform_hard_reset() };
         loop {
             core::hint::spin_loop();

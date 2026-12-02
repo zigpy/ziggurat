@@ -17,7 +17,7 @@ use ziggurat_driver::runtime::{Runtime, Spawn};
 use ziggurat_driver::sync::{Mutex, Notify};
 use ziggurat_driver::zigbee_stack::{SendHandle, ShutDown, Tunables, ZigbeeStack};
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
-use ziggurat_phy::{RadioConfig, RadioPhy, Receiver};
+use ziggurat_phy::{RadioConfig, RadioError, RadioPhy, Receiver};
 use ziggurat_zigbee::zcl::application::Application;
 
 use crate::bridge;
@@ -46,8 +46,8 @@ pub trait Platform: Send + Sync {
 
     /// The hard `reset` request, after it has done what a soft reset does. An MCU
     /// reboots and never returns: the transport drops and the client reconnects. A host
-    /// has nothing more to reset and returns.
-    fn hard_reset(&self);
+    /// resets the radio and returns; a running stack reprograms it.
+    fn hard_reset(&self) -> impl Future<Output = Result<(), RadioError>> + Send;
 
     /// RX diagnostics: (total frames, frames dropped on a full queue) since boot.
     fn rx_counters(&self) -> (usize, usize) {
@@ -370,7 +370,10 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         self.stop_capture().await;
 
         if request.hard {
-            self.platform.hard_reset();
+            if let Err(e) = self.platform.hard_reset().await {
+                tracing::warn!("Hard reset failed: {e}");
+                return Err(Status::RadioError.into());
+            }
         }
 
         Ok(Response::Empty)

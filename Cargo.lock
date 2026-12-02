@@ -1848,6 +1848,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ziggurat-driver",
+ "ziggurat-phy",
  "ziggurat-phy-spinel",
  "ziggurat-protocol",
  "ziggurat-zigbee",

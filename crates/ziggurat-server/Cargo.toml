@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ziggurat-phy.workspace = true
 ziggurat-phy-spinel = { workspace = true, features = ["tokio"] }
 ziggurat-driver.workspace = true
 ziggurat-zigbee.workspace = true
