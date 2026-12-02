@@ -365,6 +365,9 @@ async fn write_frame_pending<R: Runtime>(
     short: &[Nwk],
     extended: &[Eui64],
 ) -> Result<(), RadioError> {
+    // TODO: send only the changes with PROP_VALUE_INSERT/REMOVE. The RCP handles a set
+    // by clearing the table and adding each entry again. A poll ACKed in between gets
+    // frame-pending=0 even if its entry did not change.
     client
         .prop_value_set_with(SpinelPropertyId::MacSrcMatchShortAddresses, |value| {
             for nwk in short {
