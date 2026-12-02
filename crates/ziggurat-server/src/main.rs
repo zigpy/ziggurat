@@ -259,8 +259,16 @@ async fn serve_stdio(clients: mpsc::Sender<Client>) -> std::io::Result<()> {
 
     let (requests, mut frames) = connect(&clients).await;
 
+    // At the end of input the app answers the requests already read, then drops the
+    // client, which ends the writer once their replies are written
+    let read = async move {
+        read_cobs(tokio::io::stdin(), &requests).await?;
+        drop(requests);
+        std::future::pending().await
+    };
+
     tokio::select! {
-        result = read_cobs(tokio::io::stdin(), &requests) => result,
+        result = read => result,
         result = write_cobs(tokio::io::stdout(), &mut frames) => result,
     }
 }
