@@ -127,8 +127,11 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     /// hello that the new client must receive before any queued frame.
     pub async fn new_session(&mut self) -> Vec<u8> {
         self.stop_capture().await;
-        self.outbound.clear();
+
+        // The confirm reactor queues under the tracker lock, so no confirm for the
+        // previous client can land after the clear
         let mut sends = self.sends.lock();
+        self.outbound.clear();
         *sends = SendTracker::new(sends.wake());
         drop(sends);
 
@@ -385,6 +388,10 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             StackState::Configured(stack) | StackState::Running(stack) => stack.shutdown().await,
             StackState::Unconfigured => {}
         }
+
+        // The stack's sends can no longer resolve
+        let mut sends = self.sends.lock();
+        *sends = SendTracker::new(sends.wake());
     }
 
     /// Tear the stack fully down.
@@ -460,21 +467,16 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             }
         });
 
-        // Reset the tracker with a fresh wake for this stack, dropping any stale entries
-        // from a previous one; the old stack's reactor was cancelled with it. The dispatch
-        // path holds the same tracker, so it sees the reset one.
-        let wake = Arc::new(Notify::new());
-        *self.sends.lock() = SendTracker::new(wake.clone());
+        // `shut_down_stack` emptied the tracker when the previous stack went
+        let wake = self.sends.lock().wake();
         let sends = self.sends.clone();
         let outbound = self.outbound.clone();
         stack.spawn_tracked(|_arc_self| async move {
             loop {
                 wake.notified().await;
-                loop {
-                    let notification = sends.lock().next_confirm();
-                    let Some(notification) = notification else {
-                        break;
-                    };
+
+                let mut sends = sends.lock();
+                while let Some(notification) = sends.next_confirm() {
                     if let Some(frame) = notification.frame() {
                         outbound.push(frame);
                     }
