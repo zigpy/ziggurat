@@ -97,7 +97,8 @@ void ziggurat_radio_rx(const uint8_t *psdu,
                        uint8_t channel,
                        int8_t rssi,
                        uint8_t lqi,
-                       uint64_t timestamp_us);
+                       uint64_t timestamp_us,
+                       bool acked_frame_pending);
 
 /*
  The in-flight transmit finished.

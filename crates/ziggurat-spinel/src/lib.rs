@@ -275,7 +275,7 @@ pub enum SpinelMacPromiscuousMode {
     Full = 2,
 }
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, PartialEq, Eq)]
 pub enum SpinelFrameParsingError {
     #[error("payload is too short, expected at least {expected} bytes, got {got}")]
     PayloadTooShort { expected: usize, got: usize },

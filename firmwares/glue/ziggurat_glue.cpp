@@ -123,7 +123,8 @@ void handleRxDone(otInstance *aInstance, otRadioFrame *aFrame, otError aError)
 
     // OT frames include the 2-byte FCS; ziggurat PSDUs never do.
     ziggurat_radio_rx(aFrame->mPsdu, aFrame->mLength - 2, aFrame->mChannel, aFrame->mInfo.mRxInfo.mRssi,
-                      aFrame->mInfo.mRxInfo.mLqi, aFrame->mInfo.mRxInfo.mTimestamp);
+                      aFrame->mInfo.mRxInfo.mLqi, aFrame->mInfo.mRxInfo.mTimestamp,
+                      aFrame->mInfo.mRxInfo.mAckedWithFramePending);
 }
 
 void handleTxDone(otInstance *aInstance, otRadioFrame *aFrame, otRadioFrame *aAckFrame, otError aError)

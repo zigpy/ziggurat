@@ -93,13 +93,21 @@ pub fn rx_dropped() -> usize {
 }
 
 /// A frame was received (PSDU without FCS). Called from the link-raw receive-done path.
-pub fn deliver_rx(psdu: &[u8], channel: u8, rssi: i8, lqi: u8, timestamp_us: u64) {
+pub fn deliver_rx(
+    psdu: &[u8],
+    channel: u8,
+    rssi: i8,
+    lqi: u8,
+    timestamp_us: u64,
+    acked_frame_pending: bool,
+) {
     let frame = RxFrame {
         psdu: Psdu::from_slice(psdu).expect("a received frame fits in a PSDU"),
         channel,
         rssi,
         lqi,
         timestamp_us,
+        acked_frame_pending,
     };
     RX_TOTAL.fetch_add(1, Ordering::Relaxed);
     if RX_CHANNEL.try_send(frame).is_err() {

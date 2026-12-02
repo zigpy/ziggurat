@@ -218,6 +218,7 @@ impl Streams {
         }
         let queue = self.rx.lock().queue.clone();
         if let Some(queue) = queue {
+            let acked_frame_pending = frame.acked_frame_pending();
             let mut psdu = frame.psdu;
             psdu.truncate(psdu.len() - FCS_LENGTH);
             queue.push(RxFrame {
@@ -226,6 +227,7 @@ impl Streams {
                 rssi: frame.rssi,
                 lqi: frame.lqi,
                 timestamp_us: frame.timestamp_us,
+                acked_frame_pending,
             });
         }
     }
@@ -363,6 +365,9 @@ async fn write_frame_pending<R: Runtime>(
     short: &[Nwk],
     extended: &[Eui64],
 ) -> Result<(), RadioError> {
+    // TODO: send only the changes with PROP_VALUE_INSERT/REMOVE. The RCP handles a set
+    // by clearing the table and adding each entry again. A poll ACKed in between gets
+    // frame-pending=0 even if its entry did not change.
     client
         .prop_value_set_with(SpinelPropertyId::MacSrcMatchShortAddresses, |value| {
             for nwk in short {

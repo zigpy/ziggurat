@@ -51,6 +51,9 @@ pub struct RxFrame {
     pub rssi: i8,
     pub lqi: u8,
     pub timestamp_us: u64,
+    /// The radio's ACK to this frame had frame-pending=1. For a data poll, this is what
+    /// the polling device was told: stay awake for a frame, or go back to sleep.
+    pub acked_frame_pending: bool,
 }
 
 /// The outcome of a transmit, after the radio's own MAC retries.

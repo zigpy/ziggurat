@@ -765,8 +765,8 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// Wakes the task that rewrites the RCP source address match table whenever the
     /// set of devices with queued indirect transactions changes
     pub(crate) src_match_sync: Notify,
-    /// What the RCP source address match table currently holds, i.e. which polling
-    /// devices were told (via frame-pending=1) to stay awake
+    /// The source address match table last written to the RCP, so an unchanged table
+    /// is not written again
     pub(crate) src_match_written: Mutex<SrcMatchTable>,
     /// When the last parent announcement was received; ours is deferred to avoid a
     /// network-wide broadcast storm (spec 2.4.3.1.12.2)
@@ -1143,7 +1143,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     self.handle_beacon(&beacon_frame, packet.channel, packet.lqi, packet.rssi);
                 }
                 ziggurat_ieee_802154::Ieee802154Frame::Command(command_frame) => {
-                    self.process_802154_command_frame(&command_frame);
+                    self.process_802154_command_frame(&command_frame, packet.acked_frame_pending);
                 }
             }
         }

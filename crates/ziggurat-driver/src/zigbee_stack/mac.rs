@@ -33,7 +33,13 @@ use super::{
 const BEACON_SPAM_INTERVAL: Duration = Duration::from_millis(5);
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
-    pub fn process_802154_command_frame(&self, command_frame: &Ieee802154CommandFrame) {
+    /// `acked_frame_pending` is the frame-pending bit the radio put in its ACK to this
+    /// frame.
+    pub fn process_802154_command_frame(
+        &self,
+        command_frame: &Ieee802154CommandFrame,
+        acked_frame_pending: bool,
+    ) {
         // Not every radio filters by address. Without this check, a data poll sent to a
         // parent in another PAN looks like a poll from an unknown child of ours.
         let pan_id = self.core().mac.pan_id;
@@ -89,7 +95,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 }
             }
             ziggurat_ieee_802154::Ieee802154CommandPayload::DataRequest(_) => {
-                self.handle_data_request(command_frame);
+                self.handle_data_request(command_frame, acked_frame_pending);
             }
             _ => {
                 // Unsupported command frame

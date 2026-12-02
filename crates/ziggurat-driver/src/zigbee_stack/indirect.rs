@@ -12,7 +12,13 @@ use super::{
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// 802.15.4 spec 6.7.3: a MAC Data Request extracts the oldest frame awaiting the
     /// polling device. The poll doubles as the child keepalive (spec 3.6.10.4).
-    pub(super) fn handle_data_request(&self, command_frame: &Ieee802154CommandFrame) {
+    /// `acked_frame_pending` is the frame-pending bit the radio put in its ACK to the
+    /// poll.
+    pub(super) fn handle_data_request(
+        &self,
+        command_frame: &Ieee802154CommandFrame,
+        acked_frame_pending: bool,
+    ) {
         // Polls during association use extended addressing (the device has no short
         // address yet); joined children poll with their short address
         let poll_source = command_frame.header.src_address;
@@ -38,16 +44,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.core_now(),
         );
 
-        // The RCP only told the device to keep listening (frame-pending=1 in the
-        // poll's auto-ACK) if the poll's source address was already written to the
-        // source address match table. If that write is still in flight, the device is
-        // asleep again by now: everything stays queued for the next poll instead of
-        // being transmitted into the void.
-        let fp_advertised =
-            poll_source.is_some_and(|address| self.src_match_written.lock().contains(address));
-
+        // A device acked with frame-pending=0 is already asleep again; its frames wait
+        // for the next poll
         let now = self.core_now();
-        let delivered = fp_advertised && {
+        let delivered = acked_frame_pending && {
             let mut core = self.core();
             let queued = core.sends.poll(source_eui64, source_nwk, now);
             self.commit_sends(core);
