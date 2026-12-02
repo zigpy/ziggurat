@@ -60,6 +60,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.core_now(),
             self.activity_params(),
         );
+        core.nib.route_refresh.forget(nwk);
         core.sends.fail_unrouted(nwk);
         self.commit_sends(core);
     }
@@ -387,6 +388,46 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
+    /// Deliver a frame we addressed to ourselves as if it had been received: the stack
+    /// handles the ZDP requests it owns (its answers loop back the same way), and the
+    /// client gets the frame. The send succeeds at once.
+    fn deliver_locally(&self, nwk_frame: &NwkFrame) -> SendHandle {
+        use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
+
+        let id = self.core().sends.local_id();
+        let handle = SendHandle::new(id, &self.send_watches);
+        self.send_watches.settled(id, Ok(()));
+
+        if let Some(payload) = nwk_frame.payload.as_opaque()
+            && let Ok(ApsFrame::Data(aps_frame)) = parse_aps_frame(payload)
+        {
+            tracing::debug!(
+                "Delivering frame to ourselves locally: cluster {:#06x}",
+                aps_frame.cluster_id
+            );
+            // As for a received frame: without endpoints the client handles ZCL and ZDO
+            let passthrough_zcl_zdo = !self.core().descriptors.has_endpoints();
+            self.handle_zdp_frame(nwk_frame, &aps_frame, None, passthrough_zcl_zdo);
+            if !passthrough_zcl_zdo {
+                self.handle_zcl_frame(nwk_frame, &aps_frame, None);
+            }
+            self.push_notification(super::ZigbeeNotification::ReceivedApsCommand {
+                source: nwk_frame.nwk_header.source,
+                destination: nwk_frame.nwk_header.destination,
+                group: aps_frame.group_id,
+                profile_id: aps_frame.profile_id,
+                cluster_id: aps_frame.cluster_id,
+                src_ep: aps_frame.source_endpoint,
+                dst_ep: aps_frame.destination_endpoint.unwrap_or(0),
+                lqi: 255,
+                rssi: 0,
+                aps_encrypted: false,
+                data: aps_frame.asdu.to_vec(),
+            });
+        }
+        handle
+    }
+
     /// Send a unicast: assign its NWK sequence number, resolve a next hop, and enqueue
     /// it, held for a route discovery if none is known. Resolution and enqueueing share
     /// one core lock, so the next hop cannot change in between. `Err` means nothing was
@@ -411,6 +452,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.check_fits(&mut nwk_frame, security)?;
 
         let destination = nwk_frame.nwk_header.destination;
+
+        // SPIKE (#84 bench): a frame addressed to ourselves (zigpy scanning the
+        // coordinator's own tables with ZDP) is delivered locally instead of routed
+        if destination == self.state.network_address {
+            return Ok(self.deliver_locally(&nwk_frame));
+        }
+
         let now = self.core_now();
 
         let mut core = self.core();
@@ -418,6 +466,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         nwk_frame.nwk_header.sequence_number = nib.next_sequence_number();
 
         let next_hop_policy = self.next_hop_policy(nib);
+        let hint_stands_in = self.hint_stands_in_for_a_route(nib, destination, &mode);
         let resolved = next_hop::resolve(
             &mut nib.routing,
             &nib.neighbors,
@@ -429,6 +478,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let handle = match resolved {
             NextHop::Resolved(next_hop) => {
+                if hint_stands_in {
+                    self.queue_hinted_refresh(&mut core.nib, destination);
+                }
+
                 let poll_address = Self::poll_address(&core.nib, next_hop);
                 self.enqueue_unicast_in(
                     &mut core,
@@ -810,6 +863,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.tunables.broadcast_token_refill(),
             self.tunables.broadcast_critical_reserve(),
             self.tunables.broadcast_forwarding_reserve(),
+            self.tunables.broadcast_host_reserve(),
         );
 
         if let BroadcastAdmission::Defer { retry_in } = admission {
