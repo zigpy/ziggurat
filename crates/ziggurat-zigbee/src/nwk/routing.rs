@@ -505,12 +505,19 @@ impl Routing {
         self.route_table.remove(&destination).is_some()
     }
 
-    /// The device at `nwk` left or joined again, clear associated state.
-    pub fn forget(&mut self, own_address: Nwk, nwk: Nwk, now: Instant, activity: ActivityParams) {
+    /// The device at `nwk` left or joined again, clear associated state. Returns
+    /// whether a route record was removed.
+    pub fn forget(
+        &mut self,
+        own_address: Nwk,
+        nwk: Nwk,
+        now: Instant,
+        activity: ActivityParams,
+    ) -> bool {
         self.decay_activity(now, activity.period);
 
         self.route_table.remove(&nwk);
-        self.route_record_table.remove(&nwk);
+        let removed_record = self.route_record_table.remove(&nwk).is_some();
         self.discoveries_left.remove(&nwk);
 
         // Only our own discoveries toward it are dropped. Discoveries we relay stay
@@ -534,6 +541,8 @@ impl Routing {
                 TableEntry::new(nwk, Status::DiscoveryUnderway, UNKNOWN_NEXT_HOP, activity),
             );
         }
+
+        removed_record
     }
 
     /// Seed an active routing entry restored by the client on startup. Unlike a route

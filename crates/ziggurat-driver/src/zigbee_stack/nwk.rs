@@ -55,7 +55,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     pub(super) fn forget_nwk_state_in(&self, mut core: CoreGuard<'_>, nwk: Nwk) {
-        core.nib.routing.forget(
+        let removed_record = core.nib.routing.forget(
             self.state.network_address,
             nwk,
             self.core_now(),
@@ -63,6 +63,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         );
         core.sends.fail_unrouted(nwk);
         self.commit_sends(core);
+
+        if removed_record {
+            self.mark_dirty(PersistedKey::SourceRoute(nwk));
+        }
     }
 
     /// Filter broadcast frames based on the NWK broadcast transaction table
@@ -731,6 +735,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         if self.core().nib.routing.remove_route_record(destination) {
             tracing::info!("Removed source route to {destination:?} after delivery failure");
+            self.mark_dirty(PersistedKey::SourceRoute(destination));
         }
 
         // Expired indirect transactions to our own sleepy children are not routing

@@ -14,7 +14,7 @@ use ziggurat_zigbee::nwk::frame::{BROADCAST_ALL_ROUTERS_AND_COORDINATOR, NwkFram
 use ziggurat_zigbee::nwk::next_hop::{self, RouteRecord};
 
 use super::routing::RouteReplyDisposition;
-use super::{Persisted, TrafficClass};
+use super::{Persisted, PersistedKey, TrafficClass};
 
 use super::{
     AddrConflictSource, Broadcast, Confirm, Frame, NwkSecurityMode, SendHandle, SendMode, TxPolicy,
@@ -534,6 +534,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         "Removed failed route record to {:?}",
                         network_status_cmd.network_address
                     );
+                    self.mark_dirty(PersistedKey::SourceRoute(
+                        network_status_cmd.network_address,
+                    ));
                 }
 
                 self.note_route_error();
