@@ -12,7 +12,7 @@ use core::future::{pending, Future};
 use core::pin::pin;
 use core::time::Duration;
 
-use futures::future::{join, join4, select, Either};
+use futures::future::{join, join3, select, Either};
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
 use ziggurat_driver::zigbee_stack::{SendHandle, ZigbeeStack};
@@ -93,7 +93,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Server<P, R> {
     }
 
     /// Run one session until its client is gone. Requests are handled in order. Once
-    /// `requests` ends, the frames already queued are written before this returns.
+    /// `requests` ends, the frames already queued are written before this returns. Once
+    /// a write fails, the request in progress still runs to its end.
     pub async fn serve(&self, mut requests: impl Requests, frames: &mut impl Frames) {
         let session = Session {
             server: self,
@@ -101,6 +102,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Server<P, R> {
             sends: Mutex::new(SendTracker::new(Arc::new(Notify::new()))),
             capture_change: Mutex::new(None),
             capture_changed: Notify::new(),
+            client_gone: Notify::new(),
         };
         // Subscribed before the hello, so no network event falls between the two
         let notifications = self.ziggurat.notifications();
@@ -112,22 +114,34 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Server<P, R> {
         }
 
         let handle_requests = async {
-            while let Some(request) = requests.recv().await {
+            loop {
+                let next = match select(pin!(requests.recv()), pin!(session.client_gone.notified()))
+                    .await
+                {
+                    Either::Left((request, _)) => request,
+                    Either::Right(((), _)) => None,
+                };
+                let Some(request) = next else {
+                    break;
+                };
                 session.handle_frame(&request).await;
             }
 
-            // `write_frames` writes what is queued, then the session ends
+            // `write_frames` takes what is queued, then the session ends
             session.outbound.close();
-            pending::<()>().await;
         };
-        let sources = join4(
-            handle_requests,
+        let forwarders = join3(
             session.forward_confirmations(),
             session.forward_notifications(notifications),
             session.forward_captures(),
         );
 
-        select(pin!(session.write_frames(frames)), pin!(sources)).await;
+        // The forwarders never end
+        select(
+            pin!(join(handle_requests, session.write_frames(frames))),
+            pin!(forwarders),
+        )
+        .await;
     }
 }
 
@@ -147,6 +161,8 @@ struct Session<'a, P: RadioPhy, R: Runtime> {
     /// Set after the reply of the request that made the change.
     capture_change: Mutex<Option<CaptureChange<P::RxStream>>>,
     capture_changed: Notify,
+    /// A write failed: take no more requests.
+    client_gone: Notify,
 }
 
 impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
@@ -154,11 +170,14 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
         &self.server.ziggurat
     }
 
-    /// Write the queued frames to the client. Returns once the client is gone, or once
-    /// the queue is closed and empty.
+    /// Write the queued frames to the client. Once a write fails, drop them instead, so
+    /// the request in progress never waits for room. Returns once the queue is closed
+    /// and empty.
     async fn write_frames(&self, frames: &mut impl Frames) {
         while let Some(frame) = self.outbound.recv().await {
             if frames.send(frame).await.is_err() {
+                self.client_gone.notify_one();
+                while self.outbound.recv().await.is_some() {}
                 return;
             }
         }
