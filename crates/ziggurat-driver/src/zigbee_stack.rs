@@ -464,19 +464,33 @@ pub struct ZigbeeCore {
 /// Guard over the protocol [`ZigbeeCore`], obtained from [`ZigbeeStack::core`]. It encodes
 /// the single-lock discipline: it is `!Send`, so holding it across an `.await` is a
 /// compile-time error.
-pub struct CoreGuard<'a>(MutexGuard<'a, ZigbeeCore>);
+///
+/// Releasing it marks the children that joined, changed or left under it dirty, so the
+/// NVRAM stores or erases them whichever path changed them.
+pub struct CoreGuard<'a> {
+    core: MutexGuard<'a, ZigbeeCore>,
+    outbox: &'a Outbox,
+}
 
 impl Deref for CoreGuard<'_> {
     type Target = ZigbeeCore;
 
     fn deref(&self) -> &ZigbeeCore {
-        &self.0
+        &self.core
     }
 }
 
 impl DerefMut for CoreGuard<'_> {
     fn deref_mut(&mut self) -> &mut ZigbeeCore {
-        &mut self.0
+        &mut self.core
+    }
+}
+
+impl Drop for CoreGuard<'_> {
+    fn drop(&mut self) {
+        for eui64 in self.core.nib.neighbors.take_changed_children() {
+            self.outbox.mark_dirty(PersistedKey::Child(eui64));
+        }
     }
 }
 
@@ -920,7 +934,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Briefly lock the protocol core. See [`CoreGuard`] for the locking discipline the
     /// returned guard encodes.
     fn core(&self) -> CoreGuard<'_> {
-        CoreGuard(self.state.core.lock())
+        CoreGuard {
+            core: self.state.core.lock(),
+            outbox: &self.outbox,
+        }
     }
 
     /// The sans-io core's clock reads as microseconds since this stack started. This

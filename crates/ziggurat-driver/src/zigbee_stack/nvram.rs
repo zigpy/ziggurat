@@ -122,7 +122,7 @@ impl Outbox {
         ticket
     }
 
-    fn mark_dirty(&self, key: PersistedKey) {
+    pub(super) fn mark_dirty(&self, key: PersistedKey) {
         let mut state = self.state.lock();
         if !state.dirty.contains(&key) {
             state.dirty.push_back(key);
