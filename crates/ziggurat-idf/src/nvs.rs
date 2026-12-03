@@ -155,11 +155,8 @@ impl Nvram for Nvs {
         }
     }
 
-    async fn write(&mut self, key: PersistedKey, _persisted: Option<Persisted>) {
-        match key {
-            PersistedKey::SourceRoute(_) => {}
-        }
-    }
+    // Table rows are not stored yet: only the network's settings and counters
+    async fn write(&mut self, _persisted: Persisted) {}
 
     async fn load(&mut self) -> Vec<Persisted> {
         let mut persisted = Vec::new();
@@ -190,7 +187,9 @@ impl Nvram for Nvs {
         persisted
     }
 
-    async fn erase(&mut self) {
+    async fn erase(&mut self, _key: PersistedKey) {}
+
+    async fn erase_all(&mut self) {
         unsafe { platform::ziggurat_platform_store_erase() };
     }
 }
