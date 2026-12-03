@@ -48,10 +48,7 @@ impl Nvram for VirtualNvram {
 
     async fn load(&mut self) -> Vec<Persisted> {
         let staged = self.staged.take().unwrap_or_default();
-        if staged
-            .iter()
-            .any(|persisted| matches!(persisted, Persisted::Network(_)))
-        {
+        if Persisted::hold_network(&staged) {
             return staged;
         }
 
