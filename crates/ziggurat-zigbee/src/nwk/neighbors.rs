@@ -221,6 +221,9 @@ pub struct Neighbors {
     pending_lqas: FlatMap<Nwk, LqaSamples>,
     /// Up to when the activity counters have been decayed
     activity_decayed_at: Instant,
+    /// The children that joined, changed or left since [`Self::take_changed_children`]:
+    /// their stored state is out of date.
+    changed_children: Vec<Eui64>,
 }
 
 impl Neighbors {
@@ -440,6 +443,8 @@ impl Neighbors {
         entry.timeout_at = Some(now + timeout);
         entry.end_device_configuration = configuration;
         entry.keepalive_received = true;
+        let eui64 = entry.extended_address;
+        self.changed_children.push(eui64);
 
         true
     }
@@ -455,6 +460,9 @@ impl Neighbors {
                 entry.network_address
             );
             entry.network_address = nwk;
+            if entry.is_child() {
+                self.changed_children.push(eui64);
+            }
         }
     }
 
@@ -465,7 +473,16 @@ impl Neighbors {
             return None;
         }
 
+        self.changed_children.push(eui64);
         self.table.remove(&eui64).map(|entry| entry.network_address)
+    }
+
+    /// The children that joined, changed or left since the last call, each once.
+    pub fn take_changed_children(&mut self) -> Vec<Eui64> {
+        let mut changed = core::mem::take(&mut self.changed_children);
+        changed.sort_unstable();
+        changed.dedup();
+        changed
     }
 
     /// Every end device child, for the post-boot parent announcement
@@ -509,6 +526,7 @@ impl Neighbors {
 
             removed.push((eui64, entry.network_address));
             self.table.remove(&eui64);
+            self.changed_children.push(eui64);
         }
 
         removed
@@ -537,6 +555,7 @@ impl Neighbors {
             } else {
                 removed.push((eui64, entry.network_address));
                 self.table.remove(&eui64);
+                self.changed_children.push(eui64);
             }
         }
 
@@ -562,6 +581,7 @@ impl Neighbors {
 
         for (eui64, _) in &evicted {
             self.table.remove(eui64);
+            self.changed_children.push(*eui64);
         }
 
         evicted
@@ -573,6 +593,7 @@ impl Neighbors {
     /// are refreshed even on existing entries: a device may re-attach with different
     /// capabilities (e.g. re-flashed from router to end device).
     pub fn upsert_child(&mut self, child: ChildDescriptor, now: Instant, activity: ActivityParams) {
+        self.changed_children.push(child.eui64);
         self.upsert(child, now, Some(now), activity);
     }
 
@@ -633,7 +654,13 @@ impl Neighbors {
     }
 
     pub fn remove(&mut self, eui64: Eui64) {
-        self.table.remove(&eui64);
+        if self
+            .table
+            .remove(&eui64)
+            .is_some_and(|entry| entry.is_child())
+        {
+            self.changed_children.push(eui64);
+        }
     }
 
     /// Spec 4.3.1.2 step 8: a frame from `eui64` passed NWK security processing, so
