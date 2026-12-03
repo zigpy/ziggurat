@@ -1673,11 +1673,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Ok(())
     }
 
+    /// The other devices were already told to move, so the stack takes the new channel
+    /// even if the radio fails to: the radio is given it again when it is programmed.
     async fn retune(&self, channel: u8) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
-        self.radio.lock().await.set_channel(channel).await?;
         self.core().nib.channel = channel;
-        Ok(())
+        self.radio.lock().await.set_channel(channel).await
     }
 
     /// Update the `nwkUpdateId` advertised in our beacons, bumped alongside a channel
