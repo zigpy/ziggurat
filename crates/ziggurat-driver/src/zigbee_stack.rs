@@ -280,12 +280,18 @@ pub struct NetworkConfig {
     /// The trust center link key: [`WELL_KNOWN_LINK_KEY`] unless the network uses a
     /// custom one
     pub tc_link_key: Key,
+    /// The outgoing APS frame counter to continue from
+    pub aps_frame_counter: u32,
     /// The TCLK seed of the stack the network was taken over from, if any: unique
     /// link keys are derived from it instead of generated randomly
     pub tclk_seed: Option<TclkSeed>,
     /// A router's tree depth: one more than its parent's when it joined. The
     /// coordinator's is always 0, whatever this says.
     pub depth: u8,
+    /// Whether to start as a concentrator
+    pub concentrator: bool,
+    /// The transmit power in dBm. `None` leaves the radio at its own power.
+    pub tx_power: Option<i8>,
 }
 
 /// The frame a send holds, as enqueued.
@@ -559,6 +565,14 @@ impl State {
             config.depth
         );
 
+        let mut aps_security = ApsSecurity::new(
+            config.tc_link_key.clone(),
+            config.ieee_address,
+            config.tclk_seed.clone(),
+            FRAME_COUNTER_NOTIFY_INTERVAL,
+        );
+        aps_security.restore_outgoing_frame_counter(config.aps_frame_counter);
+
         Self {
             core: Mutex::new(ZigbeeCore {
                 nib: Nib {
@@ -579,23 +593,18 @@ impl State {
                     address_map: AddressMap::new(config.network_address, config.ieee_address),
                     manager_address: Nwk(0x0000),
                     channel_change_pending: false,
-                    is_concentrator: false,
+                    is_concentrator: config.concentrator,
                 },
                 aib: Aib {
                     aps_counter,
-                    aps_security: ApsSecurity::new(
-                        config.tc_link_key.clone(),
-                        config.ieee_address,
-                        config.tclk_seed.clone(),
-                        FRAME_COUNTER_NOTIFY_INTERVAL,
-                    ),
+                    aps_security,
                     channel_mask: ALL_2400_MHZ_CHANNELS,
                 },
                 mac: MacState {
                     channel: config.channel,
                     ieee802154_sequence_number: 0,
                     pan_id: config.pan_id,
-                    tx_power: None,
+                    tx_power: config.tx_power,
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),

@@ -49,6 +49,7 @@ pub fn network_config(payload: &ConfigurePayload) -> NetworkConfig {
         network_key_seq_number: state.network_key_seq,
         network_key_tx_counter: state.network_key_tx_counter,
         tc_link_key: state.tc_link_key.clone(),
+        aps_frame_counter: state.aps_frame_counter,
         tclk_seed: state.has_tclk_seed.then(|| TclkSeed {
             seed: state.tclk_seed.clone(),
             flavor: match state.tclk_flavor {
@@ -57,6 +58,8 @@ pub fn network_config(payload: &ConfigurePayload) -> NetworkConfig {
             },
         }),
         depth: payload.depth,
+        concentrator: payload.source_routing,
+        tx_power: Some(state.tx_power),
     }
 }
 

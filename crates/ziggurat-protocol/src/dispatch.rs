@@ -503,24 +503,11 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
         Ok(Response::Empty)
     }
 
+    /// The transmit power reaches the radio when the network starts.
     async fn handle_configure(&self, request: ConfigurePayload) -> Result<Response, Error> {
-        let stack = self
-            .ziggurat()
+        self.ziggurat()
             .configure(bridge::network_config(&request))
             .await;
-
-        stack
-            .state
-            .core
-            .lock()
-            .aib
-            .aps_security
-            .restore_outgoing_frame_counter(request.state.aps_frame_counter);
-        stack.set_concentrator(request.source_routing);
-        if let Err(e) = stack.set_tx_power(request.state.tx_power).await {
-            tracing::warn!("Failed to set the transmit power: {e}");
-            return Err(Status::RadioError.into());
-        }
 
         Ok(Response::Empty)
     }
