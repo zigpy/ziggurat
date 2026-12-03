@@ -609,7 +609,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         payload: Payload,
         frame_pending: bool,
     ) -> Ieee802154Frame<Payload> {
-        let pan_id = self.core().mac.pan_id;
+        let pan_id = self.core().nib.pan_id;
         // Replaced when the frame is sent
         let ieee802154_sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
         Ieee802154Frame::Data(Ieee802154DataFrame {
@@ -888,7 +888,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) -> Result<(), DeliveryError> {
         let key = self.secure_nwk_frame(nwk_frame, security).await;
 
-        let pan_id = self.core().mac.pan_id;
+        let pan_id = self.core().nib.pan_id;
         // Replaced when the frame is sent
         let ieee802154_sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
 

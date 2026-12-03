@@ -354,7 +354,13 @@ pub struct Broadcast {
 #[derive(Debug)]
 pub struct Nib {
     pub sequence_number: u8,
+    /// `nwkLogicalChannel`
+    pub channel: u8,
+    /// `nwkUpdateId`: identifies the current network settings, so it changes with the
+    /// channel and with the PAN ID
     pub update_id: u8,
+    /// `nwkPanId`
+    pub pan_id: PanId,
 
     /// A count of Unicast transmissions made by the NWK layer on this device.
     /// Each time the NWK layer transmits a Unicast frame, by invoking the
@@ -414,22 +420,13 @@ pub struct Aib {
     pub channel_mask: u32,
 }
 
-/// Host-side mirror of the MAC PIB attributes we drive on the RCP. The MAC sub-layer
-/// physically lives on the radio coprocessor; these are our authoritative copies.
-#[derive(Debug)]
-pub struct MacState {
-    pub channel: u8,
-    pub pan_id: PanId,
-    /// The transmit power in dBm. `None` leaves the radio at its own power.
-    pub tx_power: Option<i8>,
-}
-
 /// The driver's unified mutable protocol state, behind a single lock.
 #[derive(Debug)]
 pub struct ZigbeeCore {
     pub nib: Nib,
     pub aib: Aib,
-    pub mac: MacState,
+    /// The transmit power in dBm. `None` leaves the radio at its own power.
+    pub tx_power: Option<i8>,
 
     /// Every outgoing frame the stack holds, from admission to its verdict. It lives
     /// under the core lock because its decisions read the core's tables: a send is
@@ -557,7 +554,10 @@ impl State {
             core: Mutex::new(ZigbeeCore {
                 nib: Nib {
                     sequence_number: 0,
+                    // Restored before the network starts
+                    channel: 0,
                     update_id: 0,
+                    pan_id: config.pan_id,
                     tx_total: 0,
                     neighbors: Neighbors::default(),
                     link_status_debouncer: Debouncer::default(),
@@ -583,12 +583,7 @@ impl State {
                     ),
                     channel_mask: ALL_2400_MHZ_CHANNELS,
                 },
-                mac: MacState {
-                    // Restored before the network starts
-                    channel: 0,
-                    pan_id: config.pan_id,
-                    tx_power: None,
-                },
+                tx_power: None,
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
                 descriptors,
@@ -1431,10 +1426,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let table = core.sends.poll_addresses(core.nib.address_map.map());
 
             let config = RadioConfig {
-                channel: core.mac.channel,
+                channel: core.nib.channel,
                 short_address: self.state.network_address,
                 extended_address: self.state.ieee_address,
-                pan_id: core.mac.pan_id,
+                pan_id: core.nib.pan_id,
                 promiscuous: self.state.hack_disable_tx,
                 rx_on_when_idle: true,
                 frame_pending_short: table.short_addresses.iter().copied().collect(),
@@ -1450,7 +1445,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         *self.src_match_written.lock() = table;
 
-        let tx_power = self.core().mac.tx_power;
+        let tx_power = self.core().tx_power;
         if let Some(dbm) = tx_power {
             self.radio.set_tx_power(dbm).await?;
         }
@@ -1461,7 +1456,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Set the transmit power in dBm and store it. The radio is given it again whenever
     /// it is programmed.
     pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
-        self.core().mac.tx_power = Some(dbm);
+        self.core().tx_power = Some(dbm);
         // Nothing waits for it: a lost setting only changes the links until it is set again
         drop(self.persist(Persisted::TxPower(dbm)));
         self.radio.set_tx_power(dbm).await
@@ -1573,7 +1568,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         duration_per_channel: Duration,
     ) -> Result<(), RadioError> {
         let beacon_request = self.beacon_request_psdu();
-        let home_channel = self.core().mac.channel;
+        let home_channel = self.core().nib.channel;
 
         let result: Result<(), RadioError> = async {
             let radio = self.radio.lock().await;
@@ -1655,7 +1650,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     async fn retune(&self, channel: u8) -> Result<(), RadioError> {
         self.radio.lock().await.set_channel(channel).await?;
-        self.core().mac.channel = channel;
+        self.core().nib.channel = channel;
         Ok(())
     }
 
@@ -1665,7 +1660,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub async fn set_nwk_update_id(&self, update_id: u8) -> Result<(), ShutDown> {
         let _change = self
             .store_network_change(|core| Persisted::Channel {
-                channel: core.mac.channel,
+                channel: core.nib.channel,
                 update_id,
             })
             .await?;
