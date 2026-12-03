@@ -48,10 +48,11 @@ pub async fn run(phy: Arc<Radio>, spawner: SendSpawner) -> ! {
     ));
 
     // Until a client writes a network in, there is nothing to start. A new stack is not
-    // a concentrator, which a router never is.
+    // a concentrator, which a router never is. A stored network that fails to start would
+    // fail at every boot, so the client must still be served to replace it or `Leave` it.
     match ziggurat.start().await {
         Ok(_) | Err(StartError::NoNetwork) => {}
-        Err(e) => panic!("The stored network failed to start: {e}"),
+        Err(e) => tracing::error!("The stored network failed to start: {e}"),
     }
 
     let server = Server::new(ziggurat, "ZBT-2", Some(reboot));
