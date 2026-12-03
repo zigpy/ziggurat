@@ -138,10 +138,20 @@ impl Runtime for TokioRuntime {
 }
 
 /// The tokio spawner: tasks go into a `JoinSet` so a replaced stack can abort them.
+///
+/// A clone is a new spawner with no tasks: shutting one down never stops the tasks of
+/// another, so each stack can get its own clone.
 #[cfg(feature = "tokio")]
 #[derive(Default)]
 pub struct TokioSpawner {
     tasks: crate::sync::Mutex<tokio::task::JoinSet<()>>,
+}
+
+#[cfg(feature = "tokio")]
+impl Clone for TokioSpawner {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 #[cfg(feature = "tokio")]

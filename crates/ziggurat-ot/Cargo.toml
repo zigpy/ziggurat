@@ -14,7 +14,7 @@ ziggurat-phy-otlink = { path = "../ziggurat-phy-otlink" }
 ziggurat-ieee-802154 = { path = "../ziggurat-ieee-802154" }
 ziggurat-zigbee = { path = "../ziggurat-zigbee" }
 ziggurat-driver = { path = "../ziggurat-driver", default-features = false, features = ["embassy"] }
-ziggurat-ncp-api = { path = "../ziggurat-ncp-api" }
+ziggurat-protocol = { path = "../ziggurat-protocol" }
 # No arch/executor feature: the raw executor is polled from OpenThread's superloop via
 # ziggurat_process(), with __pender provided here.
 embassy-executor = "0.10"

@@ -49,6 +49,7 @@ pub fn network_config(payload: &ConfigurePayload) -> NetworkConfig {
         network_key_seq_number: state.network_key_seq,
         network_key_tx_counter: state.network_key_tx_counter,
         tc_link_key: state.tc_link_key.clone(),
+        aps_frame_counter: state.aps_frame_counter,
         tclk_seed: state.has_tclk_seed.then(|| TclkSeed {
             seed: state.tclk_seed.clone(),
             flavor: match state.tclk_flavor {
@@ -56,9 +57,9 @@ pub fn network_config(payload: &ConfigurePayload) -> NetworkConfig {
                 TclkFlavorId::ZStack => TclkFlavor::ZStack,
             },
         }),
-        tx_power: state.tx_power,
-        concentrator: payload.source_routing,
         depth: payload.depth,
+        concentrator: payload.source_routing,
+        tx_power: Some(state.tx_power),
     }
 }
 
@@ -100,7 +101,7 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
             has_tclk_seed,
             tclk_seed,
             tclk_flavor,
-            tx_power: stack.config.tx_power,
+            tx_power: core.mac.tx_power.unwrap_or(0),
             aps_frame_counter: aps_security.outgoing_frame_counter(),
         },
         key_count: aps_security.device_key_count() as u16,

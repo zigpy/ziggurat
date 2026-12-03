@@ -568,7 +568,6 @@ extern "C" int32_t ziggurat_platform_radio_configure(const ziggurat_radio_config
     SuccessOrExit(error = otLinkSetExtendedAddress(inst, &ext));
     SuccessOrExit(error = otLinkRawSetShortAddress(inst, config->short_address));
     SuccessOrExit(error = otLinkRawSetPromiscuous(inst, config->promiscuous));
-    SuccessOrExit(error = otPlatRadioSetTransmitPower(inst, config->tx_power_dbm));
     SuccessOrExit(error = otLinkRawSrcMatchEnable(inst, true));
     SuccessOrExit(error = otLinkSetChannel(inst, config->channel));
     SuccessOrExit(error = otLinkRawReceive(inst));
@@ -592,6 +591,11 @@ exit:
 extern "C" int32_t ziggurat_platform_radio_set_promiscuous(bool promiscuous)
 {
     return status(otLinkRawSetPromiscuous(instance(), promiscuous));
+}
+
+extern "C" int32_t ziggurat_platform_radio_set_tx_power(int8_t dbm)
+{
+    return status(otPlatRadioSetTransmitPower(instance(), dbm));
 }
 
 extern "C" void ziggurat_platform_radio_src_match_clear(void)

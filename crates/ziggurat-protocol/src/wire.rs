@@ -83,6 +83,7 @@ pub enum RequestCommand {
     AddEndpoint = 0x3A,
     SetManufacturerCodes = 0x3B,
     SetConcentrator = 0x3C,
+    SetTxPower = 0x3D,
     // Radio scans and packet capture.
     EnergyScan = 0x40,
     NetworkScan = 0x41,
@@ -690,6 +691,13 @@ pub struct ConcentratorPayload {
     pub reserved: u7,
 }
 
+/// Set the radio's transmit power in dBm. It takes effect at once.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct TxPowerPayload {
+    pub dbm: i8,
+}
+
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct ScanRequestPayload {
@@ -945,6 +953,7 @@ pub enum Request {
     AddEndpoint(AddEndpointPayload),
     SetManufacturerCodes(SetManufacturerCodesPayload),
     SetConcentrator(ConcentratorPayload),
+    SetTxPower(TxPowerPayload),
 }
 
 impl Request {
@@ -983,6 +992,7 @@ impl Request {
             RequestCommand::AddEndpoint => Self::AddEndpoint(require(payload)?),
             RequestCommand::SetManufacturerCodes => Self::SetManufacturerCodes(require(payload)?),
             RequestCommand::SetConcentrator => Self::SetConcentrator(require(payload)?),
+            RequestCommand::SetTxPower => Self::SetTxPower(require(payload)?),
         })
     }
 }
@@ -1020,6 +1030,7 @@ impl Response {
 
 /// A failed reply. The client always branches on the `Status` byte that leads the
 /// body; each variant serializes that status's tail (nothing, for most of them).
+#[derive(Debug)]
 pub enum Error {
     Status(Status),
     /// `Status::RateLimited` with a machine-readable retry delay, so the host can pace

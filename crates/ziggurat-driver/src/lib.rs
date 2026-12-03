@@ -4,6 +4,7 @@ extern crate alloc;
 
 pub mod rng;
 pub mod zigbee_stack;
+pub mod ziggurat;
 
 pub use ziggurat_ieee_802154;
 pub use ziggurat_runtime::{runtime, sync};

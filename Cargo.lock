@@ -1809,6 +1809,7 @@ dependencies = [
  "abstract-bits",
  "arbitrary-int",
  "chrono",
+ "futures",
  "num_enum",
  "tracing",
  "ziggurat-driver",

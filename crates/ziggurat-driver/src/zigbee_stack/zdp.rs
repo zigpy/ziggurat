@@ -212,7 +212,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         match update {
             NwkUpdate::ChangeChannel { channel, update_id } => {
-                self.tasklets.push(async move {
+                self.push_tasklet(async move {
                     arc_self.change_channel_on_request(channel, update_id).await;
                 });
             }
@@ -229,7 +229,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 duration,
                 count,
             } => {
-                self.tasklets.push(async move {
+                self.push_tasklet(async move {
                     arc_self
                         .report_energy_scans(source, tsn, channels, duration, count, aps_security)
                         .await;

@@ -39,7 +39,6 @@ typedef uint8_t ziggurat_tx_status;
  */
 typedef struct ziggurat_radio_config_t {
   uint8_t channel;
-  int8_t tx_power_dbm;
   uint16_t short_address;
   uint16_t pan_id;
   /*
@@ -180,6 +179,11 @@ extern int32_t ziggurat_platform_radio_set_channel(uint8_t channel);
  Enable or disable promiscuous reception. Nonzero = failure.
  */
 extern int32_t ziggurat_platform_radio_set_promiscuous(bool promiscuous);
+
+/*
+ Set the transmit power in dBm. Nonzero = failure.
+ */
+extern int32_t ziggurat_platform_radio_set_tx_power(int8_t dbm);
 
 /*
  Clear the source-address match table (frame-pending for sleepy children).

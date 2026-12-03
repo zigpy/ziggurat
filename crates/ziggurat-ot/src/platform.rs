@@ -8,7 +8,6 @@
 #[repr(C)]
 pub struct ZigguratRadioConfig {
     pub channel: u8,
-    pub tx_power_dbm: i8,
     pub short_address: u16,
     pub pan_id: u16,
     /// In `otExtAddress` byte order, ready for `otLinkSetExtendedAddress`.
@@ -77,6 +76,9 @@ unsafe extern "C" {
 
     /// Enable or disable promiscuous reception. Nonzero = failure.
     pub fn ziggurat_platform_radio_set_promiscuous(promiscuous: bool) -> i32;
+
+    /// Set the transmit power in dBm. Nonzero = failure.
+    pub fn ziggurat_platform_radio_set_tx_power(dbm: i8) -> i32;
 
     /// Clear the source-address match table (frame-pending for sleepy children).
     pub fn ziggurat_platform_radio_src_match_clear();

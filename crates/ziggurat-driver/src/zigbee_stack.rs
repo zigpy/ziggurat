@@ -106,6 +106,20 @@ pub enum EnqueueError {
     NotStarted,
 }
 
+/// The stack shut down before the work was done.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("the stack shut down")]
+pub struct ShutDown;
+
+/// A radio failure, or the stack shutting down before the work was done.
+#[derive(Error, Debug, Clone)]
+pub enum StackError {
+    #[error(transparent)]
+    Radio(#[from] RadioError),
+    #[error(transparent)]
+    ShutDown(#[from] ShutDown),
+}
+
 /// A send's terminal verdict, resolved into its watch once the mesh has spoken. `Clone`
 /// because a watch hands copies to its awaiter(s) and the wire tracker. Maps to the wire
 /// `SendStatus` channel only.
@@ -266,16 +280,18 @@ pub struct NetworkConfig {
     /// The trust center link key: [`WELL_KNOWN_LINK_KEY`] unless the network uses a
     /// custom one
     pub tc_link_key: Key,
+    /// The outgoing APS frame counter to continue from
+    pub aps_frame_counter: u32,
     /// The TCLK seed of the stack the network was taken over from, if any: unique
     /// link keys are derived from it instead of generated randomly
     pub tclk_seed: Option<TclkSeed>,
-    /// The radio transmit power in dBm
-    pub tx_power: i8,
-    /// Whether we start out as a concentrator (see [`ZigbeeStack::set_concentrator`]).
-    pub concentrator: bool,
     /// A router's tree depth: one more than its parent's when it joined. The
     /// coordinator's is always 0, whatever this says.
     pub depth: u8,
+    /// Whether to start as a concentrator
+    pub concentrator: bool,
+    /// The transmit power in dBm. `None` leaves the radio at its own power.
+    pub tx_power: Option<i8>,
 }
 
 /// The frame a send holds, as enqueued.
@@ -416,6 +432,8 @@ pub struct MacState {
     pub channel: u8,
     pub ieee802154_sequence_number: u8,
     pub pan_id: PanId,
+    /// The transmit power in dBm. `None` leaves the radio at its own power.
+    pub tx_power: Option<i8>,
 }
 
 /// The driver's unified mutable protocol state, behind a single lock.
@@ -547,6 +565,14 @@ impl State {
             config.depth
         );
 
+        let mut aps_security = ApsSecurity::new(
+            config.tc_link_key.clone(),
+            config.ieee_address,
+            config.tclk_seed.clone(),
+            FRAME_COUNTER_NOTIFY_INTERVAL,
+        );
+        aps_security.restore_outgoing_frame_counter(config.aps_frame_counter);
+
         Self {
             core: Mutex::new(ZigbeeCore {
                 nib: Nib {
@@ -571,18 +597,14 @@ impl State {
                 },
                 aib: Aib {
                     aps_counter,
-                    aps_security: ApsSecurity::new(
-                        config.tc_link_key.clone(),
-                        config.ieee_address,
-                        config.tclk_seed.clone(),
-                        FRAME_COUNTER_NOTIFY_INTERVAL,
-                    ),
+                    aps_security,
                     channel_mask: ALL_2400_MHZ_CHANNELS,
                 },
                 mac: MacState {
                     channel: config.channel,
                     ieee802154_sequence_number: 0,
                     pan_id: config.pan_id,
+                    tx_power: config.tx_power,
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
@@ -736,6 +758,72 @@ pub struct NetworkBeacon {
     pub rssi: i8,
 }
 
+/// The network events waiting for the client. Bounded: when the queue is full (the
+/// client isn't draining the link) the oldest event is dropped rather than growing the
+/// queue without bound, which would exhaust the heap on the MCU.
+#[derive(Debug, Default)]
+struct Notifications {
+    state: Mutex<NotificationsState>,
+    wake: Notify,
+    stopped: Notify,
+}
+
+#[derive(Debug, Default)]
+struct NotificationsState {
+    /// Oldest first.
+    queue: VecDeque<ZigbeeNotification>,
+    /// From `spawn_notifier` until `run_notifier` returns.
+    running: bool,
+    /// Set by `shutdown`: `run_notifier` returns once nothing is queued.
+    closing: bool,
+}
+
+enum Delivery {
+    Deliver(Vec<ZigbeeNotification>),
+    Wait,
+    Stop,
+}
+
+impl Notifications {
+    /// Queue a network event and wake the notifier.
+    fn push(&self, notification: ZigbeeNotification) {
+        let mut state = self.state.lock();
+        while state.queue.len() >= NOTIFICATION_QUEUE_CAP {
+            state.queue.pop_front();
+        }
+        state.queue.push_back(notification);
+        drop(state);
+
+        self.wake.notify_one();
+    }
+
+    fn take_delivery(&self) -> Delivery {
+        let mut state = self.state.lock();
+        if !state.queue.is_empty() {
+            return Delivery::Deliver(state.queue.drain(..).collect());
+        }
+        if !state.closing {
+            return Delivery::Wait;
+        }
+        state.running = false;
+        Delivery::Stop
+    }
+
+    /// Let `run_notifier` deliver everything queued, then wait for it to return.
+    async fn close(&self) {
+        let running = {
+            let mut state = self.state.lock();
+            state.closing = true;
+            state.running
+        };
+
+        if running {
+            self.wake.notify_one();
+            self.stopped.notified().await;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     self_weak: Weak<Self>,
@@ -748,10 +836,13 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     pub config: NetworkConfig,
     pub tunables: Tunables,
     pub radio: Arc<P>,
-    pub notifications: Mutex<VecDeque<ZigbeeNotification>>,
-    notification_wake: Notify,
+    notifications: Arc<Notifications>,
     pub raw_frame_rx: AsyncMutex<P::RxStream>,
     pub reset_rx: AsyncMutex<P::ResetStream>,
+    /// Held while a radio setting changes on the radio and in [`MacState`], and while
+    /// recovery programs the radio from [`MacState`]. Recovery then never programs an
+    /// old value over a new one.
+    radio_settings: AsyncMutex<()>,
     /// Whether a network scan is collecting. The receive loop only queues beacons while
     /// this is set, so stray beacons outside a scan are dropped.
     scan_active: AtomicBool,
@@ -811,6 +902,8 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// and transmitting alongside its successor.
     spawner: R::Spawner,
 
+    /// Set first by `shutdown`: no task or tasklet starts from then on.
+    closed: AtomicBool,
     /// Per-task cancel signals, keyed by task id.
     cancels: Mutex<FlatMap<u32, Arc<Notify>>>,
     /// Hands each spawned task a unique id for the `cancels` map.
@@ -921,10 +1014,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             config,
             tunables,
             radio,
-            notifications: Mutex::new(VecDeque::new()),
-            notification_wake: Notify::new(),
+            notifications: Arc::new(Notifications::default()),
             raw_frame_rx: AsyncMutex::new(raw_frame_rx),
             reset_rx: AsyncMutex::new(reset_rx),
+            radio_settings: AsyncMutex::new(()),
             scan_active: AtomicBool::new(false),
             scan_claimed: AtomicBool::new(false),
             scan_beacon_frames: AtomicU32::new(0),
@@ -946,6 +1039,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             send_watches: Arc::new(SendWatches::default()),
             send_timer_wake: Notify::new(),
             spawner,
+            closed: AtomicBool::new(false),
             cancels: Mutex::new(FlatMap::new()),
             next_task_id: AtomicU32::new(0),
             tasks_drained: Notify::new(),
@@ -959,18 +1053,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.tunables.set(name, raw)
     }
 
-    /// Queue a network event and wake the notification drainer. Bounded: when the queue is
-    /// full (the client isn't draining the link) the oldest event is dropped rather than
-    /// growing the queue without bound, which would exhaust the heap on the MCU.
     pub(crate) fn push_notification(&self, notification: ZigbeeNotification) {
-        let mut notifications = self.notifications.lock();
-        while notifications.len() >= NOTIFICATION_QUEUE_CAP {
-            notifications.pop_front();
-        }
-        notifications.push_back(notification);
-        drop(notifications);
-
-        self.notification_wake.notify_one();
+        self.notifications.push(notification);
     }
 
     /// The `(device_type, rx_on_when_idle)` for a `DeviceJoined` notification, read back
@@ -994,14 +1078,35 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Wait for and take all queued network events.
-    pub async fn next_notifications(&self) -> Vec<ZigbeeNotification> {
+    /// Spawn the task that hands each network event to `deliver`. `shutdown` stops it
+    /// once everything queued is delivered.
+    pub fn spawn_notifier(&self, deliver: impl FnMut(ZigbeeNotification) + Send + 'static) {
+        self.notifications.state.lock().running = true;
+
+        let arc_self = self
+            .self_weak
+            .upgrade()
+            .expect("Unable to upgrade self reference");
+        self.spawner.spawn(Box::pin(async move {
+            arc_self.run_notifier(deliver).await;
+        }));
+    }
+
+    async fn run_notifier(&self, mut deliver: impl FnMut(ZigbeeNotification)) {
         loop {
-            let batch: Vec<ZigbeeNotification> = self.notifications.lock().drain(..).collect();
-            if !batch.is_empty() {
-                return batch;
+            let delivery = self.notifications.take_delivery();
+            match delivery {
+                Delivery::Deliver(batch) => {
+                    for notification in batch {
+                        deliver(notification);
+                    }
+                }
+                Delivery::Wait => self.notifications.wake.notified().await,
+                Delivery::Stop => {
+                    self.notifications.stopped.notify_one();
+                    return;
+                }
             }
-            self.notification_wake.notified().await;
         }
     }
 
@@ -1161,7 +1266,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         packet
     }
 
-    pub async fn start_network(&self) -> Result<(), RadioError> {
+    pub async fn start_network(&self) -> Result<(), StackError> {
+        if self.closed.load(AtomicOrdering::Relaxed) {
+            return Err(ShutDown.into());
+        }
+
         self.reset_radio().await?;
         self.apply_radio_configuration().await?;
 
@@ -1170,20 +1279,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // block on a completion nobody resolves).
         self.spawn_tracked(|arc_self| async move {
             arc_self.sender_task().await;
-        });
+        })?;
 
         // Drives everything in the send table that waits on time: route discoveries,
         // unicast retries, broadcast retransmissions, and every send's deadline. Must
         // run before anything can be enqueued.
         self.spawn_tracked(|arc_self| async move {
             arc_self.send_timer_task().await;
-        });
+        })?;
 
         // Sprays beacons while a beacon-spam window is open (the hack_beacon_spam_duration
         // hack). Idle unless beacon requests open the window.
         self.spawn_tracked(|arc_self| async move {
             arc_self.beacon_spam_task().await;
-        });
+        })?;
 
         // To kick things off, send a link status broadcast. Silicon Labs routers will
         // "respond" to empty link status broadcasts proactively, independent of the
@@ -1202,33 +1311,33 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // Start the background link status broadcaster task
         self.spawn_tracked(|arc_self| async move {
             arc_self.periodic_link_status_broadcast_task().await;
-        });
+        })?;
 
         // Advertise many-to-one routes to ourselves so that devices can route inbound
         // traffic without per-device route discoveries, while we are a concentrator
         self.spawn_tracked(|arc_self| async move {
             arc_self.periodic_many_to_one_route_request_task().await;
-        });
+        })?;
 
         // Reprogram the radio whenever it resets out from under us
         self.spawn_tracked(|arc_self| async move {
             arc_self.radio_recovery_task().await;
-        });
+        })?;
 
         // Mirror the frames awaiting polls into the RCP source address match table
         self.spawn_tracked(|arc_self| async move {
             arc_self.src_match_sync_task().await;
-        });
+        })?;
 
         // Age out silent children
         self.spawn_tracked(|arc_self| async move {
             arc_self.child_timeout_task().await;
-        });
+        })?;
 
         // Drive the in-flight tasklets (multi-step flows like the join) on one task
         self.spawn_tracked(|arc_self| async move {
             arc_self.tasklet_task().await;
-        });
+        })?;
 
         // Announce our end device children to the other routers after boot. A finite
         // post-boot flow, so it rides the tasklet runner instead of holding a pool slot.
@@ -1237,14 +1346,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .upgrade()
             .expect("Unable to upgrade self reference");
 
-        self.tasklets.push(async move {
+        self.push_tasklet(async move {
             arc_self.run_parent_annce().await;
         });
 
         // Broadcast jittered address-conflict reports (spec 3.6.1.10.5)
         self.spawn_tracked(|arc_self| async move {
             arc_self.address_conflict_task().await;
-        });
+        })?;
 
         Ok(())
     }
@@ -1274,13 +1383,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Program the radio with our network parameters. A radio reset wipes all of this,
     /// so it must be re-applied after every reset.
     async fn apply_radio_configuration(&self) -> Result<(), RadioError> {
+        let _settings = self.radio_settings.lock().await;
         let (config, table) = {
             let core = self.core();
             let table = core.sends.poll_addresses(core.nib.address_map.map());
 
             let config = RadioConfig {
                 channel: core.mac.channel,
-                tx_power: self.config.tx_power,
                 short_address: self.state.network_address,
                 extended_address: self.state.ieee_address,
                 pan_id: core.mac.pan_id,
@@ -1299,6 +1408,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         *self.src_match_written.lock() = table;
 
+        let tx_power = self.core().mac.tx_power;
+        if let Some(dbm) = tx_power {
+            self.radio.set_tx_power(dbm).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Set the transmit power in dBm. The radio is given it again whenever it is
+    /// programmed.
+    pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        let _settings = self.radio_settings.lock().await;
+        self.radio.set_tx_power(dbm).await?;
+        self.core().mac.tx_power = Some(dbm);
         Ok(())
     }
 
@@ -1478,6 +1601,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// channel migration. Mesh state is untouched; subsequent resets and energy scans
     /// return to the new channel.
     pub async fn set_channel(&self, channel: u8) -> Result<(), RadioError> {
+        let _settings = self.radio_settings.lock().await;
         self.radio.lock().await.set_channel(channel).await?;
         self.core().mac.channel = channel;
         Ok(())
@@ -1489,15 +1613,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core().nib.update_id = update_id;
     }
 
-    /// Spawns a task tied to the stack's lifetime: it is stopped on `shutdown`.
-    pub fn spawn_tracked<F, Fut>(&self, future_func: F)
+    /// Spawns a task tied to the stack's lifetime: it is stopped on `shutdown`. Once the
+    /// stack is shut down, nothing is spawned.
+    pub fn spawn_tracked<F, Fut>(&self, future_func: F) -> Result<(), ShutDown>
     where
         F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let id = self.next_task_id.fetch_add(1, AtomicOrdering::Relaxed);
         let cancel = Arc::new(Notify::new());
-        self.cancels.lock().insert(id, cancel.clone());
+        let mut cancels = self.cancels.lock();
+        if self.closed.load(AtomicOrdering::Relaxed) {
+            return Err(ShutDown);
+        }
+        cancels.insert(id, cancel.clone());
+        drop(cancels);
 
         // Hold a weak handle so a task that outlives `shutdown` (or finishes naturally) can
         // still deregister without keeping the stack alive.
@@ -1524,12 +1654,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 stack.tasks_drained.notify_one();
             }
         }));
+
+        Ok(())
     }
 
     /// Stops all of the stack's tasks and waits for them to terminate, so that a
     /// replaced stack provably stops processing frames and transmitting before its
     /// successor takes over the shared Spinel client.
     pub async fn shutdown(&self) {
+        // `spawn_tracked` and `push_tasklet` check this under the locks taken below, so
+        // whatever they add before it is set is cancelled or dropped here.
+        self.closed.store(true, AtomicOrdering::Relaxed);
+        self.drop_queued_tasklets();
+
         // Cooperatively cancel every tracked task, then wait for each to deregister. This
         // is what stops the tasks on embassy, where the spawner cannot abort them.
         for cancel in self.cancels.lock().values() {
@@ -1539,6 +1676,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         while !self.cancels.lock().is_empty() {
             self.tasks_drained.notified().await;
         }
+
+        // With the tasks that queue events stopped, deliver what they queued
+        self.notifications.close().await;
 
         // On executors that can abort (tokio), this also reaps the finished JoinSet
         // entries; on embassy it is a no-op.

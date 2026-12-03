@@ -70,7 +70,6 @@ pub enum TxResult {
 #[derive(Debug, Clone)]
 pub struct RadioConfig {
     pub channel: u8,
-    pub tx_power: i8,
     pub short_address: Nwk,
     pub extended_address: Eui64,
     pub pan_id: PanId,
@@ -120,6 +119,12 @@ pub trait RadioPhy: Send + Sync + 'static {
         config: &RadioConfig,
     ) -> impl Future<Output = Result<(), RadioError>> + Send;
 
+    /// The radio's factory-programmed EUI-64.
+    fn hw_eui64(&self) -> impl Future<Output = Result<Eui64, RadioError>> + Send;
+
+    /// Set the transmit power in dBm. [`reconfigure`](Self::reconfigure) leaves it as is.
+    fn set_tx_power(&self, dbm: i8) -> impl Future<Output = Result<(), RadioError>> + Send;
+
     fn set_frame_pending_table(
         &self,
         short: &[Nwk],
@@ -141,11 +146,11 @@ pub trait RadioPhy: Send + Sync + 'static {
     /// Take exclusive control of the radio until the returned guard is dropped.
     fn lock(&self) -> impl Future<Output = Self::Exclusive<'_>> + Send;
 
-    /// Open a fresh received-frame stream, redirecting delivery to it. Called once per
-    /// driver instance; a later call supersedes the previous stream.
+    /// Open a received-frame stream. Every received frame reaches every open stream; a
+    /// stream that falls behind drops frames and counts them.
     fn subscribe_rx(&self) -> Self::RxStream;
 
-    /// Open a fresh reset-notification stream, redirecting delivery to it.
+    /// Open a reset-notification stream. Every reset reaches every open stream.
     fn subscribe_reset(&self) -> Self::ResetStream;
 }
 

@@ -448,12 +448,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2fc328bf943af66b80b98755db9106bf7e7471b0cf47dc8559cd9a6be504cc9c"
 
 [[package]]
-name = "embassy-futures"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc2d050bdc5c21e0862a89256ed8029ae6c290a93aecefc73084b3002cdebb01"
-
-[[package]]
 name = "embassy-sync"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1470,22 +1464,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ziggurat-ncp-api"
-version = "0.1.0"
-dependencies = [
- "abstract-bits",
- "embassy-futures",
- "embassy-sync",
- "num_enum",
- "tracing",
- "ziggurat-driver",
- "ziggurat-ieee-802154",
- "ziggurat-phy",
- "ziggurat-protocol",
- "ziggurat-zigbee",
-]
-
-[[package]]
 name = "ziggurat-ot"
 version = "0.1.0"
 dependencies = [
@@ -1501,9 +1479,9 @@ dependencies = [
  "riscv",
  "ziggurat-driver",
  "ziggurat-ieee-802154",
- "ziggurat-ncp-api",
  "ziggurat-phy",
  "ziggurat-phy-otlink",
+ "ziggurat-protocol",
  "ziggurat-zigbee",
 ]
 
@@ -1532,6 +1510,7 @@ dependencies = [
  "abstract-bits",
  "arbitrary-int",
  "chrono",
+ "futures",
  "num_enum",
  "tracing",
  "ziggurat-driver",
