@@ -191,12 +191,16 @@ struct Bus {
 impl Bus {
     fn subscribe(&self) -> Subscription {
         let subscriber = Arc::new(Subscriber::default());
-        self.subscribers.lock().push(Arc::downgrade(&subscriber));
+        let mut subscribers = self.subscribers.lock();
+        subscribers.retain(|subscriber| subscriber.strong_count() > 0);
+        subscribers.push(Arc::downgrade(&subscriber));
+        drop(subscribers);
 
         Subscription(subscriber)
     }
 
-    /// Hand `notification` to every subscriber. A dropped subscription is pruned here.
+    /// Hand `notification` to every subscriber. A dropped subscription is pruned here
+    /// and in `subscribe`.
     fn publish(&self, notification: ZigbeeNotification) {
         let subscribers: Vec<Arc<Subscriber>> = {
             let mut subscribers = self.subscribers.lock();
