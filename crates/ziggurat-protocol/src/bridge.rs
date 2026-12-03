@@ -26,14 +26,28 @@ use crate::send_tracker::{ConfirmKind, SendTracker};
 
 use crate::wire::*;
 
+pub(crate) const fn node_role(role: NodeRole) -> NwkDeviceType {
+    match role {
+        NodeRole::Router => NwkDeviceType::Router,
+        NodeRole::Coordinator => NwkDeviceType::Coordinator,
+    }
+}
+
+pub(crate) const fn tclk_seed(seed: Key, flavor: TclkFlavorId) -> TclkSeed {
+    TclkSeed {
+        seed,
+        flavor: match flavor {
+            TclkFlavorId::Ezsp => TclkFlavor::Ezsp,
+            TclkFlavorId::ZStack => TclkFlavor::ZStack,
+        },
+    }
+}
+
 /// The persisted state a `configure` payload carries.
 pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
     let state = &payload.state;
     let mut entries = vec![
-        Persisted::Role(match payload.role {
-            NodeRole::Router => NwkDeviceType::Router,
-            NodeRole::Coordinator => NwkDeviceType::Coordinator,
-        }),
+        Persisted::Role(node_role(payload.role)),
         Persisted::Depth(payload.depth),
         Persisted::PanId(state.pan_id),
         Persisted::ExtendedPanId(state.extended_pan_id),
@@ -52,13 +66,10 @@ pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
         Persisted::ApsFrameCounter(state.aps_frame_counter),
     ];
     if state.has_tclk_seed {
-        entries.push(Persisted::TclkSeed(TclkSeed {
-            seed: state.tclk_seed.clone(),
-            flavor: match state.tclk_flavor {
-                TclkFlavorId::Ezsp => TclkFlavor::Ezsp,
-                TclkFlavorId::ZStack => TclkFlavor::ZStack,
-            },
-        }));
+        entries.push(Persisted::TclkSeed(tclk_seed(
+            state.tclk_seed.clone(),
+            state.tclk_flavor,
+        )));
     }
 
     entries

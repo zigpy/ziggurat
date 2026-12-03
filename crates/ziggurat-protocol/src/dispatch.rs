@@ -322,6 +322,47 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
             Request::Shutdown => self.handle_shutdown(capture_change).await,
             Request::Leave => self.handle_leave(capture_change).await,
             Request::Configure(payload) => self.handle_configure(payload, capture_change).await,
+            Request::FactoryReset => self.handle_factory_reset(capture_change).await,
+            Request::SetRole(payload) => {
+                self.write(Persisted::Role(bridge::node_role(payload.role)))
+                    .await
+            }
+            Request::SetDepth(payload) => self.write(Persisted::Depth(payload.depth)).await,
+            Request::SetPanId(payload) => self.write(Persisted::PanId(payload.pan_id)).await,
+            Request::SetExtendedPanId(payload) => {
+                self.write(Persisted::ExtendedPanId(payload.extended_pan_id))
+                    .await
+            }
+            Request::SetNwkAddress(payload) => {
+                self.write(Persisted::NwkAddress(payload.nwk_address)).await
+            }
+            Request::SetIeeeAddress(payload) => {
+                self.write(Persisted::IeeeAddress(payload.ieee_address))
+                    .await
+            }
+            Request::SetNetworkKey(payload) => {
+                self.write(Persisted::NetworkKey {
+                    key: payload.key,
+                    seq: payload.seq,
+                })
+                .await
+            }
+            Request::SetTcLinkKey(payload) => self.write(Persisted::TcLinkKey(payload.key)).await,
+            Request::SetTclkSeed(payload) => {
+                self.write(Persisted::TclkSeed(bridge::tclk_seed(
+                    payload.seed,
+                    payload.flavor,
+                )))
+                .await
+            }
+            Request::SetNwkFrameCounter(payload) => {
+                self.write(Persisted::NwkFrameCounter(payload.frame_counter))
+                    .await
+            }
+            Request::SetApsFrameCounter(payload) => {
+                self.write(Persisted::ApsFrameCounter(payload.frame_counter))
+                    .await
+            }
             Request::LoadKeyTable(payload) => {
                 self.write_state(bridge::key_table_state(payload)).await
             }
@@ -542,14 +583,37 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         self.write_state(bridge::configure_state(&request)).await
     }
 
+    /// Stop any network without telling the neighbors, and erase the NVRAM. This
+    /// session's capture stops.
+    async fn handle_factory_reset(
+        &self,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
+        *capture_change = Some(CaptureChange::Stop);
+
+        if let Err(e) = self.ziggurat().forget().await {
+            tracing::warn!("Failed to clear the frame-pending table: {e}");
+            return Err(Status::RadioError.into());
+        }
+
+        Ok(Response::Empty)
+    }
+
     /// Store a network's state in the NVRAM, for `start_network`.
     async fn write_state(&self, state: Vec<Persisted>) -> Result<Response, Error> {
         for persisted in state {
-            self.ziggurat()
-                .write(persisted)
-                .await
-                .map_err(|Busy| Status::AlreadyStarted)?;
+            self.write(persisted).await?;
         }
+
+        Ok(Response::Empty)
+    }
+
+    /// Store one piece of a network's state in the NVRAM, for `start_network`.
+    async fn write(&self, persisted: Persisted) -> Result<Response, Error> {
+        self.ziggurat()
+            .write(persisted)
+            .await
+            .map_err(|Busy| Status::AlreadyStarted)?;
 
         Ok(Response::Empty)
     }
