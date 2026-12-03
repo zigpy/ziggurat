@@ -214,29 +214,30 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         self.stop_stack().await
     }
 
-    /// Leave any network: tell the neighbors, then forget it as [`forget`](Self::forget)
-    /// does.
+    /// Leave any network: tell the neighbors, then stop it and erase the NVRAM as
+    /// [`factory_reset`](Self::factory_reset) does.
     pub async fn leave(&self) -> Result<(), RadioError> {
         let _lifecycle = self.lifecycle.lock().await;
         if let Some(stack) = self.stack()
             && let Err(e) = stack.announce_leave().await
         {
-            // The network is forgotten all the same: the neighbors age us out
+            // The network is erased all the same: the neighbors age us out
             tracing::warn!("Failed to announce the leave: {e}");
         }
 
-        self.forget_network().await
+        self.stop_and_erase().await
     }
 
-    /// Stop any network without telling the neighbors, and remove its state from the
-    /// NVRAM, so that no later `start` finds it.
-    pub async fn forget(&self) -> Result<(), RadioError> {
+    /// Stop any network without telling the neighbors, and erase the NVRAM, so that no
+    /// later `start` finds the network.
+    pub async fn factory_reset(&self) -> Result<(), RadioError> {
         let _lifecycle = self.lifecycle.lock().await;
-        self.forget_network().await
+        self.stop_and_erase().await
     }
 
-    /// [`forget`](Self::forget), with the lifecycle lock held by the caller.
-    async fn forget_network(&self) -> Result<(), RadioError> {
+    /// [`factory_reset`](Self::factory_reset), with the lifecycle lock held by the
+    /// caller.
+    async fn stop_and_erase(&self) -> Result<(), RadioError> {
         let stopped = self.stop_stack().await;
 
         let mut nvram = self.take_nvram();

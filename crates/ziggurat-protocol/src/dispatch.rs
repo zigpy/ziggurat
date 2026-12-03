@@ -549,7 +549,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         Ok(Response::Empty)
     }
 
-    /// Leave the network: tell the neighbors, stop it, and forget it. This session's
+    /// Leave the network: tell the neighbors, stop it, and erase the NVRAM. This session's
     /// capture stops.
     async fn handle_leave(
         &self,
@@ -585,7 +585,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
     ) -> Result<Response, Error> {
         *capture_change = Some(CaptureChange::Stop);
 
-        if let Err(e) = self.ziggurat().forget().await {
+        if let Err(e) = self.ziggurat().factory_reset().await {
             tracing::warn!("Failed to clear the frame-pending table: {e}");
             return Err(Status::RadioError.into());
         }
