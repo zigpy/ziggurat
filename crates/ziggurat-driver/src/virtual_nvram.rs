@@ -35,11 +35,14 @@ impl Nvram for VirtualNvram {
         }
     }
 
-    async fn write(&mut self, _key: PersistedKey, persisted: Option<Persisted>) {
+    async fn write(&mut self, persisted: Persisted) {
         match &mut self.staged {
-            Some(staged) => staged.extend(persisted),
+            Some(staged) => {
+                staged.retain(|staged| staged.key() != persisted.key());
+                staged.push(persisted);
+            }
             None => {
-                if let Some(notification) = write_notification(persisted.as_ref()) {
+                if let Some(notification) = write_notification(&persisted) {
                     self.notifier.notify(notification);
                 }
             }
@@ -106,30 +109,26 @@ fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
 }
 
 /// What to tell the clients once the current value of a non-critical key is written.
-fn write_notification(persisted: Option<&Persisted>) -> Option<ZigbeeNotification> {
+fn write_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
     match persisted {
-        Some(Persisted::SourceRoute {
+        Persisted::SourceRoute {
             destination,
             relays,
-        }) => Some(ZigbeeNotification::RouteRecord {
+        } => Some(ZigbeeNotification::RouteRecord {
             destination: *destination,
             relays: relays.clone(),
         }),
-        // A removed source route is not sent to the client
-        None
-        | Some(
-            Persisted::Network(_)
-            | Persisted::Channel(_)
-            | Persisted::UpdateId(_)
-            | Persisted::TxPower(_)
-            | Persisted::NetworkManager(_)
-            | Persisted::ChannelMask(_)
-            | Persisted::NwkFrameCounter(_)
-            | Persisted::ApsFrameCounter(_)
-            | Persisted::LinkKey { .. }
-            | Persisted::Child { .. }
-            | Persisted::Address { .. }
-            | Persisted::Route { .. },
-        ) => None,
+        Persisted::Network(_)
+        | Persisted::Channel(_)
+        | Persisted::UpdateId(_)
+        | Persisted::TxPower(_)
+        | Persisted::NetworkManager(_)
+        | Persisted::ChannelMask(_)
+        | Persisted::NwkFrameCounter(_)
+        | Persisted::ApsFrameCounter(_)
+        | Persisted::LinkKey { .. }
+        | Persisted::Child { .. }
+        | Persisted::Address { .. }
+        | Persisted::Route { .. } => None,
     }
 }
