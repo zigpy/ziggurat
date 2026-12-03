@@ -30,6 +30,9 @@ pub enum Persisted {
     /// The radio's transmit power in dBm. It shapes the network's links, so it moves
     /// with the network. Without it the radio keeps its own default.
     TxPower(i8),
+    /// Whether the node is a concentrator: it advertises many-to-one routes, and
+    /// source-routes its frames.
+    Concentrator(bool),
     /// `nwkManagerAddr`
     NetworkManager(Nwk),
     /// `apsChannelMaskList`
@@ -73,6 +76,7 @@ impl Persisted {
             Self::Channel(_) => PersistedKey::Channel,
             Self::UpdateId(_) => PersistedKey::UpdateId,
             Self::TxPower(_) => PersistedKey::TxPower,
+            Self::Concentrator(_) => PersistedKey::Concentrator,
             Self::NetworkManager(_) => PersistedKey::NetworkManager,
             Self::ChannelMask(_) => PersistedKey::ChannelMask,
             Self::NwkFrameCounter(_) => PersistedKey::NwkFrameCounter,
@@ -126,6 +130,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 Persisted::Channel(_)
                 | Persisted::UpdateId(_)
                 | Persisted::TxPower(_)
+                | Persisted::Concentrator(_)
                 | Persisted::NetworkManager(_)
                 | Persisted::ChannelMask(_)
                 | Persisted::NwkFrameCounter(_)
@@ -165,6 +170,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             Persisted::Channel(channel) => core.nib.channel = channel,
             Persisted::UpdateId(update_id) => core.nib.update_id = update_id,
             Persisted::TxPower(dbm) => core.tx_power = Some(dbm),
+            Persisted::Concentrator(enabled) => core.nib.is_concentrator = enabled,
             Persisted::NetworkManager(manager) => core.nib.manager_address = manager,
             Persisted::ChannelMask(channel_mask) => core.aib.channel_mask = channel_mask,
             Persisted::NwkFrameCounter(counter) => {

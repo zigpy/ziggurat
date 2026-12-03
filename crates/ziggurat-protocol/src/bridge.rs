@@ -34,6 +34,7 @@ pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
         Persisted::Channel(state.channel),
         Persisted::UpdateId(state.nwk_update_id),
         Persisted::TxPower(state.tx_power),
+        Persisted::Concentrator(payload.source_routing),
         Persisted::NwkFrameCounter(state.network_key_tx_counter),
         Persisted::ApsFrameCounter(state.aps_frame_counter),
         Persisted::Network(NetworkParams {

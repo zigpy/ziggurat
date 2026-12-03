@@ -111,7 +111,6 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     }
 
     /// Build a stack from what the NVRAM holds, hand it the NVRAM, and start its network.
-    /// A new stack is not a concentrator.
     pub async fn start(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
         let _lifecycle = self.lifecycle.lock().await;
         if self.stack().is_some() {

@@ -105,7 +105,6 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Server<P, R, N
             capture_change: Mutex::new(None),
             capture_changed: Notify::new(),
             client_gone: Notify::new(),
-            concentrator: Mutex::new(false),
         };
         // Subscribed before the hello, so no network event falls between the two
         let notifications = self.ziggurat.notifications();
@@ -167,8 +166,6 @@ struct Session<'a, P: RadioPhy, R: Runtime, N: Nvram> {
     capture_changed: Notify,
     /// A write failed: take no more requests.
     client_gone: Notify,
-    /// The concentrator setting of the last `configure`, for the network it starts.
-    concentrator: Mutex<bool>,
 }
 
 impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P, R, N> {
@@ -541,7 +538,6 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
             tracing::warn!("Failed to clear the frame-pending table: {e}");
             return Err(Status::RadioError.into());
         }
-        *self.concentrator.lock() = request.source_routing;
 
         self.write_state(bridge::configure_state(&request)).await
     }
@@ -560,10 +556,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
 
     async fn handle_start_network(&self) -> Result<Response, Error> {
         match self.ziggurat().start().await {
-            Ok(stack) => {
-                stack.set_concentrator(*self.concentrator.lock());
-                Ok(Response::Empty)
-            }
+            Ok(_) => Ok(Response::Empty),
             Err(StartError::NoNetwork) => Err(Status::NotConfigured.into()),
             Err(StartError::AlreadyStarted) => Err(Status::AlreadyStarted.into()),
             Err(StartError::Stack(e)) => {

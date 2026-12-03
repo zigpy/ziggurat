@@ -49,6 +49,7 @@ pub enum PersistedKey {
     Channel,
     UpdateId,
     TxPower,
+    Concentrator,
     NetworkManager,
     ChannelMask,
     NwkFrameCounter,
@@ -320,6 +321,7 @@ fn row_value(core: &ZigbeeCore, key: PersistedKey) -> Option<Persisted> {
         | PersistedKey::Channel
         | PersistedKey::UpdateId
         | PersistedKey::TxPower
+        | PersistedKey::Concentrator
         | PersistedKey::NetworkManager
         | PersistedKey::ChannelMask
         | PersistedKey::NwkFrameCounter
