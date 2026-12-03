@@ -11,6 +11,7 @@ use core::task::{Poll, Waker};
 use thiserror::Error;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
+use ziggurat_zigbee::aps::security::KeyAttributes;
 use ziggurat_zigbee::flat_map::FlatMap;
 use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::routing;
@@ -277,8 +278,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 fn row_value(core: &ZigbeeCore, key: PersistedKey) -> Option<Persisted> {
     match key {
         PersistedKey::LinkKey(ieee) => {
+            // Only a key the device proved it holds is stored
             let aps = &core.aib.aps_security;
-            let (_, entry) = aps.device_keys().find(|(partner, _)| *partner == ieee)?;
+            let (_, entry) = aps.device_keys().find(|(partner, entry)| {
+                *partner == ieee && entry.attributes == KeyAttributes::Verified
+            })?;
             Some(Persisted::LinkKey {
                 ieee,
                 key: entry.key.clone(),

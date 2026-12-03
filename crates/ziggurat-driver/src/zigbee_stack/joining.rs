@@ -410,19 +410,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core().aib.aps_security.set_provisional_key(ieee, key);
     }
 
-    /// Reset a joining device's link key state. The provisional key kept in effect,
-    /// if any, is persisted so the device survives a stack restart.
+    /// Reset a joining device's link key state. A provisional key kept in effect is
+    /// not stored: it is stored once the device verifies it.
     fn begin_join(&self, ieee: Eui64) {
         let provisional_key = self.core().aib.aps_security.begin_join(ieee);
 
-        if let Some(key) = provisional_key {
+        if provisional_key.is_some() {
             tracing::info!("Device {ieee:?} is joining with its provisional link key");
-
-            self.persist(Persisted::LinkKey {
-                ieee,
-                key,
-                rx_counter: 0,
-            });
         }
     }
 
