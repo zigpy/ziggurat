@@ -1413,8 +1413,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Set the transmit power in dBm. The radio is given it again whenever it is
     /// programmed.
     pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        self.radio.set_tx_power(dbm).await?;
         self.core().mac.tx_power = Some(dbm);
-        self.radio.set_tx_power(dbm).await
+        Ok(())
     }
 
     /// Watches for radio resets (announced or synthesized from persistent command
