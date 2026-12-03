@@ -217,8 +217,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Spawn the task that hands queued state to `nvram`. `shutdown` stops it last, once
-    /// everything queued is stored.
-    pub fn spawn_nvram(&self, mut nvram: impl Nvram + 'static) {
+    /// everything queued is stored, and the NVRAM goes to `give_back` before `shutdown`
+    /// returns.
+    pub fn spawn_nvram<N: Nvram + 'static>(
+        &self,
+        mut nvram: N,
+        give_back: impl FnOnce(N) + Send + 'static,
+    ) {
         self.outbox.state.lock().running = true;
 
         let arc_self = self
@@ -227,6 +232,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .expect("Unable to upgrade self reference");
         self.spawner.spawn(Box::pin(async move {
             arc_self.run_nvram(&mut nvram).await;
+            give_back(nvram);
+            arc_self.outbox.stopped.notify_one();
         }));
     }
 
@@ -252,10 +259,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     }
                 }
                 Work::Wait => self.outbox.wake.notified().await,
-                Work::Stop => {
-                    self.outbox.stopped.notify_one();
-                    return;
-                }
+                Work::Stop => return,
             }
         }
     }
