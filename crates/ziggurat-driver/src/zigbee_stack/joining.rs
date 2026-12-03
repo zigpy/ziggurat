@@ -366,7 +366,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         short_address: Nwk,
         association_status: Ieee802154AssociationStatus,
     ) -> Ieee802154Frame<Payload> {
-        let pan_id = self.core().mac.pan_id;
+        let pan_id = self.core().nib.pan_id;
         // Replaced when the frame is sent
         let sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
 

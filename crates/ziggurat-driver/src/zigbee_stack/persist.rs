@@ -119,10 +119,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             // The stack was built from the identity, which does not change at run time
             Persisted::Network(_) => {}
             Persisted::Channel { channel, update_id } => {
-                core.mac.channel = channel;
+                core.nib.channel = channel;
                 core.nib.update_id = update_id;
             }
-            Persisted::TxPower(dbm) => core.mac.tx_power = Some(dbm),
+            Persisted::TxPower(dbm) => core.tx_power = Some(dbm),
             Persisted::NetworkManager {
                 manager,
                 channel_mask,

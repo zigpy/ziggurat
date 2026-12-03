@@ -87,9 +87,9 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
 
     NetworkInfoPayload {
         state: NetworkState {
-            channel: core.mac.channel,
+            channel: core.nib.channel,
             nwk_update_id: core.nib.update_id,
-            pan_id: core.mac.pan_id,
+            pan_id: core.nib.pan_id,
             extended_pan_id: stack_state.extended_pan_id,
             nwk_address: stack_state.network_address,
             ieee_address: stack_state.ieee_address,
@@ -100,7 +100,7 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
             has_tclk_seed,
             tclk_seed,
             tclk_flavor,
-            tx_power: core.mac.tx_power.unwrap_or(0),
+            tx_power: core.tx_power.unwrap_or(0),
             aps_frame_counter: aps_security.outgoing_frame_counter(),
         },
         key_count: aps_security.device_key_count() as u16,

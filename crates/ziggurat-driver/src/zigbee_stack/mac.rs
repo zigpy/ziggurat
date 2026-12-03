@@ -43,7 +43,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) {
         // Not every radio filters by address. Without this check, a data poll sent to a
         // parent in another PAN looks like a poll from an unknown child of ours.
-        let pan_id = self.core().mac.pan_id;
+        let pan_id = self.core().nib.pan_id;
 
         match command_frame.header.dest_pan_id {
             Some(dest_pan_id) if dest_pan_id == pan_id || dest_pan_id == PanId(0xFFFF) => {}
@@ -115,7 +115,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let (pan_id, update_id) = {
             let core = self.core();
-            (core.mac.pan_id, core.nib.update_id)
+            (core.nib.pan_id, core.nib.update_id)
         };
         // Replaced when the frame is sent
         let ieee802154_sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
@@ -263,7 +263,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return None;
         }
 
-        let pan_id = self.core().mac.pan_id;
+        let pan_id = self.core().nib.pan_id;
 
         // A GPDF carries a stub NWK header instead (GP A.1.4.1), for the client to process
         if GpNwkFrameControl::read_abstract_bits(&mut BitReader::from(data_frame.payload))
@@ -573,7 +573,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return Ok(());
         }
 
-        let channel = self.core().mac.channel;
+        let channel = self.core().nib.channel;
         let result = self
             .radio
             .transmit(TxFrame {
