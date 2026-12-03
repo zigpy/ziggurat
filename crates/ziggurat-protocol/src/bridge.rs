@@ -12,8 +12,8 @@ use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::zigbee_stack::aps_security::TclkFlavor;
 use ziggurat_driver::zigbee_stack::{
     ApsAck, DeliveryError, DeviceLeaveReason, EnqueueError, GpdId, GpdfTarget, HostRoute,
-    NetworkBeacon, NetworkParams, NwkDeviceType, Persisted, RouteDirective, SendHandle, TclkSeed,
-    TxPriority, ZigbeeNotification, ZigbeeStack,
+    NetworkBeacon, NwkDeviceType, Persisted, RouteDirective, SendHandle, TclkSeed, TxPriority,
+    ZigbeeNotification, ZigbeeStack,
 };
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_phy::RadioPhy;
@@ -26,39 +26,42 @@ use crate::send_tracker::{ConfirmKind, SendTracker};
 
 use crate::wire::*;
 
-/// The persisted state a `configure` payload carries, `Network` last: an NVRAM that
-/// finds `Network` finds the rest of the network's state too.
+/// The persisted state a `configure` payload carries.
 pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
     let state = &payload.state;
-    vec![
+    let mut entries = vec![
+        Persisted::Role(match payload.role {
+            NodeRole::Router => NwkDeviceType::Router,
+            NodeRole::Coordinator => NwkDeviceType::Coordinator,
+        }),
+        Persisted::Depth(payload.depth),
+        Persisted::PanId(state.pan_id),
+        Persisted::ExtendedPanId(state.extended_pan_id),
+        Persisted::NwkAddress(state.nwk_address),
+        Persisted::IeeeAddress(state.ieee_address),
+        Persisted::NetworkKey {
+            key: state.network_key.clone(),
+            seq: state.network_key_seq,
+        },
+        Persisted::TcLinkKey(state.tc_link_key.clone()),
         Persisted::Channel(state.channel),
         Persisted::UpdateId(state.nwk_update_id),
         Persisted::TxPower(state.tx_power),
         Persisted::Concentrator(payload.source_routing),
         Persisted::NwkFrameCounter(state.network_key_tx_counter),
         Persisted::ApsFrameCounter(state.aps_frame_counter),
-        Persisted::Network(NetworkParams {
-            role: match payload.role {
-                NodeRole::Router => NwkDeviceType::Router,
-                NodeRole::Coordinator => NwkDeviceType::Coordinator,
+    ];
+    if state.has_tclk_seed {
+        entries.push(Persisted::TclkSeed(TclkSeed {
+            seed: state.tclk_seed.clone(),
+            flavor: match state.tclk_flavor {
+                TclkFlavorId::Ezsp => TclkFlavor::Ezsp,
+                TclkFlavorId::ZStack => TclkFlavor::ZStack,
             },
-            pan_id: state.pan_id,
-            extended_pan_id: state.extended_pan_id,
-            network_address: state.nwk_address,
-            ieee_address: state.ieee_address,
-            network_key: state.network_key.clone(),
-            network_key_seq_number: state.network_key_seq,
-            tc_link_key: state.tc_link_key.clone(),
-            tclk_seed: state.has_tclk_seed.then(|| TclkSeed {
-                seed: state.tclk_seed.clone(),
-                flavor: match state.tclk_flavor {
-                    TclkFlavorId::Ezsp => TclkFlavor::Ezsp,
-                    TclkFlavorId::ZStack => TclkFlavor::ZStack,
-                },
-            }),
-            depth: payload.depth,
-        }),
-    ]
+        }));
+    }
+
+    entries
 }
 
 pub fn network_info_payload<P: RadioPhy, R: Runtime>(

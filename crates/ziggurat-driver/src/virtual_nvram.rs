@@ -26,7 +26,10 @@ impl VirtualNvram {
 impl Nvram for VirtualNvram {
     async fn commit(&mut self, persisted: Persisted) {
         match &mut self.staged {
-            Some(staged) => staged.push(persisted),
+            Some(staged) => {
+                staged.retain(|staged| staged.key() != persisted.key());
+                staged.push(persisted);
+            }
             None => {
                 if let Some(notification) = commit_notification(&persisted) {
                     self.notifier.notify(notification);
@@ -97,7 +100,15 @@ fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
         // The client cannot restore these: the identity does not change at run time,
         // and a coordinator is its own network manager after a restart. The client sets
         // the transmit power and the concentrator itself.
-        Persisted::Network(_)
+        Persisted::Role(_)
+        | Persisted::Depth(_)
+        | Persisted::PanId(_)
+        | Persisted::ExtendedPanId(_)
+        | Persisted::NwkAddress(_)
+        | Persisted::IeeeAddress(_)
+        | Persisted::NetworkKey { .. }
+        | Persisted::TcLinkKey(_)
+        | Persisted::TclkSeed(_)
         | Persisted::TxPower(_)
         | Persisted::Concentrator(_)
         | Persisted::NetworkManager(_)
@@ -119,7 +130,15 @@ fn write_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
             destination: *destination,
             relays: relays.clone(),
         }),
-        Persisted::Network(_)
+        Persisted::Role(_)
+        | Persisted::Depth(_)
+        | Persisted::PanId(_)
+        | Persisted::ExtendedPanId(_)
+        | Persisted::NwkAddress(_)
+        | Persisted::IeeeAddress(_)
+        | Persisted::NetworkKey { .. }
+        | Persisted::TcLinkKey(_)
+        | Persisted::TclkSeed(_)
         | Persisted::Channel(_)
         | Persisted::UpdateId(_)
         | Persisted::TxPower(_)

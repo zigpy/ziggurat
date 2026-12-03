@@ -4,23 +4,58 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 use core::time::Duration;
-use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
+use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::neighbors::{ChildDescriptor, Relationship};
 use ziggurat_zigbee::zcl::application::Application;
 
-use super::{NetworkParams, PersistHandle, PersistedKey, ShutDown, Tunables, ZigbeeStack};
+use super::{
+    NetworkParams, PersistHandle, PersistedKey, ShutDown, TclkSeed, Tunables, ZigbeeStack,
+};
 
 /// The keepalive timeout of an end device child restored without one. It re-negotiates
 /// its real timeout at its next keepalive; until then it ages out after a conservative
 /// day.
 const RESTORED_CHILD_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The entries a stack needs to run. Only the TCLK seed is optional.
+const NETWORK_KEYS: [PersistedKey; 14] = [
+    PersistedKey::Role,
+    PersistedKey::Depth,
+    PersistedKey::PanId,
+    PersistedKey::ExtendedPanId,
+    PersistedKey::NwkAddress,
+    PersistedKey::IeeeAddress,
+    PersistedKey::NetworkKey,
+    PersistedKey::TcLinkKey,
+    PersistedKey::Channel,
+    PersistedKey::UpdateId,
+    PersistedKey::TxPower,
+    PersistedKey::Concentrator,
+    PersistedKey::NwkFrameCounter,
+    PersistedKey::ApsFrameCounter,
+];
+
 /// A piece of state that outlives a restart.
 #[derive(Debug)]
 pub enum Persisted {
-    Network(NetworkParams),
+    Role(NwkDeviceType),
+    /// A router's tree depth, see [`NetworkParams::depth`]
+    Depth(u8),
+    PanId(PanId),
+    ExtendedPanId(Eui64),
+    NwkAddress(Nwk),
+    IeeeAddress(Eui64),
+    NetworkKey {
+        key: Key,
+        seq: u8,
+    },
+    /// The trust center link key
+    TcLinkKey(Key),
+    /// The TCLK seed of the stack the network was taken over from. Without it, unique
+    /// link keys are generated randomly.
+    TclkSeed(TclkSeed),
     /// `nwkLogicalChannel`
     Channel(u8),
     /// `nwkUpdateId`. A change of the network settings stores it after the settings it
@@ -28,7 +63,7 @@ pub enum Persisted {
     /// adopts the network's newer one.
     UpdateId(u8),
     /// The radio's transmit power in dBm. It shapes the network's links, so it moves
-    /// with the network. Without it the radio keeps its own default.
+    /// with the network.
     TxPower(i8),
     /// Whether the node is a concentrator: it advertises many-to-one routes, and
     /// source-routes its frames.
@@ -72,7 +107,15 @@ impl Persisted {
     /// Where this piece of state is stored.
     pub const fn key(&self) -> PersistedKey {
         match self {
-            Self::Network(_) => PersistedKey::Network,
+            Self::Role(_) => PersistedKey::Role,
+            Self::Depth(_) => PersistedKey::Depth,
+            Self::PanId(_) => PersistedKey::PanId,
+            Self::ExtendedPanId(_) => PersistedKey::ExtendedPanId,
+            Self::NwkAddress(_) => PersistedKey::NwkAddress,
+            Self::IeeeAddress(_) => PersistedKey::IeeeAddress,
+            Self::NetworkKey { .. } => PersistedKey::NetworkKey,
+            Self::TcLinkKey(_) => PersistedKey::TcLinkKey,
+            Self::TclkSeed(_) => PersistedKey::TclkSeed,
             Self::Channel(_) => PersistedKey::Channel,
             Self::UpdateId(_) => PersistedKey::UpdateId,
             Self::TxPower(_) => PersistedKey::TxPower,
@@ -89,21 +132,18 @@ impl Persisted {
         }
     }
 
-    /// Whether `entries` hold a network a stack can run: its identity and its channel.
+    /// Whether `entries` hold a network a stack can run: every entry it needs.
     pub fn hold_network(entries: &[Self]) -> bool {
-        entries
+        NETWORK_KEYS
             .iter()
-            .any(|entry| matches!(entry, Self::Network(_)))
-            && entries
-                .iter()
-                .any(|entry| matches!(entry, Self::Channel(_)))
+            .all(|key| entries.iter().any(|entry| entry.key() == *key))
     }
 }
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
-    /// Build the stack from its `Network` entry and restore every other entry, or
-    /// `None` if the entries hold no network (see [`Persisted::hold_network`]). More
-    /// than one `Network` entry panics.
+    /// Build the stack from the network's identity and restore every other entry, or
+    /// `None` if the entries hold no network (see [`Persisted::hold_network`]). Of two
+    /// entries with the same key, the later one counts.
     pub fn restored(
         radio: Arc<P>,
         persisted: Vec<Persisted>,
@@ -116,17 +156,28 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return None;
         }
 
-        let mut network = None;
+        let mut role = None;
+        let mut depth = None;
+        let mut pan_id = None;
+        let mut extended_pan_id = None;
+        let mut network_address = None;
+        let mut ieee_address = None;
+        let mut network_key = None;
+        let mut tc_link_key = None;
+        let mut tclk_seed = None;
         let mut rest = Vec::with_capacity(persisted.len());
 
         for entry in persisted {
             match entry {
-                Persisted::Network(params) => {
-                    assert!(
-                        network.replace(params).is_none(),
-                        "More than one persisted network"
-                    );
-                }
+                Persisted::Role(value) => role = Some(value),
+                Persisted::Depth(value) => depth = Some(value),
+                Persisted::PanId(value) => pan_id = Some(value),
+                Persisted::ExtendedPanId(value) => extended_pan_id = Some(value),
+                Persisted::NwkAddress(value) => network_address = Some(value),
+                Persisted::IeeeAddress(value) => ieee_address = Some(value),
+                Persisted::NetworkKey { key, seq } => network_key = Some((key, seq)),
+                Persisted::TcLinkKey(value) => tc_link_key = Some(value),
+                Persisted::TclkSeed(value) => tclk_seed = Some(value),
                 Persisted::Channel(_)
                 | Persisted::UpdateId(_)
                 | Persisted::TxPower(_)
@@ -143,9 +194,23 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
         }
 
+        let (network_key, network_key_seq_number) = network_key?;
+        let network = NetworkParams {
+            role: role?,
+            pan_id: pan_id?,
+            extended_pan_id: extended_pan_id?,
+            network_address: network_address?,
+            ieee_address: ieee_address?,
+            network_key,
+            network_key_seq_number,
+            tc_link_key: tc_link_key?,
+            tclk_seed,
+            depth: depth?,
+        };
+
         let stack = Self::new(
             radio,
-            network.expect("checked above"),
+            network,
             application,
             tunables,
             spawner,
@@ -166,7 +231,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         match persisted {
             // The stack was built from the identity, which does not change at run time
-            Persisted::Network(_) => {}
+            Persisted::Role(_)
+            | Persisted::Depth(_)
+            | Persisted::PanId(_)
+            | Persisted::ExtendedPanId(_)
+            | Persisted::NwkAddress(_)
+            | Persisted::IeeeAddress(_)
+            | Persisted::NetworkKey { .. }
+            | Persisted::TcLinkKey(_)
+            | Persisted::TclkSeed(_) => {}
             Persisted::Channel(channel) => core.nib.channel = channel,
             Persisted::UpdateId(update_id) => core.nib.update_id = update_id,
             Persisted::TxPower(dbm) => core.tx_power = Some(dbm),

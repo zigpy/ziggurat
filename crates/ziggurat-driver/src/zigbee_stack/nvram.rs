@@ -21,8 +21,9 @@ use crate::sync::{Mutex, Notify};
 use super::{Persisted, ZigbeeCore, ZigbeeStack};
 
 /// Non-volatile storage of persisted state.
-// A new network is stored into an erased NVRAM with `Network` last, so a `load` that
-// finds `Network` finds the rest of that network's state too.
+// A new network is stored into an erased NVRAM. A `load` that lacks an entry the network
+// needs (see `Persisted::hold_network`) builds no stack, so a network whose storing was
+// cut off never runs.
 pub trait Nvram: Send {
     /// Make the state durable before returning. The caller holds off the action that
     /// depends on it until then.
@@ -45,7 +46,15 @@ pub trait Nvram: Send {
 /// Which piece of state: a single value, or a table row with the identity of the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistedKey {
-    Network,
+    Role,
+    Depth,
+    PanId,
+    ExtendedPanId,
+    NwkAddress,
+    IeeeAddress,
+    NetworkKey,
+    TcLinkKey,
+    TclkSeed,
     Channel,
     UpdateId,
     TxPower,
@@ -317,7 +326,15 @@ fn row_value(core: &ZigbeeCore, key: PersistedKey) -> Option<Persisted> {
             })
         }
         // Single values are committed with their value, never marked dirty
-        PersistedKey::Network
+        PersistedKey::Role
+        | PersistedKey::Depth
+        | PersistedKey::PanId
+        | PersistedKey::ExtendedPanId
+        | PersistedKey::NwkAddress
+        | PersistedKey::IeeeAddress
+        | PersistedKey::NetworkKey
+        | PersistedKey::TcLinkKey
+        | PersistedKey::TclkSeed
         | PersistedKey::Channel
         | PersistedKey::UpdateId
         | PersistedKey::TxPower

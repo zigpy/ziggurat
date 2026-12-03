@@ -261,8 +261,8 @@ pub struct NwkCapabilityInformation {
 
 /// The network's identity and keys, in contrast to the spec-defaulted [`Tunables`].
 ///
-/// The stack is built from them, and [`Persisted::Network`] stores them. The channel,
-/// the network manager, and the outgoing frame counters are restored on their own.
+/// The stack is built from them. Each is stored as its own [`Persisted`] entry, as are
+/// the channel, the network manager and the outgoing frame counters.
 #[derive(Debug)]
 pub struct NetworkParams {
     pub role: NwkDeviceType,
