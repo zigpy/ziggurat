@@ -28,6 +28,9 @@ use reconnect::{Outage, ReconnectPolicy};
 
 type Phy = SpinelPhy<TokioRuntime>;
 
+/// How long to wait before asking a starting RCP again.
+const STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 type HostServer = Server<Phy, TokioRuntime>;
 
 async fn listen(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
@@ -425,12 +428,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The process owns the RCP link for its lifetime: a reconfigured stack is
         // replaced, the link is reopened only after it was lost
         let transport = open_transport(&serial).await?;
+        let ready_deadline = tokio::time::Instant::now() + serial.reconnect_timeout;
         let phy = Arc::new(Phy::new());
         phy.set_close_when_unresponsive(serial.reconnect_on_unresponsive);
         tokio::spawn(run_link(phy.clone(), serial, transport));
 
-        // Serve no client before the RCP answers
-        phy.hw_eui64().await?;
+        // Serve no client before the RCP answers. A reset the RCP announces cancels the
+        // query, and a lost link is reopened, so it is asked again until the reconnect
+        // timeout runs out
+        while let Err(e) = phy.hw_eui64().await {
+            if tokio::time::Instant::now() >= ready_deadline {
+                return Err(e.into());
+            }
+            tracing::warn!("The RCP did not answer ({e}), asking again");
+            tokio::time::sleep(STARTUP_RETRY_INTERVAL).await;
+        }
 
         // The client answers ZCL for the coordinator: the stack serves no endpoints
         let ziggurat = Arc::new(Ziggurat::new(
