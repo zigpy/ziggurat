@@ -1,5 +1,6 @@
-//! The node: one per radio, it outlives clients and stacks. It turns a network's state
-//! into a running stack and back, and runs the radio operations that need no network.
+//! [`Ziggurat`]: one per radio, it outlives clients and stacks. It turns a network's
+//! state into a running stack and back, and runs the radio operations that need no
+//! network.
 
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
@@ -15,20 +16,18 @@ use crate::runtime::Runtime;
 use crate::sync::{AsyncMutex, Mutex, Notify};
 use crate::zigbee_stack::{NetworkConfig, StackError, Tunables, ZigbeeNotification, ZigbeeStack};
 
-pub type Stack<P, R> = Arc<ZigbeeStack<P, R>>;
-
 /// How many network events a subscriber can fall behind before it loses the oldest.
 const SUBSCRIPTION_DEPTH: usize = 64;
 
-/// The node's network.
-pub enum NodeState<P: RadioPhy, R: Runtime> {
+/// The stack on the radio, if any.
+pub enum StackState<P: RadioPhy, R: Runtime> {
     Empty,
     /// Built but not started: the window for loading state into it.
-    Configured(Stack<P, R>),
-    Running(Stack<P, R>),
+    Configured(Arc<ZigbeeStack<P, R>>),
+    Running(Arc<ZigbeeStack<P, R>>),
 }
 
-impl<P: RadioPhy, R: Runtime> Clone for NodeState<P, R> {
+impl<P: RadioPhy, R: Runtime> Clone for StackState<P, R> {
     fn clone(&self) -> Self {
         match self {
             Self::Empty => Self::Empty,
@@ -48,7 +47,7 @@ pub enum StartError {
     Stack(#[from] StackError),
 }
 
-pub struct Node<P: RadioPhy, R: Runtime> {
+pub struct Ziggurat<P: RadioPhy, R: Runtime> {
     radio: Arc<P>,
     /// Each stack gets a clone.
     spawner: R::Spawner,
@@ -56,19 +55,19 @@ pub struct Node<P: RadioPhy, R: Runtime> {
     application: fn() -> Application,
     /// Orders lifecycle changes: each runs to its end before the next begins.
     lifecycle: AsyncMutex<()>,
-    state: Mutex<NodeState<P, R>>,
+    state: Mutex<StackState<P, R>>,
     /// Every stack's network events, for every subscriber.
     bus: Arc<Bus>,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Ziggurat<P, R> {
     pub fn new(radio: Arc<P>, spawner: R::Spawner, application: fn() -> Application) -> Self {
         Self {
             radio,
             spawner,
             application,
             lifecycle: AsyncMutex::new(()),
-            state: Mutex::new(NodeState::Empty),
+            state: Mutex::new(StackState::Empty),
             bus: Arc::new(Bus::default()),
         }
     }
@@ -78,12 +77,12 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
         self.bus.subscribe()
     }
 
-    pub fn state(&self) -> NodeState<P, R> {
+    pub fn state(&self) -> StackState<P, R> {
         self.state.lock().clone()
     }
 
     /// Replace any network with one built from `config`, configured but not started.
-    pub async fn configure(&self, config: NetworkConfig) -> Stack<P, R> {
+    pub async fn configure(&self, config: NetworkConfig) -> Arc<ZigbeeStack<P, R>> {
         let _lifecycle = self.lifecycle.lock().await;
         self.shut_down_stack().await;
 
@@ -94,18 +93,18 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
             Tunables::default(),
             self.spawner.clone(),
         );
-        *self.state.lock() = NodeState::Configured(stack.clone());
+        *self.state.lock() = StackState::Configured(stack.clone());
 
         stack
     }
 
     /// Start the configured network and its receive loop.
-    pub async fn start(&self) -> Result<Stack<P, R>, StartError> {
+    pub async fn start(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
         let _lifecycle = self.lifecycle.lock().await;
         let stack = match self.state() {
-            NodeState::Configured(stack) => stack,
-            NodeState::Empty => return Err(StartError::NotConfigured),
-            NodeState::Running(_) => return Err(StartError::AlreadyStarted),
+            StackState::Configured(stack) => stack,
+            StackState::Empty => return Err(StartError::NotConfigured),
+            StackState::Running(_) => return Err(StartError::AlreadyStarted),
         };
 
         stack.start_network().await?;
@@ -116,7 +115,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
             .map_err(StackError::from)?;
         let bus = self.bus.clone();
         stack.spawn_notifier(move |notification| bus.publish(notification));
-        *self.state.lock() = NodeState::Running(stack.clone());
+        *self.state.lock() = StackState::Running(stack.clone());
 
         Ok(stack)
     }
@@ -130,10 +129,10 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
     }
 
     async fn shut_down_stack(&self) {
-        let previous = core::mem::replace(&mut *self.state.lock(), NodeState::Empty);
+        let previous = core::mem::replace(&mut *self.state.lock(), StackState::Empty);
         match previous {
-            NodeState::Configured(stack) | NodeState::Running(stack) => stack.shutdown().await,
-            NodeState::Empty => {}
+            StackState::Configured(stack) | StackState::Running(stack) => stack.shutdown().await,
+            StackState::Empty => {}
         }
     }
 
@@ -183,7 +182,7 @@ const fn capture_config(channel: u8) -> RadioConfig {
     }
 }
 
-/// The node's subscribers to network events.
+/// The subscribers to network events.
 #[derive(Default)]
 struct Bus {
     subscribers: Mutex<Vec<Weak<Subscriber>>>,
@@ -226,7 +225,7 @@ struct SubscriberQueue {
 }
 
 impl Subscriber {
-    /// Queue an event, dropping the oldest one when the queue is full: the node never
+    /// Queue an event, dropping the oldest one when the queue is full: Ziggurat never
     /// waits for a subscriber.
     fn push(&self, notification: ZigbeeNotification) {
         let mut queue = self.queue.lock();
@@ -241,7 +240,7 @@ impl Subscriber {
     }
 }
 
-/// A stream of the node's network events. Dropping it unsubscribes.
+/// A stream of network events. Dropping it unsubscribes.
 pub struct Subscription(Arc<Subscriber>);
 
 impl Subscription {

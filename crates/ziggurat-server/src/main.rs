@@ -17,8 +17,8 @@ use tracing_subscriber::fmt::time::ChronoLocal;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
-use ziggurat_driver::node::Node;
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
+use ziggurat_driver::ziggurat::Ziggurat;
 use ziggurat_phy::RadioPhy;
 use ziggurat_phy_spinel::SpinelPhy;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
@@ -433,13 +433,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         phy.hw_eui64().await?;
 
         // The client answers ZCL for the coordinator: the stack serves no endpoints
-        let node = Arc::new(Node::new(
+        let ziggurat = Arc::new(Ziggurat::new(
             phy,
             TokioSpawner::default(),
             Application::default,
         ));
         // The host cannot reboot: a hard reset resets the RCP
-        let server = Arc::new(Server::new(node, "POSIX", None));
+        let server = Arc::new(Server::new(ziggurat, "POSIX", None));
 
         match args.api {
             ApiMode::Ws => listen(&args.listen, server).await?,

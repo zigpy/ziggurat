@@ -5,7 +5,7 @@
 //!
 //! [`wire`] is the pure codec (enums, headers, payload structs, frame builders);
 //! [`bridge`] maps those payloads to and from a live `ZigbeeStack`; [`dispatch`] serves
-//! each connection as a session on the shared node.
+//! each connection as a session on the shared `Ziggurat`.
 
 #![no_std]
 

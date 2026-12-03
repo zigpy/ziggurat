@@ -67,8 +67,8 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 
-use ziggurat_driver::node::Node;
 use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner};
+use ziggurat_driver::ziggurat::Ziggurat;
 use ziggurat_phy::TxResult;
 use ziggurat_phy_otlink::OtLinkPhy;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
@@ -315,12 +315,12 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     let phy = Arc::new(OtLinkPhy::new(&LINK_OPS));
 
     // The client answers ZCL for the coordinator: the stack serves no endpoints
-    let node = Arc::new(Node::<_, EmbassyRuntime>::new(
+    let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime>::new(
         phy,
         EmbassySpawner::new(spawner),
         Application::default,
     ));
-    let server = Server::new(node, PLATFORM_INFO, Some(reboot));
+    let server = Server::new(ziggurat, PLATFORM_INFO, Some(reboot));
 
     let mut reset_info = [0u8; 512];
     let len = unsafe {
