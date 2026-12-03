@@ -137,6 +137,16 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
         }
     }
 
+    /// The radio's factory-programmed EUI-64.
+    pub async fn hw_eui64(&self) -> Result<Eui64, RadioError> {
+        self.radio.hw_eui64().await
+    }
+
+    /// Reset the radio. A running stack reprograms it.
+    pub async fn reset_radio(&self) -> Result<(), RadioError> {
+        self.radio.reset().await
+    }
+
     /// The peak RSSI on `channel` over `duration`.
     pub async fn energy_scan(&self, channel: u8, duration: Duration) -> Result<i8, RadioError> {
         self.radio.energy_detect(channel, duration).await

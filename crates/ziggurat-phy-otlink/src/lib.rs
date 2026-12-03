@@ -55,6 +55,9 @@ pub trait LinkOps: Send + Sync {
 
     fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError>;
 
+    /// The radio's factory-programmed EUI-64.
+    fn hw_eui64(&self) -> Eui64;
+
     /// Replace the source-match (frame-pending) table.
     fn set_frame_pending_table(&self, short: &[Nwk], extended: &[Eui64]) -> Result<(), RadioError>;
 
@@ -245,6 +248,10 @@ impl RadioPhy for OtLinkPhy {
         self.ops.configure(config)?;
         state.config = Some(config.clone());
         Ok(())
+    }
+
+    async fn hw_eui64(&self) -> Result<Eui64, RadioError> {
+        Ok(self.ops.hw_eui64())
     }
 
     async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {

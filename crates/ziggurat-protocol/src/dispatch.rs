@@ -4,8 +4,7 @@
 //! events, send confirmations, captured packets and network events back to the client.
 //!
 //! A transport turns each connection into [`Requests`] and [`Frames`] and runs
-//! [`Server::serve`] on them. The board hooks (the hardware EUI-64, the version string,
-//! the hard reset) enter through [`Platform`].
+//! [`Server::serve`] on them.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -18,8 +17,7 @@ use ziggurat_driver::node::{Node, NodeState, Stack, StartError, Subscription};
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
 use ziggurat_driver::zigbee_stack::{SendHandle, ZigbeeStack};
-use ziggurat_ieee_802154::types::Eui64;
-use ziggurat_phy::{RadioError, RadioPhy, Receiver, RxFrame};
+use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
 
 use crate::bridge;
 use crate::outbound::Outbound;
@@ -32,28 +30,6 @@ use crate::wire::{
     RequestCommand, RequestId, ResetPayload, Response, ScanCountPayload, ScanRequestPayload,
     Status, PROTOCOL_VERSION,
 };
-
-/// What the board running the server provides: its runtime and its hooks.
-pub trait Platform: Send + Sync {
-    /// The runtime the node runs on.
-    type Runtime: Runtime<Spawner: Clone>;
-
-    /// The factory-programmed EUI-64, used as the coordinator IEEE address.
-    fn hw_eui64(&self) -> impl Future<Output = Eui64> + Send;
-
-    /// The platform field of the version string, e.g. `EFR32`.
-    fn platform_info(&self) -> &'static str;
-
-    /// The hard `reset` request, after it has done what a soft reset does. An MCU
-    /// reboots and never returns: the transport drops and the client reconnects. A host
-    /// resets the radio and returns; a running stack reprograms it.
-    fn hard_reset(&self) -> impl Future<Output = Result<(), RadioError>> + Send;
-
-    /// RX diagnostics: (total frames, frames dropped on a full queue) since boot.
-    fn rx_counters(&self) -> (usize, usize) {
-        (0, 0)
-    }
-}
 
 /// Where a session's requests come from, one frame each.
 pub trait Requests: Send {
@@ -72,18 +48,26 @@ pub trait Frames: Send {
 pub struct Closed;
 
 /// Serves any number of sessions on one node.
-pub struct Server<P: RadioPhy, N: Platform> {
-    node: Arc<Node<P, N::Runtime>>,
-    platform: N,
+pub struct Server<P: RadioPhy, R: Runtime> {
+    node: Arc<Node<P, R>>,
+    /// The platform field of the version string, e.g. `EFR32`.
+    platform_info: &'static str,
+    /// Reboots the board on a hard reset. Without one, a hard reset resets the radio.
+    reboot: Option<fn() -> !>,
     /// The previous reset's diagnostic, for the first session only.
     last_reset: Mutex<Option<Vec<u8>>>,
 }
 
-impl<P: RadioPhy, N: Platform> Server<P, N> {
-    pub const fn new(node: Arc<Node<P, N::Runtime>>, platform: N) -> Self {
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Server<P, R> {
+    pub const fn new(
+        node: Arc<Node<P, R>>,
+        platform_info: &'static str,
+        reboot: Option<fn() -> !>,
+    ) -> Self {
         Self {
             node,
-            platform,
+            platform_info,
+            reboot,
             last_reset: Mutex::new(None),
         }
     }
@@ -154,8 +138,8 @@ enum CaptureChange<C> {
 }
 
 /// What one connection owns, for as long as it is served.
-struct Session<'a, P: RadioPhy, N: Platform> {
-    server: &'a Server<P, N>,
+struct Session<'a, P: RadioPhy, R: Runtime> {
+    server: &'a Server<P, R>,
     /// Every frame bound for the client, in the order it is written.
     outbound: Outbound,
     /// The sends of this session, by its request IDs. Its wake says a send resolved.
@@ -165,8 +149,8 @@ struct Session<'a, P: RadioPhy, N: Platform> {
     capture_changed: Notify,
 }
 
-impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
-    fn node(&self) -> &Node<P, N::Runtime> {
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
+    fn node(&self) -> &Node<P, R> {
         &self.server.node
     }
 
@@ -304,11 +288,15 @@ impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
             Request::Reset(payload) => self.handle_reset(payload, capture_change).await,
             Request::GetFirmwareInfo => Ok(Response::FirmwareInfo(FirmwareInfoPayload {
                 protocol_version: PROTOCOL_VERSION,
-                version: version_string(self.server.platform.platform_info()).into_bytes(),
+                version: version_string(self.server.platform_info).into_bytes(),
             })),
-            Request::GetHwAddress => Ok(Response::HwAddress(HwAddressPayload {
-                ieee: self.server.platform.hw_eui64().await,
-            })),
+            Request::GetHwAddress => match self.node().hw_eui64().await {
+                Ok(ieee) => Ok(Response::HwAddress(HwAddressPayload { ieee })),
+                Err(e) => {
+                    tracing::warn!("Failed to read the hardware address: {e}");
+                    Err(Status::RadioError.into())
+                }
+            },
             Request::Shutdown => self.handle_shutdown().await,
             Request::Configure(payload) => self.handle_configure(payload).await,
             Request::LoadKeyTable(payload) => {
@@ -433,7 +421,7 @@ impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
     // -- guards ------------------------------------------------------------------------
 
     /// The stack, in any state after `configure`.
-    fn configured(&self) -> Result<Stack<P, N::Runtime>, Error> {
+    fn configured(&self) -> Result<Stack<P, R>, Error> {
         match self.node().state() {
             NodeState::Configured(stack) | NodeState::Running(stack) => Ok(stack),
             NodeState::Empty => Err(Status::NotConfigured.into()),
@@ -441,7 +429,7 @@ impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
     }
 
     /// The stack, if it is in the load window (configured but not started).
-    fn loadable(&self) -> Result<Stack<P, N::Runtime>, Error> {
+    fn loadable(&self) -> Result<Stack<P, R>, Error> {
         match self.node().state() {
             NodeState::Configured(stack) => Ok(stack),
             NodeState::Running(_) => Err(Status::AlreadyStarted.into()),
@@ -450,7 +438,7 @@ impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
     }
 
     /// The stack, if it is running.
-    fn running(&self) -> Result<Stack<P, N::Runtime>, Error> {
+    fn running(&self) -> Result<Stack<P, R>, Error> {
         match self.node().state() {
             NodeState::Running(stack) => Ok(stack),
             NodeState::Configured(_) => Err(Status::NotStarted.into()),
@@ -482,7 +470,8 @@ impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
 
     // -- handlers ----------------------------------------------------------------------
 
-    /// Soft reset stops this session's capture; a hard reset then resets the platform.
+    /// Soft reset stops this session's capture. A hard reset then reboots the board,
+    /// or resets the radio if the board cannot reboot.
     async fn handle_reset(
         &self,
         request: ResetPayload,
@@ -491,7 +480,10 @@ impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
         *capture_change = Some(CaptureChange::Stop);
 
         if request.hard {
-            if let Err(e) = self.server.platform.hard_reset().await {
+            if let Some(reboot) = self.server.reboot {
+                reboot();
+            }
+            if let Err(e) = self.node().reset_radio().await {
                 tracing::warn!("Hard reset failed: {e}");
                 return Err(Status::RadioError.into());
             }
@@ -549,7 +541,7 @@ impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
     async fn scan_table(
         &self,
         request_id: RequestId,
-        snapshot: impl FnOnce(&ZigbeeStack<P, N::Runtime>) -> Vec<Event> + Send,
+        snapshot: impl FnOnce(&ZigbeeStack<P, R>) -> Vec<Event> + Send,
     ) -> Result<Response, Error> {
         let stack = self.configured()?;
 

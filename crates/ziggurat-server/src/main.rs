@@ -19,39 +19,16 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use ziggurat_driver::node::Node;
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
-use ziggurat_driver::ziggurat_ieee_802154::types::Eui64;
-use ziggurat_phy::{RadioError, RadioPhy};
+use ziggurat_phy::RadioPhy;
 use ziggurat_phy_spinel::SpinelPhy;
-use ziggurat_protocol::dispatch::{Closed, Frames, Platform, Requests, Server};
+use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
 use ziggurat_zigbee::zcl::application::Application;
 
 use reconnect::{Outage, ReconnectPolicy};
 
 type Phy = SpinelPhy<TokioRuntime>;
 
-/// The host's platform hooks for the server.
-struct Host {
-    eui64: Eui64,
-    phy: Arc<Phy>,
-}
-
-impl Platform for Host {
-    type Runtime = TokioRuntime;
-
-    async fn hw_eui64(&self) -> Eui64 {
-        self.eui64
-    }
-
-    fn platform_info(&self) -> &'static str {
-        "POSIX"
-    }
-
-    async fn hard_reset(&self) -> Result<(), RadioError> {
-        self.phy.reset().await
-    }
-}
-
-type HostServer = Server<Phy, Host>;
+type HostServer = Server<Phy, TokioRuntime>;
 
 async fn listen(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     match listen_addr.strip_prefix("unix:") {
@@ -452,18 +429,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         phy.set_close_when_unresponsive(serial.reconnect_on_unresponsive);
         tokio::spawn(run_link(phy.clone(), serial, transport));
 
-        let eui64 = phy.hw_address().await?;
-        let host = Host {
-            eui64,
-            phy: phy.clone(),
-        };
+        // Serve no client before the RCP answers
+        phy.hw_eui64().await?;
+
         // The client answers ZCL for the coordinator: the stack serves no endpoints
         let node = Arc::new(Node::new(
             phy,
             TokioSpawner::default(),
             Application::default,
         ));
-        let server = Arc::new(Server::new(node, host));
+        // The host cannot reboot: a hard reset resets the RCP
+        let server = Arc::new(Server::new(node, "POSIX", None));
 
         match args.api {
             ApiMode::Ws => listen(&args.listen, server).await?,

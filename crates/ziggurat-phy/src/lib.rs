@@ -119,6 +119,9 @@ pub trait RadioPhy: Send + Sync + 'static {
         config: &RadioConfig,
     ) -> impl Future<Output = Result<(), RadioError>> + Send;
 
+    /// The radio's factory-programmed EUI-64.
+    fn hw_eui64(&self) -> impl Future<Output = Result<Eui64, RadioError>> + Send;
+
     /// Set the transmit power in dBm. [`reconfigure`](Self::reconfigure) leaves it as is.
     fn set_tx_power(&self, dbm: i8) -> impl Future<Output = Result<(), RadioError>> + Send;
 

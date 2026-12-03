@@ -301,11 +301,6 @@ impl<R: Runtime> SpinelPhy<R> {
     pub fn rcp_answered(&self) -> bool {
         self.client.rcp_answered()
     }
-
-    /// The radio's factory-programmed EUI64, readable before any network is configured.
-    pub async fn hw_address(&self) -> Result<Eui64, RadioError> {
-        self.client.get_hw_address().await.map_err(map_err)
-    }
 }
 
 /// Exclusive radio access over the Spinel client.
@@ -504,6 +499,10 @@ impl<R: Runtime> RadioPhy for SpinelPhy<R> {
     async fn lock(&self) -> SpinelExclusive<'_, R> {
         let guard = self.client.lock_radio().await;
         SpinelExclusive { phy: self, guard }
+    }
+
+    async fn hw_eui64(&self) -> Result<Eui64, RadioError> {
+        self.client.get_hw_address().await.map_err(map_err)
     }
 
     async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {

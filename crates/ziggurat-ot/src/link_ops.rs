@@ -51,6 +51,12 @@ impl LinkOps for PlatformLinkOps {
         )
     }
 
+    fn hw_eui64(&self) -> Eui64 {
+        let mut bytes = [0u8; 8];
+        unsafe { platform::ziggurat_platform_hw_eui64(bytes.as_mut_ptr()) };
+        Eui64::from_be_bytes(bytes)
+    }
+
     fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
         check(
             unsafe { platform::ziggurat_platform_radio_set_tx_power(dbm) },

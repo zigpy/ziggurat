@@ -69,10 +69,9 @@ use embassy_sync::signal::Signal;
 
 use ziggurat_driver::node::Node;
 use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner};
-use ziggurat_ieee_802154::types::Eui64;
-use ziggurat_phy::{RadioError, TxResult};
+use ziggurat_phy::TxResult;
 use ziggurat_phy_otlink::OtLinkPhy;
-use ziggurat_protocol::dispatch::{Closed, Frames, Platform, Requests, Server};
+use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
 use ziggurat_zigbee::zcl::application::Application;
 
 use link_ops::LINK_OPS;
@@ -303,33 +302,11 @@ mod executor {
     }
 }
 
-struct OtPlatform;
-
-impl Platform for OtPlatform {
-    type Runtime = EmbassyRuntime;
-
-    async fn hw_eui64(&self) -> Eui64 {
-        let mut bytes = [0u8; 8];
-        unsafe { platform::ziggurat_platform_hw_eui64(bytes.as_mut_ptr()) };
-        Eui64::from_be_bytes(bytes)
-    }
-
-    fn platform_info(&self) -> &'static str {
-        PLATFORM_INFO
-    }
-
-    async fn hard_reset(&self) -> Result<(), RadioError> {
-        unsafe { platform::ziggurat_platform_hard_reset() };
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-
-    fn rx_counters(&self) -> (usize, usize) {
-        (
-            ziggurat_phy_otlink::rx_total(),
-            ziggurat_phy_otlink::rx_dropped(),
-        )
+/// Reboot the MCU: the transport drops and the client reconnects.
+fn reboot() -> ! {
+    unsafe { platform::ziggurat_platform_hard_reset() };
+    loop {
+        core::hint::spin_loop();
     }
 }
 
@@ -338,12 +315,12 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     let phy = Arc::new(OtLinkPhy::new(&LINK_OPS));
 
     // The client answers ZCL for the coordinator: the stack serves no endpoints
-    let node = Arc::new(Node::new(
+    let node = Arc::new(Node::<_, EmbassyRuntime>::new(
         phy,
         EmbassySpawner::new(spawner),
         Application::default,
     ));
-    let server = Server::new(node, OtPlatform);
+    let server = Server::new(node, PLATFORM_INFO, Some(reboot));
 
     let mut reset_info = [0u8; 512];
     let len = unsafe {
