@@ -2,6 +2,7 @@ use crate::runtime::Runtime;
 use crate::sync::AsyncMutexGuard;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU8;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_phy::RadioPhy;
@@ -67,6 +68,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         application: Application,
         tunables: Tunables,
         spawner: R::Spawner,
+        mac_sequence_number: Arc<AtomicU8>,
     ) -> Option<Arc<Self>> {
         let mut network = None;
         let mut rest = Vec::with_capacity(persisted.len());
@@ -92,7 +94,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
         }
 
-        let stack = Self::new(radio, network?, application, tunables, spawner);
+        let stack = Self::new(
+            radio,
+            network?,
+            application,
+            tunables,
+            spawner,
+            mac_sequence_number,
+        );
         for entry in rest {
             stack.restore(entry);
         }

@@ -5,6 +5,7 @@ use crate::ziggurat_ieee_802154::{
     Ieee802154FrameControl, Ieee802154FrameHeader, Ieee802154FrameType, Ieee802154FrameVersion,
 };
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering as AtomicOrdering;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_phy::RadioPhy;
@@ -608,10 +609,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         payload: Payload,
         frame_pending: bool,
     ) -> Ieee802154Frame<Payload> {
-        let (ieee802154_sequence_number, pan_id) = {
-            let core = self.core();
-            (core.mac.ieee802154_sequence_number, core.mac.pan_id)
-        };
+        let pan_id = self.core().mac.pan_id;
+        // Replaced when the frame is sent
+        let ieee802154_sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
         Ieee802154Frame::Data(Ieee802154DataFrame {
             header: Ieee802154FrameHeader {
                 frame_control: Ieee802154FrameControl {
@@ -888,10 +888,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) -> Result<(), DeliveryError> {
         let key = self.secure_nwk_frame(nwk_frame, security).await;
 
-        let (ieee802154_sequence_number, pan_id) = {
-            let core = self.core();
-            (core.mac.ieee802154_sequence_number, core.mac.pan_id)
-        };
+        let pan_id = self.core().mac.pan_id;
+        // Replaced when the frame is sent
+        let ieee802154_sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
 
         let mut ieee802154_frame = Ieee802154Frame::Data(Ieee802154DataFrame {
             header: Ieee802154FrameHeader {
