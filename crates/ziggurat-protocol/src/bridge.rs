@@ -4,7 +4,6 @@
 //! `configure`, `send_aps`, beacons, and notifications. Shared verbatim by the
 //! embedded firmware and the host server so the two cannot drift.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -45,36 +44,35 @@ pub(crate) const fn tclk_seed(seed: Key, flavor: TclkFlavorId) -> TclkSeed {
 
 /// The persisted state a `configure` payload carries: what `SetRole` through
 /// `SetApsFrameCounter`, `SetChannel`, `SetNwkUpdateId`, `SetTxPower` and
-/// `SetConcentrator` store.
+/// `SetConcentrator` store. The optional TCLK seed comes first: a network is complete
+/// once every required entry is stored, so an interrupted write must not lose the seed.
 pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
     let state = &payload.state;
-    let mut entries = vec![
-        Persisted::Role(node_role(payload.role)),
-        Persisted::Depth(payload.depth),
-        Persisted::PanId(state.pan_id),
-        Persisted::ExtendedPanId(state.extended_pan_id),
-        Persisted::NwkAddress(state.nwk_address),
-        Persisted::IeeeAddress(state.ieee_address),
-        Persisted::NetworkKey {
-            key: state.network_key.clone(),
-            seq: state.network_key_seq,
-        },
-        Persisted::TcLinkKey(state.tc_link_key.clone()),
-        Persisted::Channel(state.channel),
-        Persisted::UpdateId(state.nwk_update_id),
-        Persisted::TxPower(state.tx_power),
-        Persisted::Concentrator(payload.source_routing),
-        Persisted::NwkFrameCounter(state.network_key_tx_counter),
-        Persisted::ApsFrameCounter(state.aps_frame_counter),
-    ];
-    if state.has_tclk_seed {
-        entries.push(Persisted::TclkSeed(tclk_seed(
-            state.tclk_seed.clone(),
-            state.tclk_flavor,
-        )));
-    }
+    let seed = state
+        .has_tclk_seed
+        .then(|| Persisted::TclkSeed(tclk_seed(state.tclk_seed.clone(), state.tclk_flavor)));
 
-    entries
+    seed.into_iter()
+        .chain([
+            Persisted::Role(node_role(payload.role)),
+            Persisted::Depth(payload.depth),
+            Persisted::PanId(state.pan_id),
+            Persisted::ExtendedPanId(state.extended_pan_id),
+            Persisted::NwkAddress(state.nwk_address),
+            Persisted::IeeeAddress(state.ieee_address),
+            Persisted::NetworkKey {
+                key: state.network_key.clone(),
+                seq: state.network_key_seq,
+            },
+            Persisted::TcLinkKey(state.tc_link_key.clone()),
+            Persisted::Channel(state.channel),
+            Persisted::UpdateId(state.nwk_update_id),
+            Persisted::TxPower(state.tx_power),
+            Persisted::Concentrator(payload.source_routing),
+            Persisted::NwkFrameCounter(state.network_key_tx_counter),
+            Persisted::ApsFrameCounter(state.aps_frame_counter),
+        ])
+        .collect()
 }
 
 pub fn network_info_payload<P: RadioPhy, R: Runtime>(
