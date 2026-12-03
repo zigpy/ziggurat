@@ -370,6 +370,14 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
                 self.write(Persisted::ApsFrameCounter(payload.frame_counter))
                     .await
             }
+            Request::SetNetworkManager(payload) => {
+                self.write(Persisted::NetworkManager(payload.nwk_address))
+                    .await
+            }
+            Request::SetChannelMask(payload) => {
+                self.write(Persisted::ChannelMask(payload.channel_mask))
+                    .await
+            }
             Request::LoadKeyTable(payload) => {
                 self.write_state(bridge::key_table_state(payload)).await
             }

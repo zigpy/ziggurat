@@ -656,6 +656,16 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
                 nwk_update_id: *update_id,
             })
         }
+        ZigbeeNotification::NetworkManagerChanged { manager } => {
+            Notification::NetworkManagerChanged(NetworkManagerPayload {
+                nwk_address: *manager,
+            })
+        }
+        ZigbeeNotification::ChannelMaskChanged { channel_mask } => {
+            Notification::ChannelMaskChanged(ChannelMaskPayload {
+                channel_mask: *channel_mask,
+            })
+        }
         ZigbeeNotification::ApsDecryptionFailure {
             source,
             source_ieee,

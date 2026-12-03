@@ -718,6 +718,12 @@ pub enum ZigbeeNotification {
     /// The update ID is about to change; the client persists it before the stack applies
     /// it
     UpdateIdChanged { update_id: u8 },
+    /// The network manager is about to change; the client persists it before the
+    /// stack applies it
+    NetworkManagerChanged { manager: Nwk },
+    /// The channel mask is about to change; the client persists it before the stack
+    /// applies it
+    ChannelMaskChanged { channel_mask: u32 },
     /// A device left the network. The EUI64 is unknown when the leaving device never
     /// made it into the address map. `reason` records how we learned of the departure.
     DeviceLeft {
