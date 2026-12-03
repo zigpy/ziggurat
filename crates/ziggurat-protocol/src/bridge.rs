@@ -31,10 +31,8 @@ use crate::wire::*;
 pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
     let state = &payload.state;
     vec![
-        Persisted::Channel {
-            channel: state.channel,
-            update_id: state.nwk_update_id,
-        },
+        Persisted::Channel(state.channel),
+        Persisted::UpdateId(state.nwk_update_id),
         Persisted::TxPower(state.tx_power),
         Persisted::NwkFrameCounter(state.network_key_tx_counter),
         Persisted::ApsFrameCounter(state.aps_frame_counter),
@@ -634,9 +632,11 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
                 frame_counter: *frame_counter,
             })
         }
-        ZigbeeNotification::ChannelChanged { channel, update_id } => {
-            Notification::ChannelChanged(ChannelChangedPayload {
-                channel: *channel,
+        ZigbeeNotification::ChannelChanged { channel } => {
+            Notification::ChannelChanged(ChannelChangedPayload { channel: *channel })
+        }
+        ZigbeeNotification::UpdateIdChanged { update_id } => {
+            Notification::UpdateIdChanged(UpdateIdChangedPayload {
                 nwk_update_id: *update_id,
             })
         }

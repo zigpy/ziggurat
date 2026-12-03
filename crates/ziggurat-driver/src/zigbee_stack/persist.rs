@@ -10,7 +10,7 @@ use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::neighbors::{ChildDescriptor, Relationship};
 use ziggurat_zigbee::zcl::application::Application;
 
-use super::{NetworkParams, ShutDown, Tunables, ZigbeeCore, ZigbeeStack};
+use super::{NetworkParams, PersistHandle, ShutDown, Tunables, ZigbeeStack};
 
 /// Child entries restored from a backup re-negotiate their real timeout at the
 /// first keepalive; until then they age out after a conservative day.
@@ -20,17 +20,19 @@ const RESTORED_CHILD_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Debug)]
 pub enum Persisted {
     Network(NetworkParams),
-    Channel {
-        channel: u8,
-        update_id: u8,
-    },
+    /// `nwkLogicalChannel`
+    Channel(u8),
+    /// `nwkUpdateId`. A change of the network settings stores it after the settings it
+    /// identifies: a restart between the two finds an older update ID, and the node
+    /// adopts the network's newer one.
+    UpdateId(u8),
     /// The radio's transmit power in dBm. It shapes the network's links, so it moves
     /// with the network. Without it the radio keeps its own default.
     TxPower(i8),
-    NetworkManager {
-        manager: Nwk,
-        channel_mask: u32,
-    },
+    /// `nwkManagerAddr`
+    NetworkManager(Nwk),
+    /// `apsChannelMaskList`
+    ChannelMask(u32),
     NwkFrameCounter(u32),
     ApsFrameCounter(u32),
     LinkKey {
@@ -81,9 +83,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         "More than one persisted network"
                     );
                 }
-                Persisted::Channel { .. }
+                Persisted::Channel(_)
+                | Persisted::UpdateId(_)
                 | Persisted::TxPower(_)
-                | Persisted::NetworkManager { .. }
+                | Persisted::NetworkManager(_)
+                | Persisted::ChannelMask(_)
                 | Persisted::NwkFrameCounter(_)
                 | Persisted::ApsFrameCounter(_)
                 | Persisted::LinkKey { .. }
@@ -118,18 +122,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         match persisted {
             // The stack was built from the identity, which does not change at run time
             Persisted::Network(_) => {}
-            Persisted::Channel { channel, update_id } => {
-                core.nib.channel = channel;
-                core.nib.update_id = update_id;
-            }
+            Persisted::Channel(channel) => core.nib.channel = channel,
+            Persisted::UpdateId(update_id) => core.nib.update_id = update_id,
             Persisted::TxPower(dbm) => core.tx_power = Some(dbm),
-            Persisted::NetworkManager {
-                manager,
-                channel_mask,
-            } => {
-                core.nib.manager_address = manager;
-                core.aib.channel_mask = channel_mask;
-            }
+            Persisted::NetworkManager(manager) => core.nib.manager_address = manager,
+            Persisted::ChannelMask(channel_mask) => core.aib.channel_mask = channel_mask,
             Persisted::NwkFrameCounter(counter) => {
                 core.nib
                     .nwk_security
@@ -194,17 +191,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Store the state that `change` builds from the core, so that the caller can then
-    /// apply it. Changes go one at a time, each from the state the last one left: the
-    /// caller holds the returned guard until it has applied the change.
+    /// Store `change`, in order, so that the caller can then apply it. Changes go one
+    /// at a time: the caller holds the returned guard until it has applied the change.
     pub(super) async fn store_network_change(
         &self,
-        change: impl FnOnce(&ZigbeeCore) -> Persisted + Send,
+        change: impl IntoIterator<Item = Persisted> + Send,
     ) -> Result<AsyncMutexGuard<'_, ()>, ShutDown> {
         let guard = self.network_change.lock().await;
 
-        let persisted = change(&self.core());
-        self.persist(persisted).stored().await?;
+        let handles: Vec<PersistHandle> = change
+            .into_iter()
+            .map(|entry| self.persist(entry))
+            .collect();
+        for handle in handles {
+            handle.stored().await?;
+        }
 
         Ok(guard)
     }

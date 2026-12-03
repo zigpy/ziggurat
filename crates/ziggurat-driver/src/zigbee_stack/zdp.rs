@@ -222,10 +222,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             } => {
                 self.push_tasklet(async move {
                     let Ok(_change) = arc_self
-                        .store_network_change(|_| Persisted::NetworkManager {
-                            manager,
-                            channel_mask,
-                        })
+                        .store_network_change([
+                            Persisted::NetworkManager(manager),
+                            Persisted::ChannelMask(channel_mask),
+                        ])
                         .await
                     else {
                         return;
@@ -259,14 +259,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Frequency agility annex: switch channel once the request had time to reach
     /// every router, adopt its update id, and restart the transmission counts. Both are
-    /// stored first. The update id goes first so no beacon on the new channel
-    /// advertises the old one.
+    /// stored first, the update id last. It is applied first, so no beacon on the new
+    /// channel advertises the old one.
     async fn change_channel_on_request(&self, channel: u8, update_id: u8) {
         R::sleep(self.tunables.broadcast_delivery_time()).await;
 
         tracing::info!("Changing to channel {channel} as the network manager asked");
         let Ok(_change) = self
-            .store_network_change(|_| Persisted::Channel { channel, update_id })
+            .store_network_change([Persisted::Channel(channel), Persisted::UpdateId(update_id)])
             .await
         else {
             return;
