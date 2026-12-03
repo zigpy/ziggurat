@@ -35,8 +35,9 @@ use ziggurat_zigbee::nwk::commands::{
 
 use super::{
     AddrConflictSource, Broadcast, Confirm, DeliveryError, DeviceLeaveReason, EnqueueError, Frame,
-    JoinKind, NwkDeviceType, NwkSecurityMode, Persisted, RadioPhy, RouteDirective, SendHandle,
-    SendMode, TxPolicy, TxPriority, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
+    JoinKind, NwkDeviceType, NwkSecurityMode, Persisted, PersistedKey, RadioPhy, RouteDirective,
+    SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeNotification, ZigbeeStack,
+    neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -411,9 +412,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Reset a joining device's link key state. A provisional key kept in effect is
-    /// not stored: it is stored once the device verifies it.
+    /// not stored: it is stored once the device verifies it. A verified key the join
+    /// removed is erased from the NVRAM.
     fn begin_join(&self, ieee: Eui64) {
         let provisional_key = self.core().aib.aps_security.begin_join(ieee);
+        self.mark_dirty(PersistedKey::LinkKey(ieee));
 
         if provisional_key.is_some() {
             tracing::info!("Device {ieee:?} is joining with its provisional link key");
