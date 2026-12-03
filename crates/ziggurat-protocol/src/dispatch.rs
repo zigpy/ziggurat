@@ -16,7 +16,7 @@ use futures::future::{join, join3, select, Either};
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
 use ziggurat_driver::zigbee_stack::{
-    Nvram, Persisted, SendHandle, ShutDown, StackError, ZigbeeStack,
+    Nvram, Persisted, SendHandle, ShutDown, StackError, ZigbeeStack, MAX_DEPTH,
 };
 use ziggurat_driver::ziggurat::{Busy, StartError, Subscription, Ziggurat};
 use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
@@ -328,7 +328,13 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
                 self.write(Persisted::Role(bridge::node_role(payload.role)))
                     .await
             }
-            Request::SetDepth(payload) => self.write(Persisted::Depth(payload.depth)).await,
+            Request::SetDepth(payload) => {
+                // A deeper network than the stack profile allows cannot start
+                if payload.depth > MAX_DEPTH {
+                    return Err(Status::InvalidRequest.into());
+                }
+                self.write(Persisted::Depth(payload.depth)).await
+            }
             Request::SetPanId(payload) => self.write(Persisted::PanId(payload.pan_id)).await,
             Request::SetExtendedPanId(payload) => {
                 self.write(Persisted::ExtendedPanId(payload.extended_pan_id))

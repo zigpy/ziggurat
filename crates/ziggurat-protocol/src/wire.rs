@@ -717,7 +717,7 @@ pub struct RolePayload {
     pub role: NodeRole,
 }
 
-/// A router's tree depth. The coordinator's is always 0.
+/// A router's tree depth, at most 15. The coordinator's is always 0.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct DepthPayload {
