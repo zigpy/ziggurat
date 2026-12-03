@@ -546,6 +546,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         match decrypted {
             Some((command_frame, applied_key)) => {
                 tracing::debug!("Decrypted APS command frame: {command_frame:?}");
+                self.note_replay_floor(extended_source, applied_key);
                 self.handle_aps_command_frame(
                     nwk_frame,
                     &command_frame,

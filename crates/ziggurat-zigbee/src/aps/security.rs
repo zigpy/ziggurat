@@ -268,6 +268,21 @@ impl ApsSecurity {
     }
 
     /// The unique trust center link keys on record, for the client to persist.
+    /// The link key to store for a device: its verified key, or, with a TCLK seed and
+    /// no key of its own, the derived key once the device has a replay floor. A key not
+    /// yet verified is not stored.
+    pub fn stored_link_key(&self, eui64: Eui64) -> Option<Key> {
+        match (self.device_key(eui64), &self.tclk_seed) {
+            (Some(entry), _) => {
+                (entry.attributes == KeyAttributes::Verified).then(|| entry.key.clone())
+            }
+            (None, Some(seed)) => self
+                .incoming_frame_counter(eui64)
+                .map(|_| seed.derive(eui64)),
+            (None, None) => None,
+        }
+    }
+
     pub fn device_keys(&self) -> impl Iterator<Item = (Eui64, &DeviceLinkKey)> {
         self.devices
             .iter()
@@ -612,11 +627,10 @@ impl ApsSecurity {
         source: Eui64,
         frame: &EncryptedApsDataFrame<'_>,
         network_key: &Key,
-    ) -> Option<ApsDataFrame> {
+    ) -> Option<(ApsDataFrame, AppliedKey)> {
         self.decrypt_frame(source, &frame.aux_header, network_key, |key| {
             frame.decrypt(key, source).ok()
         })
-        .map(|(frame, _key)| frame)
     }
 
     pub fn decrypt_ack(
@@ -624,10 +638,9 @@ impl ApsSecurity {
         source: Eui64,
         frame: &EncryptedApsAckFrame<'_>,
         network_key: &Key,
-    ) -> Option<ApsAckFrame> {
+    ) -> Option<(ApsAckFrame, AppliedKey)> {
         self.decrypt_frame(source, &frame.aux_header, network_key, |key| {
             frame.decrypt(key, source).ok()
         })
-        .map(|(frame, _key)| frame)
     }
 }
