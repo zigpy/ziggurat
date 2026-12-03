@@ -323,6 +323,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
                 }
             },
             Request::Shutdown => self.handle_shutdown(capture_change).await,
+            Request::Leave => self.handle_leave(capture_change).await,
             Request::Configure(payload) => self.handle_configure(payload, capture_change).await,
             Request::LoadKeyTable(payload) => {
                 self.write_state(bridge::key_table_state(payload)).await
@@ -510,6 +511,22 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         Ok(Response::Empty)
     }
 
+    /// Leave the network: tell the neighbors, stop it, and forget it. This session's
+    /// capture stops.
+    async fn handle_leave(
+        &self,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
+        *capture_change = Some(CaptureChange::Stop);
+
+        if let Err(e) = self.ziggurat().leave().await {
+            tracing::warn!("Failed to clear the frame-pending table: {e}");
+            return Err(Status::RadioError.into());
+        }
+
+        Ok(Response::Empty)
+    }
+
     /// Replace any network: its state replaces what the NVRAM holds, for
     /// `start_network`. This session's capture stops.
     async fn handle_configure(
@@ -519,14 +536,11 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
     ) -> Result<Response, Error> {
         *capture_change = Some(CaptureChange::Stop);
 
-        if let Err(e) = self.ziggurat().shutdown().await {
+        // The new network replaces the old one here only: the neighbors are not told
+        if let Err(e) = self.ziggurat().forget().await {
             tracing::warn!("Failed to clear the frame-pending table: {e}");
             return Err(Status::RadioError.into());
         }
-        self.ziggurat()
-            .erase()
-            .await
-            .map_err(|Busy| Status::AlreadyStarted)?;
         *self.concentrator.lock() = request.source_routing;
 
         self.write_state(bridge::configure_state(&request)).await

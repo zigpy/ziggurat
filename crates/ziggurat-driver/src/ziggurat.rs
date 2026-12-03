@@ -96,20 +96,6 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         self.stack.lock().clone()
     }
 
-    /// Remove every network's state from the NVRAM.
-    pub async fn erase(&self) -> Result<(), Busy> {
-        let _lifecycle = self.lifecycle.lock().await;
-        if self.stack().is_some() {
-            return Err(Busy);
-        }
-
-        let mut nvram = self.take_nvram();
-        nvram.erase().await;
-        *self.nvram.lock() = Some(nvram);
-
-        Ok(())
-    }
-
     /// Store one piece of the network's state in the NVRAM, for the next `start`.
     pub async fn write(&self, persisted: Persisted) -> Result<(), Busy> {
         let _lifecycle = self.lifecycle.lock().await;
@@ -170,9 +156,48 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         Ok(stack)
     }
 
-    /// Stop any network completely, then clear the radio's frame-pending table.
+    /// Stop any network completely, then clear the radio's frame-pending table. The
+    /// NVRAM keeps the network: a node with durable storage starts it again at boot.
     pub async fn shutdown(&self) -> Result<(), RadioError> {
         let _lifecycle = self.lifecycle.lock().await;
+        self.stop_stack().await
+    }
+
+    /// Leave any network: tell the neighbors, then forget it as [`forget`](Self::forget)
+    /// does.
+    pub async fn leave(&self) -> Result<(), RadioError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if let Some(stack) = self.stack()
+            && let Err(e) = stack.announce_leave().await
+        {
+            // The network is forgotten all the same: the neighbors age us out
+            tracing::warn!("Failed to announce the leave: {e}");
+        }
+
+        self.forget_network().await
+    }
+
+    /// Stop any network without telling the neighbors, and remove its state from the
+    /// NVRAM, so that no later `start` finds it.
+    pub async fn forget(&self) -> Result<(), RadioError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.forget_network().await
+    }
+
+    /// [`forget`](Self::forget), with the lifecycle lock held by the caller.
+    async fn forget_network(&self) -> Result<(), RadioError> {
+        let stopped = self.stop_stack().await;
+
+        let mut nvram = self.take_nvram();
+        nvram.erase().await;
+        *self.nvram.lock() = Some(nvram);
+
+        stopped
+    }
+
+    /// Stop any network completely, then clear the radio's frame-pending table. The
+    /// caller holds the lifecycle lock.
+    async fn stop_stack(&self) -> Result<(), RadioError> {
         let stack = self.stack.lock().take();
         if let Some(stack) = stack {
             stack.shutdown().await;
