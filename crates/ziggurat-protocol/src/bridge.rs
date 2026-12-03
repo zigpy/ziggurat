@@ -165,25 +165,25 @@ pub fn route_entries<P: RadioPhy, R: Runtime>(stack: &ZigbeeStack<P, R>) -> Vec<
         .collect()
 }
 
-pub fn apply_key_table<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadKeyTablePayload,
-) {
-    for entry in payload.entries {
-        stack.restore(Persisted::LinkKey {
+/// The persisted state a `load_key_table` payload carries.
+pub(crate) fn key_table_state(payload: LoadKeyTablePayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::LinkKey {
             ieee: entry.partner_ieee,
             key: entry.key,
             rx_counter: entry.rx_counter,
-        });
-    }
+        })
+        .collect()
 }
 
-pub fn apply_children<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadChildrenPayload,
-) {
-    for entry in payload.entries {
-        stack.restore(Persisted::Child {
+/// The persisted state a `load_children` payload carries.
+pub(crate) fn children_state(payload: LoadChildrenPayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::Child {
             ieee: entry.ieee,
             nwk: entry.nwk,
             device_type: match entry.flags.device_type {
@@ -192,45 +192,45 @@ pub fn apply_children<P: RadioPhy, R: Runtime>(
                 ChildDeviceType::Unknown | ChildDeviceType::EndDevice => NwkDeviceType::EndDevice,
             },
             rx_on_when_idle: entry.flags.rx_on_when_idle,
-        });
-    }
+        })
+        .collect()
 }
 
-pub fn apply_address_cache<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadAddressCachePayload,
-) {
-    for entry in payload.entries {
-        stack.restore(Persisted::Address {
+/// The persisted state a `load_address_cache` payload carries.
+pub(crate) fn address_cache_state(payload: LoadAddressCachePayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::Address {
             ieee: entry.ieee,
             nwk: entry.nwk,
-        });
-    }
+        })
+        .collect()
 }
 
-pub fn apply_route_table<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadRouteTablePayload,
-) {
-    for entry in payload.entries {
-        stack.restore(Persisted::Route {
+/// The persisted state a `load_route_table` payload carries.
+pub(crate) fn route_table_state(payload: LoadRouteTablePayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::Route {
             destination: entry.destination,
             next_hop: entry.next_hop,
             path_cost: entry.path_cost,
-        });
-    }
+        })
+        .collect()
 }
 
-pub fn apply_source_routes<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadSourceRoutesPayload,
-) {
-    for entry in payload.entries {
-        stack.restore(Persisted::SourceRoute {
+/// The persisted state a `load_source_routes` payload carries.
+pub(crate) fn source_routes_state(payload: LoadSourceRoutesPayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::SourceRoute {
             destination: entry.destination,
             relays: entry.relays,
-        });
-    }
+        })
+        .collect()
 }
 
 pub fn add_endpoint<P: RadioPhy, R: Runtime>(

@@ -19,7 +19,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
 use ziggurat_driver::virtual_nvram::VirtualNvram;
-use ziggurat_driver::ziggurat::Ziggurat;
+use ziggurat_driver::ziggurat::{StartError, Ziggurat};
 use ziggurat_phy::RadioPhy;
 use ziggurat_phy_spinel::SpinelPhy;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
@@ -441,8 +441,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The client keeps the network's state and writes it in before each start
             VirtualNvram::new,
         ));
-        // The NVRAM starts empty, so no network starts and the setting is unused
-        ziggurat.boot(false).await?;
+        // The NVRAM starts empty: no network starts until a client writes one in
+        match ziggurat.start().await {
+            Ok(_) | Err(StartError::NoNetwork) => {}
+            Err(e) => return Err(e.into()),
+        }
 
         // The host cannot reboot: a hard reset resets the RCP
         let server = Arc::new(Server::new(ziggurat, "POSIX", None));

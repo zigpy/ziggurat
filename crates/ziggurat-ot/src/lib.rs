@@ -69,7 +69,7 @@ use embassy_sync::signal::Signal;
 
 use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner};
 use ziggurat_driver::virtual_nvram::VirtualNvram;
-use ziggurat_driver::ziggurat::Ziggurat;
+use ziggurat_driver::ziggurat::{StartError, Ziggurat};
 use ziggurat_phy::TxResult;
 use ziggurat_phy_otlink::OtLinkPhy;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
@@ -323,11 +323,11 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
         // The client keeps the network's state and writes it in before each start
         VirtualNvram::new,
     ));
-    // The NVRAM starts empty, so no network starts and the setting is unused
-    ziggurat
-        .boot(false)
-        .await
-        .expect("No stored network to start");
+    // The NVRAM starts empty: no network starts until a client writes one in
+    match ziggurat.start().await {
+        Ok(_) | Err(StartError::NoNetwork) => {}
+        Err(e) => panic!("The stored network failed to start: {e}"),
+    }
     let server = Server::new(ziggurat, PLATFORM_INFO, Some(reboot));
 
     let mut reset_info = [0u8; 512];

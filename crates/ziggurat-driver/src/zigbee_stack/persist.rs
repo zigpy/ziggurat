@@ -100,9 +100,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Some(stack)
     }
 
-    /// Apply one piece of persisted state. Valid only between construction and
-    /// `start_network`.
-    pub fn restore(&self, persisted: Persisted) {
+    /// Apply one piece of persisted state, before the network starts.
+    fn restore(&self, persisted: Persisted) {
         let now = self.core_now();
         let activity = self.activity_params();
         let mut core = self.core();
