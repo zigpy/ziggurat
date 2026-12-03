@@ -18,6 +18,7 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
+use ziggurat_driver::virtual_nvram::VirtualNvram;
 use ziggurat_driver::ziggurat::Ziggurat;
 use ziggurat_phy::RadioPhy;
 use ziggurat_phy_spinel::SpinelPhy;
@@ -31,8 +32,7 @@ type Phy = SpinelPhy<TokioRuntime>;
 /// How long to wait before asking a starting RCP again.
 const STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-// The client keeps the network's state and pushes it back through commands
-type HostServer = Server<Phy, TokioRuntime, ()>;
+type HostServer = Server<Phy, TokioRuntime, VirtualNvram>;
 
 async fn listen(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     match listen_addr.strip_prefix("unix:") {
@@ -450,9 +450,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             phy,
             TokioSpawner::default(),
             Application::default,
-            (),
+            // The client keeps the network's state and writes it in before each start
+            VirtualNvram::new,
         ));
-        // The NVRAM stores nothing, so no network starts and the setting is unused
+        // The NVRAM starts empty, so no network starts and the setting is unused
         ziggurat.boot(false).await?;
 
         // The host cannot reboot: a hard reset resets the RCP

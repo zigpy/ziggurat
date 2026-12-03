@@ -68,6 +68,7 @@ use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 
 use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner};
+use ziggurat_driver::virtual_nvram::VirtualNvram;
 use ziggurat_driver::ziggurat::Ziggurat;
 use ziggurat_phy::TxResult;
 use ziggurat_phy_otlink::OtLinkPhy;
@@ -315,13 +316,14 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     let phy = Arc::new(OtLinkPhy::new(&LINK_OPS));
 
     // The client answers ZCL for the coordinator: the stack serves no endpoints
-    let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime, ()>::new(
+    let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime, _>::new(
         phy,
         EmbassySpawner::new(spawner),
         Application::default,
-        (),
+        // The client keeps the network's state and writes it in before each start
+        VirtualNvram::new,
     ));
-    // The NVRAM stores nothing, so no network starts and the setting is unused
+    // The NVRAM starts empty, so no network starts and the setting is unused
     ziggurat
         .boot(false)
         .await

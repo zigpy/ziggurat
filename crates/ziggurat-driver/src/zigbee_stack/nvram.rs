@@ -16,7 +16,7 @@ use ziggurat_zigbee::flat_map::FlatMap;
 use crate::runtime::{Runtime, Spawn};
 use crate::sync::{Mutex, Notify};
 
-use super::{Persisted, ZigbeeNotification, ZigbeeStack};
+use super::{Persisted, ZigbeeStack};
 
 /// Non-volatile storage of persisted state.
 // A new network is stored into an erased NVRAM with `Network` last, so a `load` that
@@ -237,103 +237,22 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }));
     }
 
-    /// Hand queued state to `nvram`, and tell the client about it once stored.
+    /// Hand queued state to `nvram`.
     async fn run_nvram(&self, nvram: &mut impl Nvram) {
         loop {
             let work = self.outbox.take_work();
             match work {
                 Work::Commit(Pending { persisted, ticket }) => {
-                    let notification = commit_notification(&persisted);
                     nvram.commit(persisted).await;
-                    if let Some(notification) = notification {
-                        self.push_notification(notification);
-                    }
                     self.outbox.stored(ticket);
                 }
                 Work::Write(key) => {
                     let persisted = self.persisted_value(key);
-                    let notification = write_notification(persisted.as_ref());
                     nvram.write(key, persisted).await;
-                    if let Some(notification) = notification {
-                        self.push_notification(notification);
-                    }
                 }
                 Work::Wait => self.outbox.wake.notified().await,
                 Work::Stop => return,
             }
         }
     }
-}
-
-/// What to tell the client once `persisted` is committed.
-fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
-    match persisted {
-        Persisted::Channel { channel, update_id } => Some(ZigbeeNotification::ChannelChanged {
-            channel: *channel,
-            update_id: *update_id,
-        }),
-        Persisted::NwkFrameCounter(frame_counter) => Some(ZigbeeNotification::FrameCounterUpdate {
-            frame_counter: *frame_counter,
-        }),
-        Persisted::ApsFrameCounter(frame_counter) => {
-            Some(ZigbeeNotification::ApsFrameCounterUpdate {
-                frame_counter: *frame_counter,
-            })
-        }
-        Persisted::LinkKey { ieee, key, .. } => Some(ZigbeeNotification::LinkKeyUpdate {
-            ieee: *ieee,
-            key: key.clone(),
-        }),
-        // The client cannot restore these: the identity does not change at run time,
-        // and a coordinator is its own network manager after a restart. The client sets
-        // the transmit power itself.
-        Persisted::Network(_)
-        | Persisted::TxPower(_)
-        | Persisted::NetworkManager { .. }
-        | Persisted::Child { .. }
-        | Persisted::Address { .. }
-        | Persisted::Route { .. }
-        | Persisted::SourceRoute { .. } => None,
-    }
-}
-
-/// What to tell the client once the current value of a non-critical key is written.
-fn write_notification(persisted: Option<&Persisted>) -> Option<ZigbeeNotification> {
-    match persisted {
-        Some(Persisted::SourceRoute {
-            destination,
-            relays,
-        }) => Some(ZigbeeNotification::RouteRecord {
-            destination: *destination,
-            relays: relays.clone(),
-        }),
-        // A removed source route is not sent to the client
-        None
-        | Some(
-            Persisted::Network(_)
-            | Persisted::Channel { .. }
-            | Persisted::TxPower(_)
-            | Persisted::NetworkManager { .. }
-            | Persisted::NwkFrameCounter(_)
-            | Persisted::ApsFrameCounter(_)
-            | Persisted::LinkKey { .. }
-            | Persisted::Child { .. }
-            | Persisted::Address { .. }
-            | Persisted::Route { .. },
-        ) => None,
-    }
-}
-
-/// Keeps nothing: the client persists state from the notifications and pushes it back
-/// through commands.
-impl Nvram for () {
-    async fn commit(&mut self, _persisted: Persisted) {}
-
-    async fn write(&mut self, _key: PersistedKey, _persisted: Option<Persisted>) {}
-
-    async fn load(&mut self) -> Vec<Persisted> {
-        Vec::new()
-    }
-
-    async fn erase(&mut self) {}
 }
