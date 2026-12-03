@@ -92,17 +92,16 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     }
 
     /// At startup, start the network stored in the NVRAM, if there is one. The NVRAM does
-    /// not store the concentrator setting or the transmit power, so the caller chooses
-    /// them.
-    pub async fn boot(&self, concentrator: bool, tx_power: i8) -> Result<(), StartError> {
+    /// not store the concentrator setting, so the caller chooses it.
+    pub async fn boot(&self, concentrator: bool) -> Result<(), StartError> {
         let mut nvram = (self.nvram)();
         let persisted = nvram.load().await;
 
         let built = {
             let _lifecycle = self.lifecycle.lock().await;
-            self.build(persisted, concentrator, tx_power, nvram).await
+            self.build(persisted, concentrator, nvram)
         };
-        match built.map_err(StackError::from)? {
+        match built {
             Some(_) => self.start().await.map(|_| ()),
             None => Ok(()),
         }
@@ -114,8 +113,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         &self,
         persisted: Vec<Persisted>,
         concentrator: bool,
-        tx_power: i8,
-    ) -> Result<Option<Arc<ZigbeeStack<P, R>>>, RadioError> {
+    ) -> Option<Arc<ZigbeeStack<P, R>>> {
         let _lifecycle = self.lifecycle.lock().await;
         self.shut_down_stack().await;
 
@@ -123,29 +121,25 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         // The state of the previous network must not load with the new one
         nvram.erase().await;
 
-        self.build(persisted, concentrator, tx_power, nvram).await
+        self.build(persisted, concentrator, nvram)
     }
 
     /// Build the stack that `persisted` describes, keep its state in `nvram`, and hold it
     /// as configured. `None` if `persisted` holds no network.
-    async fn build(
+    fn build(
         &self,
         persisted: Vec<Persisted>,
         concentrator: bool,
-        tx_power: i8,
         nvram: N,
-    ) -> Result<Option<Arc<ZigbeeStack<P, R>>>, RadioError> {
-        let Some(stack) = ZigbeeStack::restored(
+    ) -> Option<Arc<ZigbeeStack<P, R>>> {
+        let stack = ZigbeeStack::restored(
             self.radio.clone(),
             persisted,
             (self.application)(),
             Tunables::default(),
             self.spawner.clone(),
-        ) else {
-            return Ok(None);
-        };
+        )?;
         stack.set_concentrator(concentrator);
-        stack.set_tx_power(tx_power).await?;
 
         // Starting the network transmits, which waits for a stored frame counter reservation
         stack.spawn_nvram(nvram);
@@ -155,7 +149,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         stack.spawn_notifier(move |notification| bus.publish(notification));
         *self.state.lock() = StackState::Configured(stack.clone());
 
-        Ok(Some(stack))
+        Some(stack)
     }
 
     /// Start the configured network and its receive loop.

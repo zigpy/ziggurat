@@ -281,8 +281,10 @@ fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
             key: key.clone(),
         }),
         // The client cannot restore these: the identity does not change at run time,
-        // and a coordinator is its own network manager after a restart
+        // and a coordinator is its own network manager after a restart. The client sets
+        // the transmit power itself.
         Persisted::Network(_)
+        | Persisted::TxPower(_)
         | Persisted::NetworkManager { .. }
         | Persisted::Child { .. }
         | Persisted::Address { .. }
@@ -306,6 +308,7 @@ fn write_notification(persisted: Option<&Persisted>) -> Option<ZigbeeNotificatio
         | Some(
             Persisted::Network(_)
             | Persisted::Channel { .. }
+            | Persisted::TxPower(_)
             | Persisted::NetworkManager { .. }
             | Persisted::NwkFrameCounter(_)
             | Persisted::ApsFrameCounter(_)
