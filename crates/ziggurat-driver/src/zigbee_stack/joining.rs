@@ -34,9 +34,9 @@ use ziggurat_zigbee::nwk::commands::{
 };
 
 use super::{
-    AddrConflictSource, Broadcast, Confirm, DeviceLeaveReason, EnqueueError, Frame, JoinKind,
-    NwkDeviceType, NwkSecurityMode, Persisted, RadioPhy, RouteDirective, SendHandle, SendMode,
-    TxPolicy, TxPriority, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
+    AddrConflictSource, Broadcast, Confirm, DeliveryError, DeviceLeaveReason, EnqueueError, Frame,
+    JoinKind, NwkDeviceType, NwkSecurityMode, Persisted, RadioPhy, RouteDirective, SendHandle,
+    SendMode, TxPolicy, TxPriority, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -1259,6 +1259,33 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
         .map_err(|err| tracing::warn!("Failed to send rejoin response: {err}"))
         .ok();
+    }
+
+    /// Spec 3.6.1.11.1: tell the neighbors that we leave the network for good, with a
+    /// one-hop broadcast leave (request 0, rejoin 0). Completes once it is on air.
+    pub async fn announce_leave(&self) -> Result<(), DeliveryError> {
+        // Spec 3.4.4.2: a leave that is not a request goes to every device with its
+        // receiver on, and is not relayed
+        let frame = self
+            .nwk_command_frame(
+                BROADCAST_RX_ON_WHEN_IDLE,
+                NwkCommand::Leave(NwkLeaveCommand {
+                    rejoin: false,
+                    request: false,
+                    remove_children: false,
+                }),
+            )
+            .with_radius(1);
+
+        let sent = self.send_oneshot_broadcast(Broadcast {
+            frame,
+            security: NwkSecurityMode::NetworkKey,
+            policy: TxPolicy {
+                priority: TxPriority::StackCritical,
+                class: TrafficClass::Critical,
+            },
+        });
+        sent.handed_off().await
     }
 
     /// Zigbee spec 3.6.1.10.3: a device announces that it is leaving the network, or

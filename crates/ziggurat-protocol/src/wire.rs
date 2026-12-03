@@ -55,6 +55,7 @@ pub enum RequestCommand {
     GetFirmwareInfo = 0x01,
     GetHwAddress = 0x02,
     Shutdown = 0x03,
+    Leave = 0x04,
     // Phased bring-up: configure, load state into the stopped stack, start.
     Configure = 0x10,
     LoadKeyTable = 0x11,
@@ -940,6 +941,7 @@ pub enum Request {
     GetFirmwareInfo,
     GetHwAddress,
     Shutdown,
+    Leave,
     Configure(ConfigurePayload),
     LoadKeyTable(LoadKeyTablePayload),
     LoadChildren(LoadChildrenPayload),
@@ -979,6 +981,7 @@ impl Request {
             RequestCommand::GetFirmwareInfo => Self::GetFirmwareInfo,
             RequestCommand::GetHwAddress => Self::GetHwAddress,
             RequestCommand::Shutdown => Self::Shutdown,
+            RequestCommand::Leave => Self::Leave,
             RequestCommand::Configure => Self::Configure(require(payload)?),
             RequestCommand::LoadKeyTable => Self::LoadKeyTable(require(payload)?),
             RequestCommand::LoadChildren => Self::LoadChildren(require(payload)?),
