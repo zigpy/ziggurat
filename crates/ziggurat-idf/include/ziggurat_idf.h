@@ -152,6 +152,20 @@ extern void ziggurat_platform_store_write(const char *key,
 extern void ziggurat_platform_store_erase(void);
 
 /*
+ Remove the value stored under `key`, if there is one, blocking until it is gone
+ from flash.
+ */
+extern void ziggurat_platform_store_erase_key(const char *key);
+
+/*
+ Call `found` with `context` and each key that holds a value. `found` must not
+ store or erase values.
+ */
+extern void ziggurat_platform_store_keys(void (*found)(void *context,
+                                                       const char *key),
+                                         void *context);
+
+/*
  Log one line at `level` (1 error, 2 warning, 3 info, 4 debug).
  */
 extern void ziggurat_platform_log(uint8_t level,

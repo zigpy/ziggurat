@@ -3,8 +3,12 @@
 //! Stored frame counters are reservations: the stack never uses the stored value or
 //! anything above, so a boot resumes at exactly the stored values.
 
+use alloc::borrow::ToOwned;
+use alloc::ffi::CString;
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::CStr;
+use core::ffi::{CStr, c_char, c_void};
+use core::time::Duration;
 
 use ziggurat_driver::zigbee_stack::{NetworkParams, Nvram, NwkDeviceType, Persisted, PersistedKey};
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
@@ -34,6 +38,15 @@ const TX_POWER: &CStr = c"tx_power";
 const NETWORK_MANAGER: &CStr = c"manager_addr";
 /// `u32`
 const CHANNEL_MASK: &CStr = c"channel_mask";
+/// Each end device child is stored under this prefix and its IEEE address, big endian, in
+/// unpadded URL-safe base64: 13 characters, within NVS's 15. The value is its IEEE
+/// address `[u8; 8]`, NWK address `u16`, device type `u8` (the NWK device type), receiver
+/// on when idle `u8`, whether it negotiated a timeout `u8`, and the timeout in
+/// milliseconds `u32` (0 if none).
+const CHILD_PREFIX: &str = "c:";
+const CHILD_LEN: usize = 17;
+
+const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn read<const N: usize>(key: &CStr) -> Option<[u8; N]> {
     let mut value = [0; N];
@@ -49,6 +62,131 @@ fn read<const N: usize>(key: &CStr) -> Option<[u8; N]> {
 
 fn write(key: &CStr, value: &[u8]) {
     unsafe { platform::ziggurat_platform_store_write(key.as_ptr(), value.as_ptr(), value.len()) };
+}
+
+/// Every key that holds a value.
+fn stored_keys() -> Vec<CString> {
+    unsafe extern "C" fn found(context: *mut c_void, key: *const c_char) {
+        let keys = unsafe { &mut *context.cast::<Vec<CString>>() };
+        keys.push(unsafe { CStr::from_ptr(key) }.to_owned());
+    }
+
+    let mut keys: Vec<CString> = Vec::new();
+    unsafe { platform::ziggurat_platform_store_keys(found, (&raw mut keys).cast()) };
+    keys
+}
+
+/// Where the router stores `key`, `None` for state it does not keep.
+fn location(key: PersistedKey) -> Option<CString> {
+    let fixed = match key {
+        PersistedKey::Network => NETWORK,
+        PersistedKey::Channel => CHANNEL,
+        PersistedKey::UpdateId => UPDATE_ID,
+        PersistedKey::TxPower => TX_POWER,
+        PersistedKey::NetworkManager => NETWORK_MANAGER,
+        PersistedKey::ChannelMask => CHANNEL_MASK,
+        PersistedKey::NwkFrameCounter => NWK_FRAME_COUNTER,
+        PersistedKey::ApsFrameCounter => APS_FRAME_COUNTER,
+        PersistedKey::Child(ieee) => {
+            let mut key = String::from(CHILD_PREFIX);
+            base64url(&ieee.to_be_bytes(), &mut key);
+            return Some(CString::new(key).expect("base64 has no NUL"));
+        }
+        // Only a trust center keeps link keys. A router relearns addresses and routes.
+        PersistedKey::LinkKey(_)
+        | PersistedKey::Address(_)
+        | PersistedKey::Route(_)
+        | PersistedKey::SourceRoute(_) => return None,
+    };
+
+    Some(fixed.to_owned())
+}
+
+/// Append `bytes` to `out` in unpadded URL-safe base64 (RFC 4648 section 5).
+fn base64url(bytes: &[u8], out: &mut String) {
+    for chunk in bytes.chunks(3) {
+        let mut group = [0; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for sextet in 0..=chunk.len() {
+            let index = (bits >> (18 - 6 * sextet)) & 0x3F;
+            out.push(char::from(BASE64URL[index as usize]));
+        }
+    }
+}
+
+/// The stored form of `persisted`, which the router keeps (see [`location`]).
+fn encode(persisted: &Persisted) -> Vec<u8> {
+    match persisted {
+        Persisted::Network(params) => encode_network(params),
+        Persisted::NwkFrameCounter(counter) | Persisted::ApsFrameCounter(counter) => {
+            counter.to_le_bytes().to_vec()
+        }
+        Persisted::Channel(channel) => alloc::vec![*channel],
+        Persisted::UpdateId(update_id) => alloc::vec![*update_id],
+        Persisted::TxPower(dbm) => dbm.to_le_bytes().to_vec(),
+        Persisted::NetworkManager(manager) => manager.0.to_le_bytes().to_vec(),
+        Persisted::ChannelMask(channel_mask) => channel_mask.to_le_bytes().to_vec(),
+        Persisted::Child {
+            ieee,
+            nwk,
+            device_type,
+            rx_on_when_idle,
+            timeout,
+        } => {
+            let timeout_ms = timeout.map_or(0, |timeout| {
+                u32::try_from(timeout.as_millis()).expect("a keepalive timeout fits in u32 ms")
+            });
+
+            let mut value = Vec::with_capacity(CHILD_LEN);
+            value.extend_from_slice(&ieee.0);
+            value.extend_from_slice(&nwk.0.to_le_bytes());
+            value.push(*device_type as u8);
+            value.push(u8::from(*rx_on_when_idle));
+            value.push(u8::from(timeout.is_some()));
+            value.extend_from_slice(&timeout_ms.to_le_bytes());
+            value
+        }
+        Persisted::LinkKey { .. }
+        | Persisted::Address { .. }
+        | Persisted::Route { .. }
+        | Persisted::SourceRoute { .. } => unreachable!("{:?} is not kept", persisted.key()),
+    }
+}
+
+/// Store `persisted` if the router keeps it.
+fn store(persisted: &Persisted) {
+    if let Some(location) = location(persisted.key()) {
+        write(&location, &encode(persisted));
+    }
+}
+
+fn decode_child(value: &[u8; CHILD_LEN]) -> Persisted {
+    let mut bytes = &value[..];
+    let ieee = take(&mut bytes);
+    let nwk = take(&mut bytes);
+    let [device_type] = take(&mut bytes);
+    let [rx_on_when_idle] = take(&mut bytes);
+    let [has_timeout] = take(&mut bytes);
+    let timeout_ms = take(&mut bytes);
+
+    Persisted::Child {
+        ieee: Eui64(ieee),
+        nwk: Nwk(u16::from_le_bytes(nwk)),
+        device_type: decode_device_type(device_type),
+        rx_on_when_idle: rx_on_when_idle != 0,
+        timeout: (has_timeout != 0)
+            .then(|| Duration::from_millis(u64::from(u32::from_le_bytes(timeout_ms)))),
+    }
+}
+
+fn decode_device_type(device_type: u8) -> NwkDeviceType {
+    match device_type {
+        0x00 => NwkDeviceType::Coordinator,
+        0x01 => NwkDeviceType::Router,
+        0x02 => NwkDeviceType::EndDevice,
+        _ => panic!("unknown device type {device_type}"),
+    }
 }
 
 /// The next `N` bytes of `bytes`.
@@ -101,12 +239,7 @@ fn decode_network(value: &[u8; NETWORK_LEN]) -> NetworkParams {
     let [depth] = take(&mut bytes);
 
     NetworkParams {
-        role: match role {
-            0x00 => NwkDeviceType::Coordinator,
-            0x01 => NwkDeviceType::Router,
-            0x02 => NwkDeviceType::EndDevice,
-            _ => panic!("unknown role {role}"),
-        },
+        role: decode_device_type(role),
         pan_id: PanId(u16::from_le_bytes(pan_id)),
         extended_pan_id: Eui64(extended_pan_id),
         network_address: Nwk(u16::from_le_bytes(network_address)),
@@ -135,28 +268,12 @@ pub struct Nvs;
 
 impl Nvram for Nvs {
     async fn commit(&mut self, persisted: Persisted) {
-        match persisted {
-            Persisted::Network(params) => write(NETWORK, &encode_network(&params)),
-            Persisted::NwkFrameCounter(counter) => write(NWK_FRAME_COUNTER, &counter.to_le_bytes()),
-            Persisted::ApsFrameCounter(counter) => write(APS_FRAME_COUNTER, &counter.to_le_bytes()),
-            Persisted::Channel(channel) => write(CHANNEL, &[channel]),
-            Persisted::UpdateId(update_id) => write(UPDATE_ID, &[update_id]),
-            Persisted::TxPower(dbm) => write(TX_POWER, &dbm.to_le_bytes()),
-            Persisted::NetworkManager(manager) => write(NETWORK_MANAGER, &manager.0.to_le_bytes()),
-            Persisted::ChannelMask(channel_mask) => {
-                write(CHANNEL_MASK, &channel_mask.to_le_bytes());
-            }
-            // Only a trust center stores link keys
-            Persisted::LinkKey { .. } => {}
-            Persisted::Child { .. }
-            | Persisted::Address { .. }
-            | Persisted::Route { .. }
-            | Persisted::SourceRoute { .. } => {}
-        }
+        store(&persisted);
     }
 
-    // Table rows are not stored yet: only the network's settings and counters
-    async fn write(&mut self, _persisted: Persisted) {}
+    async fn write(&mut self, persisted: Persisted) {
+        store(&persisted);
+    }
 
     async fn load(&mut self) -> Vec<Persisted> {
         let mut persisted = Vec::new();
@@ -184,10 +301,20 @@ impl Nvram for Nvs {
         if let Some(value) = read(CHANNEL_MASK) {
             persisted.push(Persisted::ChannelMask(u32::from_le_bytes(value)));
         }
+        for key in stored_keys() {
+            if key.to_bytes().starts_with(CHILD_PREFIX.as_bytes()) {
+                let value = read(&key).expect("a listed key holds a value");
+                persisted.push(decode_child(&value));
+            }
+        }
         persisted
     }
 
-    async fn erase(&mut self, _key: PersistedKey) {}
+    async fn erase(&mut self, key: PersistedKey) {
+        if let Some(location) = location(key) {
+            unsafe { platform::ziggurat_platform_store_erase_key(location.as_ptr()) };
+        }
+    }
 
     async fn erase_all(&mut self) {
         unsafe { platform::ziggurat_platform_store_erase() };

@@ -7,7 +7,7 @@
 //! Other tasks (the esp_timer task, the UART reader, ESPHome's main loop) only set
 //! notification bits on that task.
 
-use core::ffi::c_char;
+use core::ffi::{c_char, c_void};
 
 unsafe extern "C" {
     /// Monotonic microseconds (esp_timer_get_time).
@@ -76,6 +76,17 @@ unsafe extern "C" {
 
     /// Remove every stored value, blocking until they are gone from flash.
     pub fn ziggurat_platform_store_erase();
+
+    /// Remove the value stored under `key`, if there is one, blocking until it is gone
+    /// from flash.
+    pub fn ziggurat_platform_store_erase_key(key: *const c_char);
+
+    /// Call `found` with `context` and each key that holds a value. `found` must not
+    /// store or erase values.
+    pub fn ziggurat_platform_store_keys(
+        found: unsafe extern "C" fn(context: *mut c_void, key: *const c_char),
+        context: *mut c_void,
+    );
 
     /// Log one line at `level` (1 error, 2 warning, 3 info, 4 debug).
     pub fn ziggurat_platform_log(level: u8, msg: *const u8, len: usize);

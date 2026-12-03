@@ -353,6 +353,35 @@ void ziggurat_platform_store_erase(void)
     ESP_ERROR_CHECK(nvs_commit(s_nvs));
 }
 
+void ziggurat_platform_store_erase_key(const char *key)
+{
+    esp_err_t err = nvs_erase_key(s_nvs, key);
+    if (err == ESP_ERR_NVS_NOT_FOUND)
+    {
+        return;
+    }
+    ESP_ERROR_CHECK(err);
+    ESP_ERROR_CHECK(nvs_commit(s_nvs));
+}
+
+void ziggurat_platform_store_keys(void (*found)(void *context, const char *key), void *context)
+{
+    nvs_iterator_t it  = nullptr;
+    esp_err_t      err = nvs_entry_find_in_handle(s_nvs, NVS_TYPE_BLOB, &it);
+    while (err == ESP_OK)
+    {
+        nvs_entry_info_t info;
+        ESP_ERROR_CHECK(nvs_entry_info(it, &info));
+        found(context, info.key);
+        err = nvs_entry_next(&it);
+    }
+    nvs_release_iterator(it);
+    if (err != ESP_ERR_NVS_NOT_FOUND)
+    {
+        ESP_ERROR_CHECK(err);
+    }
+}
+
 void ziggurat_platform_log(uint8_t level, const uint8_t *msg, size_t len)
 {
     switch (level)
