@@ -66,12 +66,17 @@ pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
 }
 
 impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R, N> {
+    /// `nvram` builds the NVRAM. An NVRAM that tells the clients what it stores does so
+    /// through the `Notifier` it is given.
     pub fn new(
         radio: Arc<P>,
         spawner: R::Spawner,
         application: fn() -> Application,
-        nvram: N,
+        nvram: impl FnOnce(Notifier) -> N,
     ) -> Self {
+        let bus = Arc::new(Bus::default());
+        let nvram = nvram(Notifier(bus.clone()));
+
         Self {
             radio,
             nvram: Arc::new(Mutex::new(Some(nvram))),
@@ -79,7 +84,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             application,
             lifecycle: AsyncMutex::new(()),
             state: Mutex::new(StackState::Empty),
-            bus: Arc::new(Bus::default()),
+            bus,
         }
     }
 
@@ -109,7 +114,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     }
 
     /// Replace any network with the one `persisted` describes, configured but not
-    /// started. `None` if `persisted` holds no network.
+    /// started: `persisted` replaces what the NVRAM holds, and the stack is built from
+    /// it. `None` if `persisted` holds no network.
     pub async fn configure(
         &self,
         persisted: Vec<Persisted>,
@@ -121,6 +127,10 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         let mut nvram = self.take_nvram();
         // The state of the previous network must not load with the new one
         nvram.erase().await;
+        for entry in persisted {
+            nvram.commit(entry).await;
+        }
+        let persisted = nvram.load().await;
 
         self.build(persisted, concentrator, nvram)
     }
@@ -244,6 +254,17 @@ const fn capture_config(channel: u8) -> RadioConfig {
         rx_on_when_idle: true,
         frame_pending_short: Vec::new(),
         frame_pending_extended: Vec::new(),
+    }
+}
+
+/// Hands network events to every subscriber, for an NVRAM that tells the clients what
+/// it stores.
+#[derive(Clone)]
+pub struct Notifier(Arc<Bus>);
+
+impl Notifier {
+    pub fn notify(&self, notification: ZigbeeNotification) {
+        self.0.publish(notification);
     }
 }
 

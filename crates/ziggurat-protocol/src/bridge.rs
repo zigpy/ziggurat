@@ -26,10 +26,18 @@ use crate::send_tracker::{ConfirmKind, SendTracker};
 
 use crate::wire::*;
 
-/// The persisted state a `configure` payload carries.
+/// The persisted state a `configure` payload carries, `Network` last: an NVRAM that
+/// finds `Network` finds the rest of the network's state too.
 pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
     let state = &payload.state;
     vec![
+        Persisted::Channel {
+            channel: state.channel,
+            update_id: state.nwk_update_id,
+        },
+        Persisted::TxPower(state.tx_power),
+        Persisted::NwkFrameCounter(state.network_key_tx_counter),
+        Persisted::ApsFrameCounter(state.aps_frame_counter),
         Persisted::Network(NetworkParams {
             role: match payload.role {
                 NodeRole::Router => NwkDeviceType::Router,
@@ -51,13 +59,6 @@ pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
             }),
             depth: payload.depth,
         }),
-        Persisted::Channel {
-            channel: state.channel,
-            update_id: state.nwk_update_id,
-        },
-        Persisted::TxPower(state.tx_power),
-        Persisted::NwkFrameCounter(state.network_key_tx_counter),
-        Persisted::ApsFrameCounter(state.aps_frame_counter),
     ]
 }
 
