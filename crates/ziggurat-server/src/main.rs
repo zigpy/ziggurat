@@ -450,7 +450,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             phy,
             TokioSpawner::default(),
             Application::default,
-            || (),
+            (),
         ));
         // The NVRAM stores nothing, so no network starts and the setting is unused
         ziggurat.boot(false).await?;

@@ -319,7 +319,7 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
         phy,
         EmbassySpawner::new(spawner),
         Application::default,
-        || (),
+        (),
     ));
     // The NVRAM stores nothing, so no network starts and the setting is unused
     ziggurat
