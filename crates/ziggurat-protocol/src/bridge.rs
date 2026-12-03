@@ -43,7 +43,9 @@ pub(crate) const fn tclk_seed(seed: Key, flavor: TclkFlavorId) -> TclkSeed {
     }
 }
 
-/// The persisted state a `configure` payload carries.
+/// The persisted state a `configure` payload carries: what `SetRole` through
+/// `SetApsFrameCounter`, `SetChannel`, `SetNwkUpdateId`, `SetTxPower` and
+/// `SetConcentrator` store.
 pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
     let state = &payload.state;
     let mut entries = vec![

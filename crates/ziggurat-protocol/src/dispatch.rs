@@ -565,21 +565,15 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         Ok(Response::Empty)
     }
 
-    /// Replace any network: its state replaces what the NVRAM holds, for
-    /// `start_network`. This session's capture stops.
+    /// Replace any network, for `start_network`: a `FactoryReset`, then every field and
+    /// setting of the new network, stored as their own requests store them. The
+    /// neighbors of the old network are not told.
     async fn handle_configure(
         &self,
         request: ConfigurePayload,
         capture_change: &mut Option<CaptureChange<P::RxStream>>,
     ) -> Result<Response, Error> {
-        *capture_change = Some(CaptureChange::Stop);
-
-        // The new network replaces the old one here only: the neighbors are not told
-        if let Err(e) = self.ziggurat().forget().await {
-            tracing::warn!("Failed to clear the frame-pending table: {e}");
-            return Err(Status::RadioError.into());
-        }
-
+        self.handle_factory_reset(capture_change).await?;
         self.write_state(bridge::configure_state(&request)).await
     }
 
