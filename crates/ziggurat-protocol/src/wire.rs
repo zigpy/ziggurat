@@ -121,6 +121,7 @@ pub enum NotificationCommand {
     ApsDecryptFailure = 0x33,
     RouteRecord = 0x34,
     ChannelChanged = 0x35,
+    UpdateIdChanged = 0x36,
 }
 
 impl From<NotificationCommand> for u8 {
@@ -908,11 +909,17 @@ pub struct ApsFrameCounterPayload {
     pub frame_counter: u32,
 }
 
-/// The channel and update ID, sent before the stack changes either
+/// The channel, sent before the stack changes it
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct ChannelChangedPayload {
     pub channel: u8,
+}
+
+/// The update ID, sent before the stack changes it
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct UpdateIdChangedPayload {
     pub nwk_update_id: u8,
 }
 
@@ -1135,6 +1142,7 @@ pub enum Notification {
     RouteRecord(RouteRecordPayload),
     ApsFrameCounter(ApsFrameCounterPayload),
     ChannelChanged(ChannelChangedPayload),
+    UpdateIdChanged(UpdateIdChangedPayload),
 }
 
 impl Notification {
@@ -1157,6 +1165,7 @@ impl Notification {
             Self::RouteRecord(_) => (NotificationCommand::RouteRecord, 0),
             Self::ApsFrameCounter(_) => (NotificationCommand::ApsFrameCounter, 0),
             Self::ChannelChanged(_) => (NotificationCommand::ChannelChanged, 0),
+            Self::UpdateIdChanged(_) => (NotificationCommand::UpdateIdChanged, 0),
         };
         let mut bytes = envelope(FrameType::Notification, command.into(), request_id);
         let fits = match self {
@@ -1175,6 +1184,7 @@ impl Notification {
             Self::RouteRecord(payload) => append(&mut bytes, payload),
             Self::ApsFrameCounter(payload) => append(&mut bytes, payload),
             Self::ChannelChanged(payload) => append(&mut bytes, payload),
+            Self::UpdateIdChanged(payload) => append(&mut bytes, payload),
         };
         fits.then_some(bytes)
     }

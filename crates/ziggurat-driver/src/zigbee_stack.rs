@@ -698,9 +698,12 @@ pub enum ZigbeeNotification {
     /// A new outgoing APS security frame counter reservation; the client persists it to
     /// prevent a rollback on restart
     ApsFrameCounterUpdate { frame_counter: u32 },
-    /// The channel or the update ID is about to change; the client persists both
-    /// before the stack applies them
-    ChannelChanged { channel: u8, update_id: u8 },
+    /// The channel is about to change; the client persists it before the stack applies
+    /// it
+    ChannelChanged { channel: u8 },
+    /// The update ID is about to change; the client persists it before the stack applies
+    /// it
+    UpdateIdChanged { update_id: u8 },
     /// A device left the network. The EUI64 is unknown when the leaving device never
     /// made it into the address map. `reason` records how we learned of the departure.
     DeviceLeft {
@@ -1647,10 +1650,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// return to the new channel. The channel is stored first.
     pub async fn set_channel(&self, channel: u8) -> Result<(), StackError> {
         let _change = self
-            .store_network_change(|core| Persisted::Channel {
-                channel,
-                update_id: core.nib.update_id,
-            })
+            .store_network_change([Persisted::Channel(channel)])
             .await?;
         self.retune(channel).await?;
         Ok(())
@@ -1668,10 +1668,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// update id is stored first.
     pub async fn set_nwk_update_id(&self, update_id: u8) -> Result<(), ShutDown> {
         let _change = self
-            .store_network_change(|core| Persisted::Channel {
-                channel: core.nib.channel,
-                update_id,
-            })
+            .store_network_change([Persisted::UpdateId(update_id)])
             .await?;
         self.core().nib.update_id = update_id;
         Ok(())

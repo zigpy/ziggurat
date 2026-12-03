@@ -68,8 +68,10 @@ impl Nvram for VirtualNvram {
 /// What to tell the clients once `persisted` is committed.
 fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
     match persisted {
-        Persisted::Channel { channel, update_id } => Some(ZigbeeNotification::ChannelChanged {
-            channel: *channel,
+        Persisted::Channel(channel) => {
+            Some(ZigbeeNotification::ChannelChanged { channel: *channel })
+        }
+        Persisted::UpdateId(update_id) => Some(ZigbeeNotification::UpdateIdChanged {
             update_id: *update_id,
         }),
         Persisted::NwkFrameCounter(frame_counter) => Some(ZigbeeNotification::FrameCounterUpdate {
@@ -89,7 +91,8 @@ fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
         // the transmit power itself.
         Persisted::Network(_)
         | Persisted::TxPower(_)
-        | Persisted::NetworkManager { .. }
+        | Persisted::NetworkManager(_)
+        | Persisted::ChannelMask(_)
         | Persisted::Child { .. }
         | Persisted::Address { .. }
         | Persisted::Route { .. }
@@ -111,9 +114,11 @@ fn write_notification(persisted: Option<&Persisted>) -> Option<ZigbeeNotificatio
         None
         | Some(
             Persisted::Network(_)
-            | Persisted::Channel { .. }
+            | Persisted::Channel(_)
+            | Persisted::UpdateId(_)
             | Persisted::TxPower(_)
-            | Persisted::NetworkManager { .. }
+            | Persisted::NetworkManager(_)
+            | Persisted::ChannelMask(_)
             | Persisted::NwkFrameCounter(_)
             | Persisted::ApsFrameCounter(_)
             | Persisted::LinkKey { .. }
