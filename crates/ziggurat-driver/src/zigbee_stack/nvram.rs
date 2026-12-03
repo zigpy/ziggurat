@@ -9,14 +9,16 @@ use core::future::{Future, poll_fn};
 use core::task::{Poll, Waker};
 
 use thiserror::Error;
-use ziggurat_ieee_802154::types::Nwk;
+use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::flat_map::FlatMap;
+use ziggurat_zigbee::nwk::NwkDeviceType;
+use ziggurat_zigbee::nwk::routing;
 
 use crate::runtime::{Runtime, Spawn};
 use crate::sync::{Mutex, Notify};
 
-use super::{Persisted, ZigbeeStack};
+use super::{Persisted, ZigbeeCore, ZigbeeStack};
 
 /// Non-volatile storage of persisted state.
 // A new network is stored into an erased NVRAM with `Network` last, so a `load` that
@@ -43,9 +45,21 @@ pub trait Nvram: Send {
     fn erase_all(&mut self) -> impl Future<Output = ()> + Send;
 }
 
-/// Which piece of state: the key of a non-critical write, or of a deletion.
+/// Which piece of state: a single value, or a table row with the identity of the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistedKey {
+    Network,
+    Channel,
+    UpdateId,
+    TxPower,
+    NetworkManager,
+    ChannelMask,
+    NwkFrameCounter,
+    ApsFrameCounter,
+    LinkKey(Eui64),
+    Child(Eui64),
+    Address(Eui64),
+    Route(Nwk),
     SourceRoute(Nwk),
 }
 
@@ -206,17 +220,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.outbox.mark_dirty(key);
     }
 
-    /// The current value of a non-critical key, `None` if it is gone.
+    /// The current value of a table row, `None` if it is gone.
     fn persisted_value(&self, key: PersistedKey) -> Option<Persisted> {
-        match key {
-            PersistedKey::SourceRoute(destination) => {
-                let relays = self.core().nib.routing.route_record(destination)?.to_vec();
-                Some(Persisted::SourceRoute {
-                    destination,
-                    relays,
-                })
-            }
-        }
+        row_value(&self.core(), key)
     }
 
     /// Spawn the task that hands queued state to `nvram`. `shutdown` stops it last, once
@@ -257,5 +263,68 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 Work::Stop => return,
             }
         }
+    }
+}
+
+/// The value of the table row under `key` in `core`, `None` if it is gone.
+fn row_value(core: &ZigbeeCore, key: PersistedKey) -> Option<Persisted> {
+    match key {
+        PersistedKey::LinkKey(ieee) => {
+            let aps = &core.aib.aps_security;
+            let (_, entry) = aps.device_keys().find(|(partner, _)| *partner == ieee)?;
+            Some(Persisted::LinkKey {
+                ieee,
+                key: entry.key.clone(),
+                rx_counter: aps.incoming_frame_counter(ieee).unwrap_or(0),
+            })
+        }
+        PersistedKey::Child(ieee) => {
+            // Router children need no restore: their next link status recreates them
+            let entry = core.nib.neighbors.entries().find(|entry| {
+                entry.extended_address == ieee
+                    && entry.is_child()
+                    && entry.device_type == NwkDeviceType::EndDevice
+            })?;
+            Some(Persisted::Child {
+                ieee,
+                nwk: entry.network_address,
+                device_type: entry.device_type,
+                rx_on_when_idle: entry.rx_on_when_idle,
+            })
+        }
+        PersistedKey::Address(ieee) => {
+            let (_, nwk) = core
+                .nib
+                .address_map
+                .entries()
+                .find(|(entry_ieee, _)| *entry_ieee == ieee)?;
+            Some(Persisted::Address { ieee, nwk })
+        }
+        PersistedKey::Route(destination) => {
+            let entry = core.nib.routing.entries().find(|entry| {
+                entry.destination == destination && matches!(entry.status, routing::Status::Active)
+            })?;
+            Some(Persisted::Route {
+                destination,
+                next_hop: entry.next_hop_address,
+                path_cost: entry.path_cost,
+            })
+        }
+        PersistedKey::SourceRoute(destination) => {
+            let relays = core.nib.routing.route_record(destination)?.to_vec();
+            Some(Persisted::SourceRoute {
+                destination,
+                relays,
+            })
+        }
+        // Single values are committed with their value, never marked dirty
+        PersistedKey::Network
+        | PersistedKey::Channel
+        | PersistedKey::UpdateId
+        | PersistedKey::TxPower
+        | PersistedKey::NetworkManager
+        | PersistedKey::ChannelMask
+        | PersistedKey::NwkFrameCounter
+        | PersistedKey::ApsFrameCounter => unreachable!("{key:?} is never marked dirty"),
     }
 }

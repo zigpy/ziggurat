@@ -62,11 +62,7 @@ impl Nvram for VirtualNvram {
         let Some(staged) = &mut self.staged else {
             return;
         };
-        match key {
-            PersistedKey::SourceRoute(destination) => staged.retain(|persisted| {
-                !matches!(persisted, Persisted::SourceRoute { destination: stored, .. } if *stored == destination)
-            }),
-        }
+        staged.retain(|persisted| persisted.key() != key);
     }
 
     async fn erase_all(&mut self) {
