@@ -297,7 +297,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
                     Err(Status::RadioError.into())
                 }
             },
-            Request::Shutdown => self.handle_shutdown().await,
+            Request::Shutdown => self.handle_shutdown(capture_change).await,
             Request::Configure(payload) => self.handle_configure(payload).await,
             Request::LoadKeyTable(payload) => {
                 bridge::apply_key_table(&*self.loadable()?, payload);
@@ -493,8 +493,14 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
         Ok(Response::Empty)
     }
 
-    /// Tear the stack fully down. Its tracked sends settle as cancelled.
-    async fn handle_shutdown(&self) -> Result<Response, Error> {
+    /// Tear the stack fully down and stop this session's capture. The stack's tracked
+    /// sends settle as cancelled.
+    async fn handle_shutdown(
+        &self,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
+        *capture_change = Some(CaptureChange::Stop);
+
         if let Err(e) = self.ziggurat().shutdown().await {
             tracing::warn!("Failed to clear the frame-pending table: {e}");
             return Err(Status::RadioError.into());
