@@ -585,6 +585,12 @@ impl Routing {
         }
     }
 
+    /// Restore one stored source route, without the routes to its relays that a
+    /// received route record implies: those are stored as their own entries.
+    pub fn restore_route_record(&mut self, destination: Nwk, relays: Vec<Nwk>) {
+        self.replace_route_record(destination, relays);
+    }
+
     /// Store one source route, returning whether it differs from the one it replaces.
     fn replace_route_record(&mut self, destination: Nwk, relays: Vec<Nwk>) -> bool {
         let changed = self.route_record_table.get(&destination) != Some(&relays);

@@ -276,8 +276,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         .routing
                         .store_route_record(source, cmd.relays.clone());
 
-                    if change.source {
-                        self.mark_dirty(PersistedKey::SourceRoute(source));
+                    // The routes to the relays it implies are stored as their own
+                    // entries, so a restore needs no order
+                    if change.any {
+                        for destination in
+                            core::iter::once(source).chain(cmd.relays.iter().copied())
+                        {
+                            self.mark_dirty(PersistedKey::SourceRoute(destination));
+                        }
                     }
 
                     // Sends held for the device, or for a relay on its path, can now be

@@ -306,7 +306,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 destination,
                 relays,
             } => {
-                core.nib.routing.store_route_record(destination, relays);
+                core.nib.routing.restore_route_record(destination, relays);
             }
         }
     }
