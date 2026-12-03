@@ -321,6 +321,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
             },
             Request::Shutdown => self.handle_shutdown(capture_change).await,
             Request::Leave => self.handle_leave(capture_change).await,
+            #[allow(deprecated)]
             Request::Configure(payload) => self.handle_configure(payload, capture_change).await,
             Request::FactoryReset => self.handle_factory_reset(capture_change).await,
             Request::SetRole(payload) => {
