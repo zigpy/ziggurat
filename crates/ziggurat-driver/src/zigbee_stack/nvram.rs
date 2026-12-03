@@ -28,12 +28,9 @@ pub trait Nvram: Send {
     /// depends on it until then.
     fn commit(&mut self, persisted: Persisted) -> impl Future<Output = ()> + Send;
 
-    /// The current value of a non-critical key, or `None` if it was deleted.
-    fn write(
-        &mut self,
-        key: PersistedKey,
-        persisted: Option<Persisted>,
-    ) -> impl Future<Output = ()> + Send;
+    /// Store non-critical state. A later write or erase of the same key may replace it,
+    /// and a loss is acceptable.
+    fn write(&mut self, persisted: Persisted) -> impl Future<Output = ()> + Send;
 
     /// Every piece of state the NVRAM holds, in any order.
     fn load(&mut self) -> impl Future<Output = Vec<Persisted>> + Send;
@@ -255,10 +252,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     nvram.commit(persisted).await;
                     self.outbox.stored(ticket);
                 }
-                Work::Write(key) => {
-                    let persisted = self.persisted_value(key);
-                    nvram.write(key, persisted).await;
-                }
+                Work::Write(key) => match self.persisted_value(key) {
+                    Some(persisted) => nvram.write(persisted).await,
+                    None => nvram.erase(key).await,
+                },
                 Work::Wait => self.outbox.wake.notified().await,
                 Work::Stop => return,
             }
