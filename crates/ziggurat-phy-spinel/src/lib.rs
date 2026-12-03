@@ -506,7 +506,13 @@ impl<R: Runtime> RadioPhy for SpinelPhy<R> {
     }
 
     async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
-        set_spinel_prop(&self.client, SpinelPropertyId::PhyTxPower, &[dbm as u8]).await?;
+        let (response, value) =
+            set_spinel_prop(&self.client, SpinelPropertyId::PhyTxPower, &[dbm as u8]).await?;
+        if response != SpinelPropertyId::PhyTxPower {
+            return Err(RadioError::Rejected(format!(
+                "transmit power {dbm} dBm rejected: {response:?}={value:02X?}"
+            )));
+        }
         Ok(())
     }
 
