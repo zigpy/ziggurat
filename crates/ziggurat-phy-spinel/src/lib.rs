@@ -124,7 +124,8 @@ impl<T: Send> Receiver<T> for QueueRx<T> {
 }
 
 /// The queues of a stream's subscribers. Every item reaches every subscriber, each
-/// through its own queue; a dropped subscription is pruned on the next delivery.
+/// through its own queue; a dropped subscription is pruned on the next delivery or
+/// subscription.
 struct SlotState<T> {
     queues: Vec<Weak<Queue<T>>>,
     /// The link ended. A later subscription gets a stream that has already ended.
@@ -146,6 +147,7 @@ fn subscribe<T>(slot: &Slot<T>, name: &'static str, capacity: usize) -> QueueRx<
     if slot.closed {
         queue.close();
     } else {
+        slot.queues.retain(|queue| queue.strong_count() > 0);
         slot.queues.push(Arc::downgrade(&queue));
     }
     drop(slot);
