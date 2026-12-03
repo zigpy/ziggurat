@@ -685,8 +685,8 @@ pub struct SetManufacturerCodesPayload {
 }
 
 /// Become a concentrator, advertising many-to-one routes to the node and
-/// source-routing through the route records they bring back, or stop being one. It
-/// takes effect at once.
+/// source-routing through the route records they bring back, or stop being one. A
+/// running network takes it at once; otherwise it is stored for the next start.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct ConcentratorPayload {
@@ -694,7 +694,8 @@ pub struct ConcentratorPayload {
     pub reserved: u7,
 }
 
-/// Set the radio's transmit power in dBm. It takes effect at once.
+/// Set the radio's transmit power in dBm. A running network takes it at once; otherwise
+/// it is stored for the next start.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct TxPowerPayload {

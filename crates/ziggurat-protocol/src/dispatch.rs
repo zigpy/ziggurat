@@ -425,7 +425,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
                 Ok(Response::Empty)
             }
             Request::SetConcentrator(payload) => {
-                self.running()?.set_concentrator(payload.enabled);
+                self.ziggurat().set_concentrator(payload.enabled).await;
                 Ok(Response::Empty)
             }
             Request::SetTxPower(payload) => self.handle_set_tx_power(payload).await,
@@ -592,9 +592,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
     }
 
     async fn handle_set_channel(&self, request: ChannelPayload) -> Result<Response, Error> {
-        let stack = self.running()?;
-
-        match stack.set_channel(request.channel).await {
+        match self.ziggurat().set_channel(request.channel).await {
             Ok(()) => Ok(Response::Empty),
             Err(StackError::Radio(e)) => {
                 tracing::warn!("set_channel failed: {e}");
@@ -605,9 +603,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
     }
 
     async fn handle_set_tx_power(&self, request: TxPowerPayload) -> Result<Response, Error> {
-        let stack = self.running()?;
-
-        match stack.set_tx_power(request.dbm).await {
+        match self.ziggurat().set_tx_power(request.dbm).await {
             Ok(()) => Ok(Response::Empty),
             Err(e) => {
                 tracing::warn!("Failed to set the transmit power: {e}");
@@ -620,9 +616,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         &self,
         request: NwkUpdateIdPayload,
     ) -> Result<Response, Error> {
-        let stack = self.running()?;
-
-        stack
+        self.ziggurat()
             .set_nwk_update_id(request.nwk_update_id)
             .await
             .map_err(|ShutDown| Status::NotStarted)?;

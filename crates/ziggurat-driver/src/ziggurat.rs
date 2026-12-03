@@ -16,7 +16,7 @@ use ziggurat_zigbee::zcl::application::Application;
 use crate::runtime::Runtime;
 use crate::sync::{AsyncMutex, Mutex, Notify};
 use crate::zigbee_stack::{
-    Nvram, Persisted, StackError, Tunables, ZigbeeNotification, ZigbeeStack,
+    Nvram, Persisted, ShutDown, StackError, Tunables, ZigbeeNotification, ZigbeeStack,
 };
 
 /// How many network events a subscriber can fall behind before it loses the oldest.
@@ -103,11 +103,63 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             return Err(Busy);
         }
 
+        self.commit(persisted).await;
+        Ok(())
+    }
+
+    /// Move the running network to `channel`, the coordinator's half of a channel
+    /// migration, or store it for the next `start`.
+    pub async fn set_channel(&self, channel: u8) -> Result<(), StackError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        match self.stack() {
+            Some(stack) => stack.set_channel(channel).await,
+            None => {
+                self.commit(Persisted::Channel(channel)).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Change the running network's `nwkUpdateId`, or store it for the next `start`.
+    pub async fn set_nwk_update_id(&self, update_id: u8) -> Result<(), ShutDown> {
+        let _lifecycle = self.lifecycle.lock().await;
+        match self.stack() {
+            Some(stack) => stack.set_nwk_update_id(update_id).await,
+            None => {
+                self.commit(Persisted::UpdateId(update_id)).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Change the running network's transmit power, or store it for the next `start`.
+    pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        match self.stack() {
+            Some(stack) => stack.set_tx_power(dbm).await,
+            None => {
+                self.commit(Persisted::TxPower(dbm)).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Make the running network a concentrator or stop it being one, or store the
+    /// setting for the next `start`.
+    pub async fn set_concentrator(&self, enabled: bool) {
+        let _lifecycle = self.lifecycle.lock().await;
+        match self.stack() {
+            Some(stack) => stack.set_concentrator(enabled),
+            None => self.commit(Persisted::Concentrator(enabled)).await,
+        }
+    }
+
+    /// Store `persisted` in the NVRAM. The caller holds the lifecycle lock, and no
+    /// stack runs.
+    async fn commit(&self, persisted: Persisted) {
         let mut nvram = self.take_nvram();
         nvram.commit(persisted).await;
         *self.nvram.lock() = Some(nvram);
-
-        Ok(())
     }
 
     /// Build a stack from what the NVRAM holds, hand it the NVRAM, and start its network.
