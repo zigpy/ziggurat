@@ -115,11 +115,12 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Server<P, R> {
 
         let handle_requests = async {
             loop {
-                let next = match select(pin!(requests.recv()), pin!(session.client_gone.notified()))
+                // A failed write wins over the requests already buffered
+                let next = match select(pin!(session.client_gone.notified()), pin!(requests.recv()))
                     .await
                 {
-                    Either::Left((request, _)) => request,
-                    Either::Right(((), _)) => None,
+                    Either::Left(((), _)) => None,
+                    Either::Right((request, _)) => request,
                 };
                 let Some(request) = next else {
                     break;
