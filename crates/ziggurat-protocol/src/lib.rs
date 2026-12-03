@@ -4,8 +4,8 @@
 //! frames). Shared by the embedded firmware and the host server.
 //!
 //! [`wire`] is the pure codec (enums, headers, payload structs, frame builders);
-//! [`bridge`] maps those payloads to and from a live `ZigbeeStack`; [`dispatch`] routes
-//! requests to the stack and queues the replies on an [`outbound::Outbound`].
+//! [`bridge`] maps those payloads to and from a live `ZigbeeStack`; [`dispatch`] serves
+//! each connection as a session on the shared node.
 
 #![no_std]
 
@@ -15,7 +15,7 @@ use alloc::string::String;
 
 pub mod bridge;
 pub mod dispatch;
-pub mod outbound;
+mod outbound;
 pub mod send_tracker;
 pub mod wire;
 

@@ -72,8 +72,7 @@ use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpa
 use ziggurat_ieee_802154::types::Eui64;
 use ziggurat_phy::{RadioError, TxResult};
 use ziggurat_phy_otlink::OtLinkPhy;
-use ziggurat_protocol::dispatch::{App, Platform};
-use ziggurat_protocol::outbound::Outbound;
+use ziggurat_protocol::dispatch::{Closed, Frames, Platform, Requests, Server};
 use ziggurat_zigbee::zcl::application::Application;
 
 use link_ops::LINK_OPS;
@@ -344,10 +343,7 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
         EmbassySpawner::new(spawner),
         Application::default,
     ));
-    let mut app = App::new(node, EmbassySpawner::new(spawner), OtPlatform);
-    spawner.spawn(host_pump(app.outbound()).unwrap());
-
-    app.emit_hello();
+    let server = Server::new(node, OtPlatform);
 
     let mut reset_info = [0u8; 512];
     let len = unsafe {
@@ -355,25 +351,32 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     };
     if let Ok(message) = core::str::from_utf8(&reset_info[..len]) {
         if !message.is_empty() {
-            app.emit_last_reset(message);
+            server.set_last_reset(message);
         }
     }
 
-    loop {
-        let frame = INBOUND.receive().await;
-        app.handle_frame(&frame).await;
+    // The tunnel never closes: one session for the firmware's lifetime
+    server.serve(TunnelRequests, &mut TunnelFrames).await;
+}
+
+/// Requests from the host tunnel.
+struct TunnelRequests;
+
+impl Requests for TunnelRequests {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        Some(INBOUND.receive().await)
     }
 }
 
-/// Drain outbound frames into the host tunnel, honoring NCP-buffer backpressure.
-#[embassy_executor::task]
-async fn host_pump(outbound: Arc<Outbound>) {
-    loop {
-        let line = outbound.recv().await;
+/// Frames into the host tunnel, honoring NCP-buffer backpressure.
+struct TunnelFrames;
+
+impl Frames for TunnelFrames {
+    async fn send(&mut self, frame: Vec<u8>) -> Result<(), Closed> {
         loop {
             HOST_READY.reset();
-            if unsafe { platform::ziggurat_platform_host_send(line.as_ptr(), line.len()) } {
-                break;
+            if unsafe { platform::ziggurat_platform_host_send(frame.as_ptr(), frame.len()) } {
+                return Ok(());
             }
             HOST_READY.wait().await;
         }

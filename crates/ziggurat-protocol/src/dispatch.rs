@@ -1,24 +1,25 @@
-//! The request dispatcher: it routes each inbound request to the [`Node`] and queues the
-//! replies, streamed events and notifications on the [`App`]'s [`Outbound`].
+//! The request server: one session per connection, all on one shared [`Node`].
 //!
-//! The board hooks (the hardware EUI-64, the version string, the hard reset) enter
-//! through [`Platform`]; the transport feeds [`App::handle_frame`] and drains
-//! [`App::outbound`].
+//! A session routes its client's requests to the node, and writes the replies, streamed
+//! events, send confirmations, captured packets and network events back to the client.
+//!
+//! A transport turns each connection into [`Requests`] and [`Frames`] and runs
+//! [`Server::serve`] on them. The board hooks (the hardware EUI-64, the version string,
+//! the hard reset) enter through [`Platform`].
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::future::Future;
+use core::future::{pending, Future};
 use core::pin::pin;
 use core::time::Duration;
 
-use futures::future::{join, select, Either};
-use ziggurat_driver::node::{Node, NodeState, Stack, StartError};
-use ziggurat_driver::runtime::{Runtime, Spawn};
+use futures::future::{join, join4, select, Either};
+use ziggurat_driver::node::{Node, NodeState, Stack, StartError, Subscription};
+use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
-use ziggurat_driver::zigbee_stack::{SendHandle, ShutDown, ZigbeeStack};
+use ziggurat_driver::zigbee_stack::{SendHandle, ZigbeeStack};
 use ziggurat_ieee_802154::types::Eui64;
-use ziggurat_phy::{RadioError, RadioPhy, Receiver};
+use ziggurat_phy::{RadioError, RadioPhy, Receiver, RxFrame};
 
 use crate::bridge;
 use crate::outbound::Outbound;
@@ -32,7 +33,7 @@ use crate::wire::{
     Status, PROTOCOL_VERSION,
 };
 
-/// What the board running the dispatcher provides: its runtime and its hooks.
+/// What the board running the server provides: its runtime and its hooks.
 pub trait Platform: Send + Sync {
     /// The runtime the node runs on.
     type Runtime: Runtime<Spawner: Clone>;
@@ -54,56 +55,47 @@ pub trait Platform: Send + Sync {
     }
 }
 
-type Spawner<N> = <<N as Platform>::Runtime as Runtime>::Spawner;
-
-/// A running packet capture.
-struct Capture {
-    stop: Arc<Notify>,
-    /// Notified once the capture task has returned.
-    done: Arc<Notify>,
+/// Where a session's requests come from, one frame each.
+pub trait Requests: Send {
+    /// The next request, or `None` once the client is gone.
+    fn recv(&mut self) -> impl Future<Output = Option<Vec<u8>>> + Send;
 }
 
-/// The dispatcher's state, owned by the task that feeds it requests.
-pub struct App<P: RadioPhy, N: Platform> {
+/// Where a session's frames go.
+pub trait Frames: Send {
+    /// Write one frame. An error means the client is gone.
+    fn send(&mut self, frame: Vec<u8>) -> impl Future<Output = Result<(), Closed>> + Send;
+}
+
+/// The client is gone.
+#[derive(Debug)]
+pub struct Closed;
+
+/// Serves any number of sessions on one node.
+pub struct Server<P: RadioPhy, N: Platform> {
     node: Arc<Node<P, N::Runtime>>,
-    /// Runs the capture task.
-    spawner: Spawner<N>,
     platform: N,
-    capture: Option<Capture>,
-    /// Shared between the dispatcher and the confirm reactor. There is one client, so
-    /// one tracker.
-    sends: Arc<Mutex<SendTracker>>,
-    outbound: Arc<Outbound>,
+    /// The previous reset's diagnostic, for the first session only.
+    last_reset: Mutex<Option<Vec<u8>>>,
 }
 
-impl<P: RadioPhy, N: Platform> App<P, N> {
-    pub fn new(node: Arc<Node<P, N::Runtime>>, spawner: Spawner<N>, platform: N) -> Self {
-        let outbound = Arc::new(Outbound::new());
-
-        let mut notifications = node.notifications();
-        let forwarded = outbound.clone();
-        spawner.spawn(Box::pin(async move {
-            loop {
-                let notification = notifications.recv().await;
-                if let Some(frame) = bridge::notification_frame(&notification) {
-                    forwarded.push(frame);
-                }
-            }
-        }));
-
+impl<P: RadioPhy, N: Platform> Server<P, N> {
+    pub const fn new(node: Arc<Node<P, N::Runtime>>, platform: N) -> Self {
         Self {
             node,
-            spawner,
             platform,
-            capture: None,
-            sends: Arc::new(Mutex::new(SendTracker::new(Arc::new(Notify::new())))),
-            outbound,
+            last_reset: Mutex::new(None),
         }
     }
 
-    /// The frames bound for the client, for the transport to drain.
-    pub fn outbound(&self) -> Arc<Outbound> {
-        self.outbound.clone()
+    /// Report an abnormal previous reset (a fault or a panic) to the first session,
+    /// after its hello. The message is truncated so the frame always fits.
+    pub fn set_last_reset(&self, message: &str) {
+        let message = &message.as_bytes()[..message.len().min(255)];
+        *self.last_reset.lock() = Notification::LastReset(LastResetPayload {
+            message: message.to_vec(),
+        })
+        .frame();
     }
 
     /// The `hello` notification, saying whether a stack is configured.
@@ -116,44 +108,152 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         .expect("a hello always fits")
     }
 
-    /// The unsolicited hello, sent once at startup.
-    pub fn emit_hello(&self) {
-        self.outbound.push(self.hello());
+    /// Run one session until its client is gone. Requests are handled in order. Once
+    /// `requests` ends, the frames already queued are written before this returns.
+    pub async fn serve(&self, mut requests: impl Requests, frames: &mut impl Frames) {
+        let session = Session {
+            server: self,
+            outbound: Outbound::new(),
+            sends: Mutex::new(SendTracker::new(Arc::new(Notify::new()))),
+            capture_change: Mutex::new(None),
+            capture_changed: Notify::new(),
+        };
+        // Subscribed before the hello, so no network event falls between the two
+        let notifications = self.node.notifications();
+
+        session.outbound.send(self.hello()).await;
+        let last_reset = self.last_reset.lock().take();
+        if let Some(frame) = last_reset {
+            session.outbound.send(frame).await;
+        }
+
+        let handle_requests = async {
+            while let Some(request) = requests.recv().await {
+                session.handle_frame(&request).await;
+            }
+
+            // `write_frames` writes what is queued, then the session ends
+            session.outbound.close();
+            pending::<()>().await;
+        };
+        let sources = join4(
+            handle_requests,
+            session.forward_confirmations(),
+            session.forward_notifications(notifications),
+            session.forward_captures(),
+        );
+
+        select(pin!(session.write_frames(frames)), pin!(sources)).await;
+    }
+}
+
+/// A change to the session's packet capture, made by a request.
+enum CaptureChange<C> {
+    Start(RequestId, C),
+    Stop,
+}
+
+/// What one connection owns, for as long as it is served.
+struct Session<'a, P: RadioPhy, N: Platform> {
+    server: &'a Server<P, N>,
+    /// Every frame bound for the client, in the order it is written.
+    outbound: Outbound,
+    /// The sends of this session, by its request IDs. Its wake says a send resolved.
+    sends: Mutex<SendTracker>,
+    /// Set after the reply of the request that made the change.
+    capture_change: Mutex<Option<CaptureChange<P::RxStream>>>,
+    capture_changed: Notify,
+}
+
+impl<P: RadioPhy, N: Platform> Session<'_, P, N> {
+    fn node(&self) -> &Node<P, N::Runtime> {
+        &self.server.node
     }
 
-    /// Start a session for a newly connected client. Stops the previous client's
-    /// capture, drops the frames queued and the sends tracked for it, and returns the
-    /// hello that the new client must receive before any queued frame.
-    pub async fn new_session(&mut self) -> Vec<u8> {
-        self.stop_capture().await;
-
-        // The confirm reactor queues under the tracker lock, so no confirm for the
-        // previous client can land after the clear
-        let mut sends = self.sends.lock();
-        self.outbound.clear();
-        *sends = SendTracker::new(sends.wake());
-        drop(sends);
-
-        self.hello()
-    }
-
-    /// The unsolicited last-reset diagnostic, sent once after `hello` when the
-    /// previous reset was abnormal (a fault or a panic). The message is truncated so
-    /// the frame always fits.
-    pub fn emit_last_reset(&self, message: &str) {
-        let message = &message.as_bytes()[..message.len().min(255)];
-        let frame = Notification::LastReset(LastResetPayload {
-            message: message.to_vec(),
-        })
-        .frame();
-        if let Some(frame) = frame {
-            self.outbound.push(frame);
+    /// Write the queued frames to the client. Returns once the client is gone, or once
+    /// the queue is closed and empty.
+    async fn write_frames(&self, frames: &mut impl Frames) {
+        while let Some(frame) = self.outbound.recv().await {
+            if frames.send(frame).await.is_err() {
+                return;
+            }
         }
     }
 
-    /// Dispatch one inbound frame; every path emits exactly one response or error,
+    /// Queue a confirmation for each tracked send that resolved.
+    async fn forward_confirmations(&self) {
+        let confirmed = self.sends.lock().wake();
+        loop {
+            confirmed.notified().await;
+
+            let confirms: Vec<Vec<u8>> = {
+                let mut sends = self.sends.lock();
+                core::iter::from_fn(|| sends.next_confirm())
+                    .filter_map(|confirm| confirm.frame())
+                    .collect()
+            };
+            for frame in confirms {
+                self.outbound.send(frame).await;
+            }
+        }
+    }
+
+    /// Queue the node's network events. While the queue is full, the subscription
+    /// drops the oldest events.
+    async fn forward_notifications(&self, mut notifications: Subscription) {
+        loop {
+            let event = notifications.recv().await;
+            if let Some(frame) = bridge::notification_frame(&event) {
+                self.outbound.send(frame).await;
+            }
+        }
+    }
+
+    /// Queue the packets of this session's capture. While the queue is full, the
+    /// radio drops the frames the capture has not read.
+    async fn forward_captures(&self) {
+        let mut capture: Option<(RequestId, P::RxStream)> = None;
+        loop {
+            // A replaced capture's stream is dropped here, which ends it
+            let change = self.capture_change.lock().take();
+            match change {
+                Some(CaptureChange::Start(request_id, frames)) => {
+                    capture = Some((request_id, frames));
+                }
+                Some(CaptureChange::Stop) => capture = None,
+                None => {}
+            }
+
+            let frame = {
+                let changed = pin!(self.capture_changed.notified());
+                let next = pin!(next_captured(&mut capture));
+                match select(changed, next).await {
+                    // Applied at the top of the loop
+                    Either::Left(_) => continue,
+                    Either::Right((frame, _)) => frame,
+                }
+            };
+
+            let (Some(frame), Some((request_id, _))) = (frame, &capture) else {
+                // The stream ended
+                capture = None;
+                continue;
+            };
+            let event = Event::CapturedPacket(CapturedPacketPayload {
+                channel: frame.channel,
+                rssi: frame.rssi,
+                lqi: frame.lqi,
+                psdu: frame.psdu.to_vec(),
+            });
+            if let Some(frame) = event.frame(*request_id) {
+                self.outbound.send(frame).await;
+            }
+        }
+    }
+
+    /// Handle one inbound frame; every path queues exactly one response or error,
     /// preceded by any streamed events.
-    pub async fn handle_frame(&mut self, bytes: &[u8]) {
+    async fn handle_frame(&self, bytes: &[u8]) {
         let Some((header, consumed)) = Header::parse(bytes) else {
             tracing::warn!("Inbound frame is shorter than a header");
             return;
@@ -163,8 +263,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
 
         if header.frame_type != FrameType::Request {
             tracing::warn!("Inbound frame is not a request");
-            self.outbound
-                .send(Error::from(Status::InvalidRequest).frame(header.command, request_id))
+            self.send_frame(Error::from(Status::InvalidRequest).frame(header.command, request_id))
                 .await;
             return;
         }
@@ -173,8 +272,12 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             .map_err(|_| Error::from(Status::UnknownCommand))
             .and_then(|command| Request::parse(command, payload));
 
+        let mut capture_change = None;
         let reply = match request {
-            Ok(request) => self.dispatch(request_id, request).await,
+            Ok(request) => {
+                self.dispatch(request_id, request, &mut capture_change)
+                    .await
+            }
             Err(e) => Err(e),
         };
 
@@ -182,22 +285,29 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             Ok(response) => response.frame(header.command, request_id),
             Err(e) => e.frame(header.command, request_id),
         };
-        self.outbound.send(frame).await;
+        self.send_frame(frame).await;
+
+        // Captured packets follow the reply
+        if let Some(change) = capture_change {
+            *self.capture_change.lock() = Some(change);
+            self.capture_changed.notify_one();
+        }
     }
 
     async fn dispatch(
-        &mut self,
+        &self,
         request_id: RequestId,
         request: Request,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
     ) -> Result<Response, Error> {
         match request {
-            Request::Reset(payload) => self.handle_reset(payload).await,
+            Request::Reset(payload) => self.handle_reset(payload, capture_change).await,
             Request::GetFirmwareInfo => Ok(Response::FirmwareInfo(FirmwareInfoPayload {
                 protocol_version: PROTOCOL_VERSION,
-                version: version_string(self.platform.platform_info()).into_bytes(),
+                version: version_string(self.server.platform.platform_info()).into_bytes(),
             })),
             Request::GetHwAddress => Ok(Response::HwAddress(HwAddressPayload {
-                ieee: self.platform.hw_eui64().await,
+                ieee: self.server.platform.hw_eui64().await,
             })),
             Request::Shutdown => self.handle_shutdown().await,
             Request::Configure(payload) => self.handle_configure(payload).await,
@@ -224,7 +334,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             Request::StartNetwork => self.handle_start_network().await,
             Request::GetNetworkInfo => Ok(Response::NetworkInfo(bridge::network_info_payload(
                 &*self.configured()?,
-                matches!(self.node.state(), NodeState::Running(_)),
+                matches!(self.node().state(), NodeState::Running(_)),
             ))),
             Request::ScanKeyTable => {
                 self.scan_table(request_id, |stack| {
@@ -290,7 +400,8 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             Request::EnergyScan(payload) => self.handle_energy_scan(request_id, payload).await,
             Request::NetworkScan(payload) => self.handle_network_scan(request_id, payload).await,
             Request::PacketCapture(payload) => {
-                self.handle_packet_capture(request_id, payload).await
+                self.handle_packet_capture(request_id, payload, capture_change)
+                    .await
             }
             Request::PacketCaptureChannel(payload) => {
                 self.handle_packet_capture_channel(payload).await
@@ -323,7 +434,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
 
     /// The stack, in any state after `configure`.
     fn configured(&self) -> Result<Stack<P, N::Runtime>, Error> {
-        match self.node.state() {
+        match self.node().state() {
             NodeState::Configured(stack) | NodeState::Running(stack) => Ok(stack),
             NodeState::Empty => Err(Status::NotConfigured.into()),
         }
@@ -331,7 +442,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
 
     /// The stack, if it is in the load window (configured but not started).
     fn loadable(&self) -> Result<Stack<P, N::Runtime>, Error> {
-        match self.node.state() {
+        match self.node().state() {
             NodeState::Configured(stack) => Ok(stack),
             NodeState::Running(_) => Err(Status::AlreadyStarted.into()),
             NodeState::Empty => Err(Status::NotConfigured.into()),
@@ -340,16 +451,16 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
 
     /// The stack, if it is running.
     fn running(&self) -> Result<Stack<P, N::Runtime>, Error> {
-        match self.node.state() {
+        match self.node().state() {
             NodeState::Running(stack) => Ok(stack),
             NodeState::Configured(_) => Err(Status::NotStarted.into()),
             NodeState::Empty => Err(Status::NotConfigured.into()),
         }
     }
 
-    // -- sends -------------------------------------------------------------------------
+    // -- output ------------------------------------------------------------------------
 
-    /// Begin tracking a send and nudge the confirm reactor.
+    /// Begin tracking a send and nudge the pump.
     fn track_send(&self, id: RequestId, handle: SendHandle, confirm_kind: ConfirmKind) {
         let wake = {
             let mut tracker = self.sends.lock();
@@ -359,20 +470,28 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         wake.notify_one();
     }
 
+    async fn send_frame(&self, frame: Vec<u8>) {
+        self.outbound.send(frame).await;
+    }
+
     async fn send_event(&self, request_id: RequestId, event: Event) {
         if let Some(frame) = event.frame(request_id) {
-            self.outbound.send(frame).await;
+            self.send_frame(frame).await;
         }
     }
 
     // -- handlers ----------------------------------------------------------------------
 
-    /// Soft reset stops transient radio activity; a hard reset then resets the platform.
-    async fn handle_reset(&mut self, request: ResetPayload) -> Result<Response, Error> {
-        self.stop_capture().await;
+    /// Soft reset stops this session's capture; a hard reset then resets the platform.
+    async fn handle_reset(
+        &self,
+        request: ResetPayload,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
+        *capture_change = Some(CaptureChange::Stop);
 
         if request.hard {
-            if let Err(e) = self.platform.hard_reset().await {
+            if let Err(e) = self.server.platform.hard_reset().await {
                 tracing::warn!("Hard reset failed: {e}");
                 return Err(Status::RadioError.into());
             }
@@ -381,18 +500,9 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         Ok(Response::Empty)
     }
 
-    /// Drop the tracked sends of a stack that shut down: they can no longer resolve.
-    fn forget_sends(&self) {
-        let mut sends = self.sends.lock();
-        *sends = SendTracker::new(sends.wake());
-    }
-
-    /// Tear the stack fully down.
+    /// Tear the stack fully down. Its tracked sends settle as cancelled.
     async fn handle_shutdown(&self) -> Result<Response, Error> {
-        let result = self.node.shutdown().await;
-        self.forget_sends();
-
-        if let Err(e) = result {
+        if let Err(e) = self.node().shutdown().await {
             tracing::warn!("Failed to clear the frame-pending table: {e}");
             return Err(Status::RadioError.into());
         }
@@ -401,8 +511,10 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     }
 
     async fn handle_configure(&self, request: ConfigurePayload) -> Result<Response, Error> {
-        let stack = self.node.configure(bridge::network_config(&request)).await;
-        self.forget_sends();
+        let stack = self
+            .node()
+            .configure(bridge::network_config(&request))
+            .await;
 
         stack
             .state
@@ -421,41 +533,15 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     }
 
     async fn handle_start_network(&self) -> Result<Response, Error> {
-        let stack = match self.node.start().await {
-            Ok(stack) => stack,
-            Err(StartError::NotConfigured) => return Err(Status::NotConfigured.into()),
-            Err(StartError::AlreadyStarted) => return Err(Status::AlreadyStarted.into()),
+        match self.node().start().await {
+            Ok(_) => Ok(Response::Empty),
+            Err(StartError::NotConfigured) => Err(Status::NotConfigured.into()),
+            Err(StartError::AlreadyStarted) => Err(Status::AlreadyStarted.into()),
             Err(StartError::Stack(e)) => {
                 tracing::warn!("Network start failed: {e}");
-                return Err(Status::NetworkStartFailed.into());
+                Err(Status::NetworkStartFailed.into())
             }
-        };
-
-        if let Err(e) = self.spawn_confirm_reactor(&stack) {
-            tracing::warn!("Network start failed: {e}");
-            return Err(Status::NetworkStartFailed.into());
         }
-        Ok(Response::Empty)
-    }
-
-    /// Turn the started stack's resolved sends into confirm frames.
-    fn spawn_confirm_reactor(&self, stack: &Stack<P, N::Runtime>) -> Result<(), ShutDown> {
-        // `forget_sends` emptied the tracker when the previous stack went
-        let wake = self.sends.lock().wake();
-        let sends = self.sends.clone();
-        let outbound = self.outbound.clone();
-        stack.spawn_tracked(|_arc_self| async move {
-            loop {
-                wake.notified().await;
-
-                let mut sends = sends.lock();
-                while let Some(notification) = sends.next_confirm() {
-                    if let Some(frame) = notification.frame() {
-                        outbound.push(frame);
-                    }
-                }
-            }
-        })
     }
 
     /// Stream one table scan: snapshot under the core lock, then stream outside it
@@ -519,7 +605,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     ) -> Result<Response, Error> {
         let duration = Duration::from_millis(u64::from(request.duration_per_channel_ms));
         for channel in request.channels {
-            match self.node.energy_scan(channel, duration).await {
+            match self.node().energy_scan(channel, duration).await {
                 Ok(rssi) => {
                     self.send_event(
                         request_id,
@@ -576,64 +662,23 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         }
     }
 
+    /// Start this session's capture on `channel`, replacing any it has. Captured
+    /// packets follow the reply as events.
     async fn handle_packet_capture(
-        &mut self,
+        &self,
         request_id: RequestId,
         request: ChannelPayload,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
     ) -> Result<Response, Error> {
-        // Already capturing: retune it; don't spawn a second task
-        if self.capture.is_some() {
-            return self.handle_packet_capture_channel(request).await;
-        }
-
-        let mut rx = match self.node.capture(request.channel).await {
-            Ok(rx) => rx,
+        match self.node().capture(request.channel).await {
+            Ok(frames) => {
+                *capture_change = Some(CaptureChange::Start(request_id, frames));
+                Ok(Response::Empty)
+            }
             Err(e) => {
                 tracing::warn!("Capture reconfigure failed: {e}");
-                return Err(Status::RadioError.into());
+                Err(Status::RadioError.into())
             }
-        };
-
-        let stop = Arc::new(Notify::new());
-        let done = Arc::new(Notify::new());
-        self.capture = Some(Capture {
-            stop: stop.clone(),
-            done: done.clone(),
-        });
-
-        let outbound = self.outbound.clone();
-        self.spawner.spawn(Box::pin(async move {
-            loop {
-                let received = pin!(rx.recv());
-                let stopped = pin!(stop.notified());
-                match select(received, stopped).await {
-                    Either::Left((Some(frame), _)) => {
-                        let event = Event::CapturedPacket(CapturedPacketPayload {
-                            channel: frame.channel,
-                            rssi: frame.rssi,
-                            lqi: frame.lqi,
-                            psdu: frame.psdu.to_vec(),
-                        });
-                        // Drop on a full queue: a sniffer must not block.
-                        if let Some(bytes) = event.frame(request_id) {
-                            outbound.push(bytes);
-                        }
-                    }
-                    Either::Left((None, _)) | Either::Right(((), _)) => break,
-                }
-            }
-            done.notify_one();
-        }));
-
-        Ok(Response::Empty)
-    }
-
-    /// Stop any packet capture and wait for its task to return, so that no captured
-    /// packet is queued after this.
-    async fn stop_capture(&mut self) {
-        if let Some(capture) = self.capture.take() {
-            capture.stop.notify_one();
-            capture.done.notified().await;
         }
     }
 
@@ -641,12 +686,22 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         &self,
         request: ChannelPayload,
     ) -> Result<Response, Error> {
-        match self.node.set_capture_channel(request.channel).await {
+        match self.node().set_capture_channel(request.channel).await {
             Ok(()) => Ok(Response::Empty),
             Err(e) => {
                 tracing::warn!("Capture reconfigure failed: {e}");
                 Err(Status::RadioError.into())
             }
         }
+    }
+}
+
+/// The next frame of the capture, if there is one. Never ready without one.
+async fn next_captured<C: Receiver<RxFrame>>(
+    capture: &mut Option<(RequestId, C)>,
+) -> Option<RxFrame> {
+    match capture {
+        Some((_, frames)) => frames.recv().await,
+        None => pending().await,
     }
 }

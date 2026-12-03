@@ -1,88 +1,107 @@
-//! The bounded queue of encoded frames bound for the client. The dispatcher and the
-//! stack's tasks fill it; the transport drains it with [`Outbound::recv`].
+//! A session's bounded queue of frames bound for its client. Every source in the
+//! session (replies, confirmations, network events, captured packets) waits here for
+//! room, so nothing queued is lost; one writer drains it to the connection.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::future::poll_fn;
+use core::task::{Poll, Waker};
 
-use ziggurat_driver::sync::{Mutex, Notify};
+use ziggurat_driver::sync::Mutex;
 
 const OUTBOUND_DEPTH: usize = 64;
 
-/// Encoded frames waiting for the transport, oldest first.
-///
-/// Each wake admits one waiter: only the dispatcher may wait in [`send`](Self::send),
-/// and only the transport may wait in [`recv`](Self::recv).
+/// The sources and the writer all run in the session's one task, so one waker each
+/// for the waiting sources and for the writer wakes everyone that waits.
 pub struct Outbound {
-    frames: Mutex<VecDeque<Vec<u8>>>,
-    readable: Notify,
-    writable: Notify,
+    state: Mutex<State>,
+}
+
+struct State {
+    /// Oldest first.
+    frames: VecDeque<Vec<u8>>,
+    /// No frame follows: `recv` returns `None` once the queue is empty.
+    closed: bool,
+    /// Woken when a frame is queued or the queue closes.
+    writer: Option<Waker>,
+    /// Woken when a frame is taken.
+    sources: Option<Waker>,
 }
 
 impl Outbound {
     pub fn new() -> Self {
         Self {
-            frames: Mutex::new(VecDeque::with_capacity(OUTBOUND_DEPTH)),
-            readable: Notify::new(),
-            writable: Notify::new(),
+            state: Mutex::new(State {
+                frames: VecDeque::with_capacity(OUTBOUND_DEPTH),
+                closed: false,
+                writer: None,
+                sources: None,
+            }),
         }
     }
 
-    /// Queue a frame, dropping the oldest queued frame when full. For real-time traffic
-    /// that must never block the stack; state-transfer streams use [`send`](Self::send).
-    pub fn push(&self, frame: Vec<u8>) {
-        let mut frames = self.frames.lock();
-        if frames.len() >= OUTBOUND_DEPTH {
-            frames.pop_front();
-        }
-        frames.push_back(frame);
-        drop(frames);
+    /// Queue a frame, waiting until there is room. A frame sent after `close` is
+    /// dropped: nobody reads it.
+    pub async fn send(&self, frame: Vec<u8>) {
+        let mut frame = Some(frame);
 
-        self.readable.notify_one();
-    }
-
-    /// Queue a frame, waiting until there is room. Lossless; used by table scans, which
-    /// iterate snapshots and can afford to wait for a slow client.
-    pub async fn send(&self, mut frame: Vec<u8>) {
-        loop {
-            match self.try_push(frame) {
-                Ok(()) => return,
-                Err(full) => frame = full,
+        poll_fn(|cx| {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Poll::Ready(());
+            }
+            if state.frames.len() >= OUTBOUND_DEPTH {
+                state.sources = Some(cx.waker().clone());
+                return Poll::Pending;
             }
 
-            self.writable.notified().await;
-        }
-    }
+            state
+                .frames
+                .push_back(frame.take().expect("queued once, then ready"));
+            let writer = state.writer.take();
+            drop(state);
 
-    /// Queue a frame if there is room, handing it back otherwise.
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), Vec<u8>> {
-        let mut frames = self.frames.lock();
-        if frames.len() >= OUTBOUND_DEPTH {
-            return Err(frame);
-        }
-        frames.push_back(frame);
-        drop(frames);
-
-        self.readable.notify_one();
-        Ok(())
-    }
-
-    /// Drop every queued frame.
-    pub fn clear(&self) {
-        self.frames.lock().clear();
-        self.writable.notify_one();
-    }
-
-    /// The oldest queued frame, waiting for one if none is queued.
-    pub async fn recv(&self) -> Vec<u8> {
-        loop {
-            let frame = self.frames.lock().pop_front();
-            if let Some(frame) = frame {
-                self.writable.notify_one();
-                return frame;
+            if let Some(writer) = writer {
+                writer.wake();
             }
+            Poll::Ready(())
+        })
+        .await;
+    }
 
-            self.readable.notified().await;
+    /// Queue nothing more. The frames already queued are still received.
+    pub fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        let writer = state.writer.take();
+        drop(state);
+
+        if let Some(writer) = writer {
+            writer.wake();
         }
+    }
+
+    /// The oldest queued frame, waiting for one. `None` once closed and empty.
+    pub async fn recv(&self) -> Option<Vec<u8>> {
+        poll_fn(|cx| {
+            let mut state = self.state.lock();
+            let Some(frame) = state.frames.pop_front() else {
+                if state.closed {
+                    return Poll::Ready(None);
+                }
+                state.writer = Some(cx.waker().clone());
+                return Poll::Pending;
+            };
+
+            let sources = state.sources.take();
+            drop(state);
+
+            if let Some(sources) = sources {
+                sources.wake();
+            }
+            Poll::Ready(Some(frame))
+        })
+        .await
     }
 }
 

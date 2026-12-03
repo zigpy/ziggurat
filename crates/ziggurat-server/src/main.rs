@@ -1,18 +1,16 @@
 mod reconnect;
 
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use embedded_io_adapters::tokio_1::FromTokio;
-use futures_util::future::select;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio_serial::{FlowControl, SerialPortBuilderExt};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::time::ChronoLocal;
@@ -24,23 +22,14 @@ use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
 use ziggurat_driver::ziggurat_ieee_802154::types::Eui64;
 use ziggurat_phy::{RadioError, RadioPhy};
 use ziggurat_phy_spinel::SpinelPhy;
-use ziggurat_protocol::dispatch::{App, Platform};
-use ziggurat_protocol::outbound::Outbound;
+use ziggurat_protocol::dispatch::{Closed, Frames, Platform, Requests, Server};
 use ziggurat_zigbee::zcl::application::Application;
 
 use reconnect::{Outage, ReconnectPolicy};
 
 type Phy = SpinelPhy<TokioRuntime>;
 
-/// Frames a client can have queued before it is considered too slow and disconnected.
-/// Received frames dominate the traffic; a client that cannot keep up with them is
-/// broken.
-const CLIENT_FRAMES_DEPTH: usize = 1024;
-
-/// Requests read from a client before reading waits for the app to take them.
-const CLIENT_REQUESTS_DEPTH: usize = 64;
-
-/// The host's platform hooks for the dispatcher.
+/// The host's platform hooks for the server.
 struct Host {
     eui64: Eui64,
     phy: Arc<Phy>,
@@ -62,111 +51,26 @@ impl Platform for Host {
     }
 }
 
-/// A connected client, as the app task sees it.
-struct Client {
-    requests: mpsc::Receiver<Vec<u8>>,
-    frames: mpsc::Sender<Vec<u8>>,
-}
+type HostServer = Server<Phy, Host>;
 
-/// Own the app: handle the client's requests one at a time and forward every frame
-/// bound for it. A new client replaces the current one.
-async fn run_app(mut app: App<Phy, Host>, mut clients: mpsc::Receiver<Client>) {
-    let outbound = app.outbound();
-    let mut client: Option<Client> = None;
-
-    loop {
-        tokio::select! {
-            biased;
-            Some(new) = clients.recv() => {
-                // Dropping the replaced client's channels ends its connection
-                if client.is_some() {
-                    tracing::info!("A new client replaces the connected one");
-                }
-                let hello = app.new_session().await;
-                client = Some(new);
-                forward(&mut client, hello);
-            }
-            frame = outbound.recv() => forward(&mut client, frame),
-            request = next_request(&mut client) => match request {
-                Some(request) => {
-                    // Frames keep flowing to the client while the request is handled
-                    let handled = pin!(app.handle_frame(&request));
-                    let forwarded = pin!(forward_all(&outbound, &mut client));
-                    select(handled, forwarded).await;
-                }
-                None => client = None,
-            },
-        }
-    }
-}
-
-/// The client's next request, or `None` once it has disconnected. Never ready without
-/// a client.
-async fn next_request(client: &mut Option<Client>) -> Option<Vec<u8>> {
-    match client {
-        Some(client) => client.requests.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Hand a frame to the client's transport. Without a client the frame is dropped. A
-/// client that has disconnected, or that is too slow to keep up, is dropped.
-fn forward(client: &mut Option<Client>, frame: Vec<u8>) {
-    let Some(connected) = client else {
-        return;
-    };
-
-    match connected.frames.try_send(frame) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            tracing::warn!("Client is not keeping up, disconnecting it");
-            *client = None;
-        }
-        Err(TrySendError::Closed(_)) => *client = None,
-    }
-}
-
-async fn forward_all(outbound: &Outbound, client: &mut Option<Client>) {
-    loop {
-        let frame = outbound.recv().await;
-        forward(client, frame);
-    }
-}
-
-/// Register a new client with the app task. Returns the transport's ends: where the
-/// client's requests go, and where the frames bound for it come from.
-async fn connect(
-    clients: &mpsc::Sender<Client>,
-) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
-    let (requests_tx, requests) = mpsc::channel(CLIENT_REQUESTS_DEPTH);
-    let (frames, frames_rx) = mpsc::channel(CLIENT_FRAMES_DEPTH);
-
-    clients
-        .send(Client { requests, frames })
-        .await
-        .expect("the app task runs for the process lifetime");
-
-    (requests_tx, frames_rx)
-}
-
-async fn listen(listen_addr: &str, clients: mpsc::Sender<Client>) -> std::io::Result<()> {
+async fn listen(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     match listen_addr.strip_prefix("unix:") {
-        Some(path) => listen_unix(path, clients).await,
-        None => listen_tcp(listen_addr, clients).await,
+        Some(path) => listen_unix(path, server).await,
+        None => listen_tcp(listen_addr, server).await,
     }
 }
 
-async fn listen_tcp(listen_addr: &str, clients: mpsc::Sender<Client>) -> std::io::Result<()> {
+async fn listen_tcp(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
     tracing::info!("Listening for WebSocket clients on {listen_addr}");
 
     loop {
         let (socket, addr) = listener.accept().await?;
-        tokio::spawn(serve_websocket(socket, addr.to_string(), clients.clone()));
+        tokio::spawn(serve_websocket(socket, addr.to_string(), server.clone()));
     }
 }
 
-async fn listen_unix(path: &str, clients: mpsc::Sender<Client>) -> std::io::Result<()> {
+async fn listen_unix(path: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     // A previous run's socket file would make the bind fail with AddrInUse
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -182,18 +86,17 @@ async fn listen_unix(path: &str, clients: mpsc::Sender<Client>) -> std::io::Resu
         tokio::spawn(serve_websocket(
             socket,
             format!("unix#{client}"),
-            clients.clone(),
+            server.clone(),
         ));
     }
 
     unreachable!()
 }
 
-/// Move frames between one WebSocket client and the app task, one protocol frame per
-/// binary message, until either side ends the connection.
-async fn serve_websocket<S>(socket: S, addr: String, clients: mpsc::Sender<Client>)
+/// Serve one WebSocket client as a session, one protocol frame per binary message.
+async fn serve_websocket<S>(socket: S, addr: String, server: Arc<HostServer>)
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     // Health probes open a TCP connection and close it without a handshake
     let websocket = match tokio_tungstenite::accept_async(socket).await {
@@ -206,120 +109,123 @@ where
 
     tracing::info!("Client {addr} connected");
 
-    let (mut sink, mut stream) = websocket.split();
-    let (requests, mut frames) = connect(&clients).await;
-
-    let read = async {
-        while let Some(message) = stream.next().await {
-            match message {
-                Ok(Message::Binary(data)) => {
-                    if requests.send(data.into()).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Close(_)) => break,
-                // Tungstenite answers pings itself
-                Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
-                Err(e) => {
-                    tracing::warn!("WebSocket error from {addr}: {e}");
-                    break;
-                }
-            }
-        }
+    let (sink, stream) = websocket.split();
+    let requests = WsRequests {
+        stream,
+        addr: addr.clone(),
     };
-
-    let write = async {
-        while let Some(frame) = frames.recv().await {
-            if sink.send(Message::Binary(frame.into())).await.is_err() {
-                break;
-            }
-        }
-    };
-
-    tokio::select! {
-        () = read => {
-            let _ = sink.close().await;
-        }
-        () = write => {}
-        // The app task dropped this client: a newer one replaced it
-        () = requests.closed() => {}
-    }
+    let mut frames = WsFrames(sink);
+    server.serve(requests, &mut frames).await;
+    let _ = frames.0.close().await;
 
     tracing::info!("Client {addr} disconnected");
 }
 
+struct WsRequests<S> {
+    stream: SplitStream<WebSocketStream<S>>,
+    addr: String,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Requests for WsRequests<S> {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        while let Some(message) = self.stream.next().await {
+            match message {
+                Ok(Message::Binary(data)) => return Some(data.into()),
+                Ok(Message::Close(_)) => return None,
+                // Tungstenite answers pings itself
+                Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
+                Err(e) => {
+                    tracing::warn!("WebSocket error from {}: {e}", self.addr);
+                    return None;
+                }
+            }
+        }
+
+        None
+    }
+}
+
+struct WsFrames<S>(SplitSink<WebSocketStream<S>, Message>);
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Frames for WsFrames<S> {
+    async fn send(&mut self, frame: Vec<u8>) -> Result<(), Closed> {
+        self.0
+            .send(Message::Binary(frame.into()))
+            .await
+            .map_err(|_| Closed)
+    }
+}
+
 /// Serve the binary API to one client over stdin/stdout. Frames are COBS-encoded and
-/// zero-delimited.
-async fn serve_stdio(clients: mpsc::Sender<Client>) -> std::io::Result<()> {
+/// zero-delimited. At the end of input the requests already read are answered, then
+/// this returns.
+async fn serve_stdio(server: &HostServer) {
     tracing::info!("Serving COBS-framed binary API on stdin/stdout");
 
-    let (requests, mut frames) = connect(&clients).await;
-
-    // At the end of input the app answers the requests already read, then drops the
-    // client, which ends the writer once their replies are written
-    let read = async move {
-        read_cobs(tokio::io::stdin(), &requests).await?;
-        drop(requests);
-        std::future::pending().await
+    let requests = CobsRequests {
+        reader: tokio::io::stdin(),
+        buffer: [0; 1024],
+        filled: 0..0,
+        accumulator: Vec::new(),
     };
-
-    tokio::select! {
-        result = read => result,
-        result = write_cobs(tokio::io::stdout(), &mut frames) => result,
-    }
+    let mut frames = CobsFrames(tokio::io::stdout());
+    server.serve(requests, &mut frames).await;
 }
 
-/// Decode COBS frames from `reader` into requests until it ends or the app drops the
-/// client.
-async fn read_cobs(
-    mut reader: impl AsyncRead + Unpin,
-    requests: &mpsc::Sender<Vec<u8>>,
-) -> std::io::Result<()> {
-    let mut buffer = [0u8; 1024];
-    let mut accumulator: Vec<u8> = Vec::new();
+/// Decodes COBS frames from `reader` into requests.
+struct CobsRequests<R> {
+    reader: R,
+    buffer: [u8; 1024],
+    /// The bytes of `buffer` not decoded yet.
+    filled: std::ops::Range<usize>,
+    accumulator: Vec<u8>,
+}
 
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            return Ok(());
-        }
-        for &byte in &buffer[..read] {
-            if byte != 0 {
-                accumulator.push(byte);
-                continue;
-            }
-            if accumulator.is_empty() {
-                continue;
-            }
-            let decoded = cobs::decode_vec(&accumulator);
-            accumulator.clear();
-            match decoded {
-                Ok(frame) => {
-                    if requests.send(frame).await.is_err() {
-                        return Ok(());
-                    }
+impl<R: AsyncRead + Unpin + Send> Requests for CobsRequests<R> {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        loop {
+            for index in self.filled.clone() {
+                let byte = self.buffer[index];
+                self.filled.start = index + 1;
+                if byte != 0 {
+                    self.accumulator.push(byte);
+                    continue;
                 }
-                // Unframeable input is attributable to no request, so nothing useful
-                // can be sent back; it only merits a log line.
-                Err(e) => tracing::warn!("COBS decode failed: {e:?}"),
+                if self.accumulator.is_empty() {
+                    continue;
+                }
+                let decoded = cobs::decode_vec(&self.accumulator);
+                self.accumulator.clear();
+                match decoded {
+                    Ok(frame) => return Some(frame),
+                    // Unframeable input is attributable to no request, so nothing useful
+                    // can be sent back; it only merits a log line.
+                    Err(e) => tracing::warn!("COBS decode failed: {e:?}"),
+                }
+            }
+
+            match self.reader.read(&mut self.buffer).await {
+                Ok(0) => return None,
+                Ok(read) => self.filled = 0..read,
+                Err(e) => {
+                    tracing::warn!("Failed to read stdin: {e}");
+                    return None;
+                }
             }
         }
     }
 }
 
-/// Encode frames bound for the client as COBS onto `writer`.
-async fn write_cobs(
-    mut writer: impl AsyncWrite + Unpin,
-    frames: &mut mpsc::Receiver<Vec<u8>>,
-) -> std::io::Result<()> {
-    while let Some(frame) = frames.recv().await {
+/// Encodes frames as COBS onto a writer.
+struct CobsFrames<W>(W);
+
+impl<W: AsyncWrite + Unpin + Send> Frames for CobsFrames<W> {
+    async fn send(&mut self, frame: Vec<u8>) -> Result<(), Closed> {
         let mut encoded = cobs::encode_vec(&frame);
         encoded.push(0); // frame delimiter
-        writer.write_all(&encoded).await?;
-        writer.flush().await?;
+        self.0.write_all(&encoded).await.map_err(|_| Closed)?;
+        self.0.flush().await.map_err(|_| Closed)
     }
-
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -557,19 +463,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TokioSpawner::default(),
             Application::default,
         ));
-        let app = App::new(node, TokioSpawner::default(), host);
+        let server = Arc::new(Server::new(node, host));
 
-        let (clients, clients_rx) = mpsc::channel(1);
-        let api = async {
-            match args.api {
-                ApiMode::Ws => listen(&args.listen, clients).await,
-                ApiMode::Stdio => serve_stdio(clients).await,
-            }
-        };
-
-        tokio::select! {
-            () = run_app(app, clients_rx) => {}
-            result = api => result?,
+        match args.api {
+            ApiMode::Ws => listen(&args.listen, server).await?,
+            ApiMode::Stdio => serve_stdio(&server).await,
         }
 
         Ok(())
