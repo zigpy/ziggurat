@@ -835,13 +835,33 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     .unwrap_or(0);
                 drop(core);
 
-                self.persist(Persisted::LinkKey {
+                let stored = self.persist(Persisted::LinkKey {
                     ieee: source_ieee,
-                    key,
+                    key: key.clone(),
                     rx_counter,
                 });
 
-                APS_STATUS_SUCCESS
+                // The device uses the key once it is confirmed, so the confirmation
+                // waits until a restart cannot lose the key. A join in the meantime
+                // replaced it, and then nothing is confirmed.
+                let stack = self
+                    .self_weak
+                    .upgrade()
+                    .expect("Unable to upgrade self reference");
+                let destination = nwk_frame.nwk_header.source;
+                self.push_tasklet(async move {
+                    if stored.stored().await.is_err() {
+                        return;
+                    }
+                    let current = stack.core().aib.aps_security.stored_link_key(source_ieee);
+                    if current.as_ref() != Some(&key) {
+                        tracing::info!("Link key of {source_ieee:?} changed before it was stored");
+                        return;
+                    }
+
+                    stack.send_confirm_key(destination, source_ieee, APS_STATUS_SUCCESS, true);
+                });
+                return;
             }
             Some(false) => {
                 tracing::warn!("Verify key hash mismatch for {source_ieee:?}");
