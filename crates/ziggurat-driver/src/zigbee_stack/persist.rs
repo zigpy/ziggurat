@@ -23,6 +23,9 @@ pub enum Persisted {
         channel: u8,
         update_id: u8,
     },
+    /// The radio's transmit power in dBm. It shapes the network's links, so it moves
+    /// with the network. Without it the radio keeps its own default.
+    TxPower(i8),
     NetworkManager {
         manager: Nwk,
         channel_mask: u32,
@@ -77,6 +80,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     );
                 }
                 Persisted::Channel { .. }
+                | Persisted::TxPower(_)
                 | Persisted::NetworkManager { .. }
                 | Persisted::NwkFrameCounter(_)
                 | Persisted::ApsFrameCounter(_)
@@ -110,6 +114,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 core.mac.channel = channel;
                 core.nib.update_id = update_id;
             }
+            Persisted::TxPower(dbm) => core.mac.tx_power = Some(dbm),
             Persisted::NetworkManager {
                 manager,
                 channel_mask,

@@ -1456,10 +1456,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Ok(())
     }
 
-    /// Set the transmit power in dBm. The radio is given it again whenever it is
-    /// programmed.
+    /// Set the transmit power in dBm and store it. The radio is given it again whenever
+    /// it is programmed.
     pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
         self.core().mac.tx_power = Some(dbm);
+        // Nothing waits for it: a lost setting only changes the links until it is set again
+        drop(self.persist(Persisted::TxPower(dbm)));
         self.radio.set_tx_power(dbm).await
     }
 

@@ -440,8 +440,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Application::default,
             || (),
         ));
-        // The NVRAM stores nothing, so no network starts and the settings are unused
-        ziggurat.boot(false, 0).await?;
+        // The NVRAM stores nothing, so no network starts and the setting is unused
+        ziggurat.boot(false).await?;
 
         // The host cannot reboot: a hard reset resets the RCP
         let server = Arc::new(Server::new(ziggurat, "POSIX", None));

@@ -504,25 +504,12 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
     }
 
     async fn handle_configure(&self, request: ConfigurePayload) -> Result<Response, Error> {
-        let built = self
-            .ziggurat()
-            .configure(
-                bridge::configure_state(&request),
-                request.source_routing,
-                request.state.tx_power,
-            )
-            .await;
+        self.ziggurat()
+            .configure(bridge::configure_state(&request), request.source_routing)
+            .await
+            .expect("Configure carries a network");
 
-        match built {
-            Ok(stack) => {
-                stack.expect("Configure carries a network");
-                Ok(Response::Empty)
-            }
-            Err(e) => {
-                tracing::warn!("Failed to set the transmit power: {e}");
-                Err(Status::RadioError.into())
-            }
-        }
+        Ok(Response::Empty)
     }
 
     async fn handle_start_network(&self) -> Result<Response, Error> {
