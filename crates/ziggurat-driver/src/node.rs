@@ -1,7 +1,8 @@
 //! The node: one per radio, it outlives clients and stacks. It turns a network's state
 //! into a running stack and back, and runs the radio operations that need no network.
 
-use alloc::sync::Arc;
+use alloc::collections::VecDeque;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -11,10 +12,13 @@ use ziggurat_phy::{RadioConfig, RadioError, RadioPhy};
 use ziggurat_zigbee::zcl::application::Application;
 
 use crate::runtime::Runtime;
-use crate::sync::{AsyncMutex, Mutex};
+use crate::sync::{AsyncMutex, Mutex, Notify};
 use crate::zigbee_stack::{NetworkConfig, StackError, Tunables, ZigbeeNotification, ZigbeeStack};
 
 pub type Stack<P, R> = Arc<ZigbeeStack<P, R>>;
+
+/// How many network events a subscriber can fall behind before it loses the oldest.
+const SUBSCRIPTION_DEPTH: usize = 64;
 
 /// The node's network.
 pub enum NodeState<P: RadioPhy, R: Runtime> {
@@ -53,6 +57,8 @@ pub struct Node<P: RadioPhy, R: Runtime> {
     /// Orders lifecycle changes: each runs to its end before the next begins.
     lifecycle: AsyncMutex<()>,
     state: Mutex<NodeState<P, R>>,
+    /// Every stack's network events, for every subscriber.
+    bus: Arc<Bus>,
 }
 
 impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
@@ -63,7 +69,13 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
             application,
             lifecycle: AsyncMutex::new(()),
             state: Mutex::new(NodeState::Empty),
+            bus: Arc::new(Bus::default()),
         }
+    }
+
+    /// The network events of every stack from now on.
+    pub fn notifications(&self) -> Subscription {
+        self.bus.subscribe()
     }
 
     pub fn state(&self) -> NodeState<P, R> {
@@ -87,12 +99,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
         stack
     }
 
-    /// Start the configured network and its receive loop. `deliver` gets every network
-    /// event until the stack shuts down.
-    pub async fn start(
-        &self,
-        deliver: impl FnMut(ZigbeeNotification) + Send + 'static,
-    ) -> Result<Stack<P, R>, StartError> {
+    /// Start the configured network and its receive loop.
+    pub async fn start(&self) -> Result<Stack<P, R>, StartError> {
         let _lifecycle = self.lifecycle.lock().await;
         let stack = match self.state() {
             NodeState::Configured(stack) => stack,
@@ -106,7 +114,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
                 arc_self.run().await;
             })
             .map_err(StackError::from)?;
-        stack.spawn_notifier(deliver);
+        let bus = self.bus.clone();
+        stack.spawn_notifier(move |notification| bus.publish(notification));
         *self.state.lock() = NodeState::Running(stack.clone());
 
         Ok(stack)
@@ -161,5 +170,91 @@ const fn capture_config(channel: u8) -> RadioConfig {
         rx_on_when_idle: true,
         frame_pending_short: Vec::new(),
         frame_pending_extended: Vec::new(),
+    }
+}
+
+/// The node's subscribers to network events.
+#[derive(Default)]
+struct Bus {
+    subscribers: Mutex<Vec<Weak<Subscriber>>>,
+}
+
+impl Bus {
+    fn subscribe(&self) -> Subscription {
+        let subscriber = Arc::new(Subscriber::default());
+        self.subscribers.lock().push(Arc::downgrade(&subscriber));
+
+        Subscription(subscriber)
+    }
+
+    /// Hand `notification` to every subscriber. A dropped subscription is pruned here.
+    fn publish(&self, notification: ZigbeeNotification) {
+        let subscribers: Vec<Arc<Subscriber>> = {
+            let mut subscribers = self.subscribers.lock();
+            subscribers.retain(|subscriber| subscriber.strong_count() > 0);
+            subscribers.iter().filter_map(Weak::upgrade).collect()
+        };
+
+        for subscriber in subscribers {
+            subscriber.push(notification.clone());
+        }
+    }
+}
+
+#[derive(Default)]
+struct Subscriber {
+    queue: Mutex<SubscriberQueue>,
+    ready: Notify,
+}
+
+#[derive(Default)]
+struct SubscriberQueue {
+    /// Oldest first.
+    events: VecDeque<ZigbeeNotification>,
+    /// Events dropped since the subscriber last took one.
+    dropped: usize,
+}
+
+impl Subscriber {
+    /// Queue an event, dropping the oldest one when the queue is full: the node never
+    /// waits for a subscriber.
+    fn push(&self, notification: ZigbeeNotification) {
+        let mut queue = self.queue.lock();
+        if queue.events.len() >= SUBSCRIPTION_DEPTH {
+            queue.events.pop_front();
+            queue.dropped += 1;
+        }
+        queue.events.push_back(notification);
+        drop(queue);
+
+        self.ready.notify_one();
+    }
+}
+
+/// A stream of the node's network events. Dropping it unsubscribes.
+pub struct Subscription(Arc<Subscriber>);
+
+impl Subscription {
+    /// The next network event, waiting for one.
+    pub async fn recv(&mut self) -> ZigbeeNotification {
+        loop {
+            let next = {
+                let mut queue = self.0.queue.lock();
+                queue
+                    .events
+                    .pop_front()
+                    .map(|event| (event, core::mem::take(&mut queue.dropped)))
+            };
+
+            // Logged once per burst, when the subscriber catches up
+            if let Some((event, dropped)) = next {
+                if dropped > 0 {
+                    tracing::warn!("A subscriber fell behind and lost {dropped} network events");
+                }
+                return event;
+            }
+
+            self.0.ready.notified().await;
+        }
     }
 }

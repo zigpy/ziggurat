@@ -78,13 +78,26 @@ pub struct App<P: RadioPhy, N: Platform> {
 
 impl<P: RadioPhy, N: Platform> App<P, N> {
     pub fn new(node: Arc<Node<P, N::Runtime>>, spawner: Spawner<N>, platform: N) -> Self {
+        let outbound = Arc::new(Outbound::new());
+
+        let mut notifications = node.notifications();
+        let forwarded = outbound.clone();
+        spawner.spawn(Box::pin(async move {
+            loop {
+                let notification = notifications.recv().await;
+                if let Some(frame) = bridge::notification_frame(&notification) {
+                    forwarded.push(frame);
+                }
+            }
+        }));
+
         Self {
             node,
             spawner,
             platform,
             capture: None,
             sends: Arc::new(Mutex::new(SendTracker::new(Arc::new(Notify::new())))),
-            outbound: Arc::new(Outbound::new()),
+            outbound,
         }
     }
 
@@ -408,17 +421,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     }
 
     async fn handle_start_network(&self) -> Result<Response, Error> {
-        let outbound = self.outbound.clone();
-        let started = self
-            .node
-            .start(move |notification| {
-                if let Some(frame) = bridge::notification_frame(&notification) {
-                    outbound.push(frame);
-                }
-            })
-            .await;
-
-        let stack = match started {
+        let stack = match self.node.start().await {
             Ok(stack) => stack,
             Err(StartError::NotConfigured) => return Err(Status::NotConfigured.into()),
             Err(StartError::AlreadyStarted) => return Err(Status::AlreadyStarted.into()),
