@@ -19,6 +19,7 @@ use tracing_subscriber::fmt::time::ChronoLocal;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
+use ziggurat_driver::node::Node;
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
 use ziggurat_driver::ziggurat_ieee_802154::types::Eui64;
 use ziggurat_phy::{RadioError, RadioPhy};
@@ -58,11 +59,6 @@ impl Platform for Host {
 
     async fn hard_reset(&self) -> Result<(), RadioError> {
         self.phy.reset().await
-    }
-
-    // The client answers ZCL for the coordinator: the stack serves no endpoints
-    fn application(&self) -> Application {
-        Application::default()
     }
 }
 
@@ -555,7 +551,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eui64,
             phy: phy.clone(),
         };
-        let app = App::new(phy, TokioSpawner::default(), host);
+        // The client answers ZCL for the coordinator: the stack serves no endpoints
+        let node = Arc::new(Node::new(
+            phy,
+            TokioSpawner::default(),
+            Application::default,
+        ));
+        let app = App::new(node, TokioSpawner::default(), host);
 
         let (clients, clients_rx) = mpsc::channel(1);
         let api = async {

@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod node;
 pub mod rng;
 pub mod zigbee_stack;
 

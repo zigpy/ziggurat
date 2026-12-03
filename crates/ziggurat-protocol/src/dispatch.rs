@@ -1,9 +1,9 @@
-//! The request dispatcher: it routes each inbound request to the live `ZigbeeStack` and
-//! queues the replies, streamed events and notifications on the [`App`]'s [`Outbound`].
+//! The request dispatcher: it routes each inbound request to the [`Node`] and queues the
+//! replies, streamed events and notifications on the [`App`]'s [`Outbound`].
 //!
-//! What the node running the dispatcher provides (the runtime, board hooks such as the
-//! hardware EUI-64, and the application the stack serves) enters through [`Platform`];
-//! the transport feeds [`App::handle_frame`] and drains [`App::outbound`].
+//! The board hooks (the hardware EUI-64, the version string, the hard reset) enter
+//! through [`Platform`]; the transport feeds [`App::handle_frame`] and drains
+//! [`App::outbound`].
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -13,12 +13,12 @@ use core::pin::pin;
 use core::time::Duration;
 
 use futures::future::{join, select, Either};
+use ziggurat_driver::node::{Node, NodeState, Stack, StartError};
 use ziggurat_driver::runtime::{Runtime, Spawn};
 use ziggurat_driver::sync::{Mutex, Notify};
-use ziggurat_driver::zigbee_stack::{SendHandle, ShutDown, Tunables, ZigbeeStack};
-use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
-use ziggurat_phy::{RadioConfig, RadioError, RadioPhy, Receiver};
-use ziggurat_zigbee::zcl::application::Application;
+use ziggurat_driver::zigbee_stack::{SendHandle, ShutDown, ZigbeeStack};
+use ziggurat_ieee_802154::types::Eui64;
+use ziggurat_phy::{RadioError, RadioPhy, Receiver};
 
 use crate::bridge;
 use crate::outbound::Outbound;
@@ -32,10 +32,9 @@ use crate::wire::{
     Status, PROTOCOL_VERSION,
 };
 
-/// What the node running the dispatcher provides: the runtime, its board hooks, and
-/// the application the stack serves.
+/// What the board running the dispatcher provides: its runtime and its hooks.
 pub trait Platform: Send + Sync {
-    /// The runtime the stack runs on. Each stack gets a clone of the [`App`]'s spawner.
+    /// The runtime the node runs on.
     type Runtime: Runtime<Spawner: Clone>;
 
     /// The factory-programmed EUI-64, used as the coordinator IEEE address.
@@ -53,21 +52,9 @@ pub trait Platform: Send + Sync {
     fn rx_counters(&self) -> (usize, usize) {
         (0, 0)
     }
-
-    /// The ZCL endpoints the stack serves, fixed at build time.
-    fn application(&self) -> Application;
 }
 
-type Stack<P, N> = Arc<ZigbeeStack<P, <N as Platform>::Runtime>>;
 type Spawner<N> = <<N as Platform>::Runtime as Runtime>::Spawner;
-
-/// The stack's phase: `configure` -> `load_*` -> `start_network`.
-enum StackState<P: RadioPhy, N: Platform> {
-    Unconfigured,
-    /// Configured but not started: the `load_*` window.
-    Configured(Stack<P, N>),
-    Running(Stack<P, N>),
-}
 
 /// A running packet capture.
 struct Capture {
@@ -78,10 +65,10 @@ struct Capture {
 
 /// The dispatcher's state, owned by the task that feeds it requests.
 pub struct App<P: RadioPhy, N: Platform> {
-    phy: Arc<P>,
+    node: Arc<Node<P, N::Runtime>>,
+    /// Runs the capture task.
     spawner: Spawner<N>,
     platform: N,
-    stack: StackState<P, N>,
     capture: Option<Capture>,
     /// Shared between the dispatcher and the confirm reactor. There is one client, so
     /// one tracker.
@@ -90,12 +77,11 @@ pub struct App<P: RadioPhy, N: Platform> {
 }
 
 impl<P: RadioPhy, N: Platform> App<P, N> {
-    pub fn new(phy: Arc<P>, spawner: Spawner<N>, platform: N) -> Self {
+    pub fn new(node: Arc<Node<P, N::Runtime>>, spawner: Spawner<N>, platform: N) -> Self {
         Self {
-            phy,
+            node,
             spawner,
             platform,
-            stack: StackState::Unconfigured,
             capture: None,
             sends: Arc::new(Mutex::new(SendTracker::new(Arc::new(Notify::new())))),
             outbound: Arc::new(Outbound::new()),
@@ -111,7 +97,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     fn hello(&self) -> Vec<u8> {
         Notification::Hello(HelloPayload {
             protocol_version: PROTOCOL_VERSION,
-            configured: !matches!(self.stack, StackState::Unconfigured),
+            configured: !matches!(self.node.state(), NodeState::Empty),
         })
         .frame()
         .expect("a hello always fits")
@@ -203,29 +189,29 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             Request::Shutdown => self.handle_shutdown().await,
             Request::Configure(payload) => self.handle_configure(payload).await,
             Request::LoadKeyTable(payload) => {
-                bridge::apply_key_table(&**self.loadable()?, payload);
+                bridge::apply_key_table(&*self.loadable()?, payload);
                 Ok(Response::Empty)
             }
             Request::LoadChildren(payload) => {
-                bridge::apply_children(&**self.loadable()?, payload);
+                bridge::apply_children(&*self.loadable()?, payload);
                 Ok(Response::Empty)
             }
             Request::LoadAddressCache(payload) => {
-                bridge::apply_address_cache(&**self.loadable()?, payload);
+                bridge::apply_address_cache(&*self.loadable()?, payload);
                 Ok(Response::Empty)
             }
             Request::LoadRouteTable(payload) => {
-                bridge::apply_route_table(&**self.loadable()?, payload);
+                bridge::apply_route_table(&*self.loadable()?, payload);
                 Ok(Response::Empty)
             }
             Request::LoadSourceRoutes(payload) => {
-                bridge::apply_source_routes(&**self.loadable()?, payload);
+                bridge::apply_source_routes(&*self.loadable()?, payload);
                 Ok(Response::Empty)
             }
             Request::StartNetwork => self.handle_start_network().await,
             Request::GetNetworkInfo => Ok(Response::NetworkInfo(bridge::network_info_payload(
-                &**self.configured()?,
-                matches!(self.stack, StackState::Running(_)),
+                &*self.configured()?,
+                matches!(self.node.state(), NodeState::Running(_)),
             ))),
             Request::ScanKeyTable => {
                 self.scan_table(request_id, |stack| {
@@ -265,22 +251,22 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             }
             Request::SendUnicast(payload) => {
                 let ((handle, confirm_kind), result) =
-                    bridge::send_unicast(&**self.running()?, payload)?;
+                    bridge::send_unicast(&*self.running()?, payload)?;
                 self.track_send(request_id, handle, confirm_kind);
                 Ok(Response::SendUnicastResult(result))
             }
             Request::SendBroadcast(payload) => {
-                let (handle, confirm_kind) = bridge::send_broadcast(&**self.running()?, payload)?;
+                let (handle, confirm_kind) = bridge::send_broadcast(&*self.running()?, payload)?;
                 self.track_send(request_id, handle, confirm_kind);
                 Ok(Response::Empty)
             }
             Request::SendGroupcast(payload) => {
-                let (handle, confirm_kind) = bridge::send_groupcast(&**self.running()?, payload)?;
+                let (handle, confirm_kind) = bridge::send_groupcast(&*self.running()?, payload)?;
                 self.track_send(request_id, handle, confirm_kind);
                 Ok(Response::Empty)
             }
             Request::SendGpdf(payload) => {
-                let (handle, confirm_kind) = bridge::send_gpdf(&**self.running()?, payload)?;
+                let (handle, confirm_kind) = bridge::send_gpdf(&*self.running()?, payload)?;
                 self.track_send(request_id, handle, confirm_kind);
                 Ok(Response::Empty)
             }
@@ -297,15 +283,15 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
                 self.handle_packet_capture_channel(payload).await
             }
             Request::SetTunable(payload) => {
-                bridge::set_tunable(&**self.configured()?, &payload)?;
+                bridge::set_tunable(&*self.configured()?, &payload)?;
                 Ok(Response::Empty)
             }
             Request::AddEndpoint(payload) => {
-                bridge::add_endpoint(&**self.configured()?, payload)?;
+                bridge::add_endpoint(&*self.configured()?, payload)?;
                 Ok(Response::Empty)
             }
             Request::SetManufacturerCodes(payload) => {
-                bridge::set_manufacturer_codes(&**self.configured()?, payload)?;
+                bridge::set_manufacturer_codes(&*self.configured()?, payload)?;
                 Ok(Response::Empty)
             }
             Request::SetConcentrator(payload) => {
@@ -314,7 +300,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             }
             Request::CancelRequest(payload) => {
                 let stack = self.running()?;
-                let result = bridge::cancel_request(&**stack, &mut self.sends.lock(), &payload);
+                let result = bridge::cancel_request(&*stack, &mut self.sends.lock(), &payload);
                 Ok(Response::CancelResult(result))
             }
         }
@@ -323,28 +309,28 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     // -- guards ------------------------------------------------------------------------
 
     /// The stack, in any state after `configure`.
-    fn configured(&self) -> Result<&Stack<P, N>, Error> {
-        match &self.stack {
-            StackState::Configured(stack) | StackState::Running(stack) => Ok(stack),
-            StackState::Unconfigured => Err(Status::NotConfigured.into()),
+    fn configured(&self) -> Result<Stack<P, N::Runtime>, Error> {
+        match self.node.state() {
+            NodeState::Configured(stack) | NodeState::Running(stack) => Ok(stack),
+            NodeState::Empty => Err(Status::NotConfigured.into()),
         }
     }
 
     /// The stack, if it is in the load window (configured but not started).
-    fn loadable(&self) -> Result<&Stack<P, N>, Error> {
-        match &self.stack {
-            StackState::Configured(stack) => Ok(stack),
-            StackState::Running(_) => Err(Status::AlreadyStarted.into()),
-            StackState::Unconfigured => Err(Status::NotConfigured.into()),
+    fn loadable(&self) -> Result<Stack<P, N::Runtime>, Error> {
+        match self.node.state() {
+            NodeState::Configured(stack) => Ok(stack),
+            NodeState::Running(_) => Err(Status::AlreadyStarted.into()),
+            NodeState::Empty => Err(Status::NotConfigured.into()),
         }
     }
 
     /// The stack, if it is running.
-    fn running(&self) -> Result<&Stack<P, N>, Error> {
-        match &self.stack {
-            StackState::Running(stack) => Ok(stack),
-            StackState::Configured(_) => Err(Status::NotStarted.into()),
-            StackState::Unconfigured => Err(Status::NotConfigured.into()),
+    fn running(&self) -> Result<Stack<P, N::Runtime>, Error> {
+        match self.node.state() {
+            NodeState::Running(stack) => Ok(stack),
+            NodeState::Configured(_) => Err(Status::NotStarted.into()),
+            NodeState::Empty => Err(Status::NotConfigured.into()),
         }
     }
 
@@ -382,25 +368,18 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         Ok(Response::Empty)
     }
 
-    /// Shut down any configured or running stack, leaving none.
-    async fn shut_down_stack(&mut self) {
-        match core::mem::replace(&mut self.stack, StackState::Unconfigured) {
-            StackState::Configured(stack) | StackState::Running(stack) => stack.shutdown().await,
-            StackState::Unconfigured => {}
-        }
-
-        // The stack's sends can no longer resolve
+    /// Drop the tracked sends of a stack that shut down: they can no longer resolve.
+    fn forget_sends(&self) {
         let mut sends = self.sends.lock();
         *sends = SendTracker::new(sends.wake());
     }
 
     /// Tear the stack fully down.
-    async fn handle_shutdown(&mut self) -> Result<Response, Error> {
-        self.stop_capture().await;
-        self.shut_down_stack().await;
+    async fn handle_shutdown(&self) -> Result<Response, Error> {
+        let result = self.node.shutdown().await;
+        self.forget_sends();
 
-        // Clear the source-match table
-        if let Err(e) = self.phy.set_frame_pending_table(&[], &[]).await {
+        if let Err(e) = result {
             tracing::warn!("Failed to clear the frame-pending table: {e}");
             return Err(Status::RadioError.into());
         }
@@ -408,18 +387,10 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         Ok(Response::Empty)
     }
 
-    async fn handle_configure(&mut self, request: ConfigurePayload) -> Result<Response, Error> {
-        // The new stack takes the radio's receive stream from the capture
-        self.stop_capture().await;
-        self.shut_down_stack().await;
+    async fn handle_configure(&self, request: ConfigurePayload) -> Result<Response, Error> {
+        let stack = self.node.configure(bridge::network_config(&request)).await;
+        self.forget_sends();
 
-        let stack = ZigbeeStack::new(
-            self.phy.clone(),
-            bridge::network_config(&request),
-            self.platform.application(),
-            Tunables::default(),
-            self.spawner.clone(),
-        );
         stack
             .state
             .core
@@ -432,42 +403,41 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
             tracing::warn!("Failed to set the transmit power: {e}");
             return Err(Status::RadioError.into());
         }
-        self.stack = StackState::Configured(stack);
 
         Ok(Response::Empty)
     }
 
-    async fn handle_start_network(&mut self) -> Result<Response, Error> {
-        let stack = self.loadable()?.clone();
-
-        if let Err(e) = stack.start_network().await {
-            tracing::warn!("Network start failed: {e}");
-            return Err(Status::NetworkStartFailed.into());
-        }
-
-        if let Err(e) = self.spawn_stack_pumps(&stack) {
-            tracing::warn!("Network start failed: {e}");
-            return Err(Status::NetworkStartFailed.into());
-        }
-        self.stack = StackState::Running(stack);
-        Ok(Response::Empty)
-    }
-
-    /// Start the receive loop, the notifier, and the send-confirm reactor for a
-    /// freshly-started stack.
-    fn spawn_stack_pumps(&self, stack: &Stack<P, N>) -> Result<(), ShutDown> {
-        stack.spawn_tracked(|arc_self| async move {
-            arc_self.run().await;
-        })?;
-
+    async fn handle_start_network(&self) -> Result<Response, Error> {
         let outbound = self.outbound.clone();
-        stack.spawn_notifier(move |notification| {
-            if let Some(frame) = bridge::notification_frame(&notification) {
-                outbound.push(frame);
-            }
-        });
+        let started = self
+            .node
+            .start(move |notification| {
+                if let Some(frame) = bridge::notification_frame(&notification) {
+                    outbound.push(frame);
+                }
+            })
+            .await;
 
-        // `shut_down_stack` emptied the tracker when the previous stack went
+        let stack = match started {
+            Ok(stack) => stack,
+            Err(StartError::NotConfigured) => return Err(Status::NotConfigured.into()),
+            Err(StartError::AlreadyStarted) => return Err(Status::AlreadyStarted.into()),
+            Err(StartError::Stack(e)) => {
+                tracing::warn!("Network start failed: {e}");
+                return Err(Status::NetworkStartFailed.into());
+            }
+        };
+
+        if let Err(e) = self.spawn_confirm_reactor(&stack) {
+            tracing::warn!("Network start failed: {e}");
+            return Err(Status::NetworkStartFailed.into());
+        }
+        Ok(Response::Empty)
+    }
+
+    /// Turn the started stack's resolved sends into confirm frames.
+    fn spawn_confirm_reactor(&self, stack: &Stack<P, N::Runtime>) -> Result<(), ShutDown> {
+        // `forget_sends` emptied the tracker when the previous stack went
         let wake = self.sends.lock().wake();
         let sends = self.sends.clone();
         let outbound = self.outbound.clone();
@@ -494,7 +464,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     ) -> Result<Response, Error> {
         let stack = self.configured()?;
 
-        let events = snapshot(stack);
+        let events = snapshot(&stack);
         let count = events.len() as u16;
         for event in events {
             self.send_event(request_id, event).await;
@@ -511,7 +481,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     }
 
     async fn handle_set_channel(&self, request: ChannelPayload) -> Result<Response, Error> {
-        let stack = self.running()?.clone();
+        let stack = self.running()?;
 
         match stack.set_channel(request.channel).await {
             Ok(()) => Ok(Response::Empty),
@@ -546,7 +516,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
     ) -> Result<Response, Error> {
         let duration = Duration::from_millis(u64::from(request.duration_per_channel_ms));
         for channel in request.channels {
-            match self.phy.energy_detect(channel, duration).await {
+            match self.node.energy_scan(channel, duration).await {
                 Ok(rssi) => {
                     self.send_event(
                         request_id,
@@ -569,7 +539,7 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         request_id: RequestId,
         request: ScanRequestPayload,
     ) -> Result<Response, Error> {
-        let stack = self.running()?.clone();
+        let stack = self.running()?;
 
         let Some(_scan) = stack.begin_network_scan() else {
             tracing::warn!("Network scan refused: another scan is running");
@@ -608,46 +578,49 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         request_id: RequestId,
         request: ChannelPayload,
     ) -> Result<Response, Error> {
-        if let Err(e) = self.phy.reconfigure(&capture_config(request.channel)).await {
-            tracing::warn!("Capture reconfigure failed: {e}");
-            return Err(Status::RadioError.into());
+        // Already capturing: retune it; don't spawn a second task
+        if self.capture.is_some() {
+            return self.handle_packet_capture_channel(request).await;
         }
 
-        // Already capturing: the reconfigure above retuned it; don't spawn a second task.
-        if self.capture.is_none() {
-            let stop = Arc::new(Notify::new());
-            let done = Arc::new(Notify::new());
-            self.capture = Some(Capture {
-                stop: stop.clone(),
-                done: done.clone(),
-            });
+        let mut rx = match self.node.capture(request.channel).await {
+            Ok(rx) => rx,
+            Err(e) => {
+                tracing::warn!("Capture reconfigure failed: {e}");
+                return Err(Status::RadioError.into());
+            }
+        };
 
-            let phy = self.phy.clone();
-            let outbound = self.outbound.clone();
-            self.spawner.spawn(Box::pin(async move {
-                let mut rx = phy.subscribe_rx();
-                loop {
-                    let received = pin!(rx.recv());
-                    let stopped = pin!(stop.notified());
-                    match select(received, stopped).await {
-                        Either::Left((Some(frame), _)) => {
-                            let event = Event::CapturedPacket(CapturedPacketPayload {
-                                channel: frame.channel,
-                                rssi: frame.rssi,
-                                lqi: frame.lqi,
-                                psdu: frame.psdu.to_vec(),
-                            });
-                            // Drop on a full queue: a sniffer must not block.
-                            if let Some(bytes) = event.frame(request_id) {
-                                outbound.push(bytes);
-                            }
+        let stop = Arc::new(Notify::new());
+        let done = Arc::new(Notify::new());
+        self.capture = Some(Capture {
+            stop: stop.clone(),
+            done: done.clone(),
+        });
+
+        let outbound = self.outbound.clone();
+        self.spawner.spawn(Box::pin(async move {
+            loop {
+                let received = pin!(rx.recv());
+                let stopped = pin!(stop.notified());
+                match select(received, stopped).await {
+                    Either::Left((Some(frame), _)) => {
+                        let event = Event::CapturedPacket(CapturedPacketPayload {
+                            channel: frame.channel,
+                            rssi: frame.rssi,
+                            lqi: frame.lqi,
+                            psdu: frame.psdu.to_vec(),
+                        });
+                        // Drop on a full queue: a sniffer must not block.
+                        if let Some(bytes) = event.frame(request_id) {
+                            outbound.push(bytes);
                         }
-                        Either::Left((None, _)) | Either::Right(((), _)) => break,
                     }
+                    Either::Left((None, _)) | Either::Right(((), _)) => break,
                 }
-                done.notify_one();
-            }));
-        }
+            }
+            done.notify_one();
+        }));
 
         Ok(Response::Empty)
     }
@@ -665,28 +638,12 @@ impl<P: RadioPhy, N: Platform> App<P, N> {
         &self,
         request: ChannelPayload,
     ) -> Result<Response, Error> {
-        match self.phy.reconfigure(&capture_config(request.channel)).await {
+        match self.node.set_capture_channel(request.channel).await {
             Ok(()) => Ok(Response::Empty),
             Err(e) => {
                 tracing::warn!("Capture reconfigure failed: {e}");
                 Err(Status::RadioError.into())
             }
         }
-    }
-}
-
-/// Radio programming for promiscuous capture: receive every frame on `channel`, no
-/// PAN/address filtering, no network required. Dummy addresses since nothing is
-/// addressed to us.
-const fn capture_config(channel: u8) -> RadioConfig {
-    RadioConfig {
-        channel,
-        short_address: Nwk(0xFFFF),
-        extended_address: Eui64([0; 8]),
-        pan_id: PanId(0xFFFF),
-        promiscuous: true,
-        rx_on_when_idle: true,
-        frame_pending_short: Vec::new(),
-        frame_pending_extended: Vec::new(),
     }
 }

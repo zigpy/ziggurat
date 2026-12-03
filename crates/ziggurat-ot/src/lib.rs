@@ -67,6 +67,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 
+use ziggurat_driver::node::Node;
 use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner};
 use ziggurat_ieee_802154::types::Eui64;
 use ziggurat_phy::{RadioError, TxResult};
@@ -331,18 +332,19 @@ impl Platform for OtPlatform {
             ziggurat_phy_otlink::rx_dropped(),
         )
     }
-
-    // The client answers ZCL for the coordinator: the stack serves no endpoints
-    fn application(&self) -> Application {
-        Application::default()
-    }
 }
 
 #[embassy_executor::task]
 async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     let phy = Arc::new(OtLinkPhy::new(&LINK_OPS));
 
-    let mut app = App::new(phy, EmbassySpawner::new(spawner), OtPlatform);
+    // The client answers ZCL for the coordinator: the stack serves no endpoints
+    let node = Arc::new(Node::new(
+        phy,
+        EmbassySpawner::new(spawner),
+        Application::default,
+    ));
+    let mut app = App::new(node, EmbassySpawner::new(spawner), OtPlatform);
     spawner.spawn(host_pump(app.outbound()).unwrap());
 
     app.emit_hello();

@@ -1,0 +1,165 @@
+//! The node: one per radio, it outlives clients and stacks. It turns a network's state
+//! into a running stack and back, and runs the radio operations that need no network.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use thiserror::Error;
+use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
+use ziggurat_phy::{RadioConfig, RadioError, RadioPhy};
+use ziggurat_zigbee::zcl::application::Application;
+
+use crate::runtime::Runtime;
+use crate::sync::{AsyncMutex, Mutex};
+use crate::zigbee_stack::{NetworkConfig, StackError, Tunables, ZigbeeNotification, ZigbeeStack};
+
+pub type Stack<P, R> = Arc<ZigbeeStack<P, R>>;
+
+/// The node's network.
+pub enum NodeState<P: RadioPhy, R: Runtime> {
+    Empty,
+    /// Built but not started: the window for loading state into it.
+    Configured(Stack<P, R>),
+    Running(Stack<P, R>),
+}
+
+impl<P: RadioPhy, R: Runtime> Clone for NodeState<P, R> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Configured(stack) => Self::Configured(stack.clone()),
+            Self::Running(stack) => Self::Running(stack.clone()),
+        }
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum StartError {
+    #[error("no network is configured")]
+    NotConfigured,
+    #[error("the network already runs")]
+    AlreadyStarted,
+    #[error(transparent)]
+    Stack(#[from] StackError),
+}
+
+pub struct Node<P: RadioPhy, R: Runtime> {
+    radio: Arc<P>,
+    /// Each stack gets a clone.
+    spawner: R::Spawner,
+    /// The ZCL endpoints the stack serves, fixed at build time.
+    application: fn() -> Application,
+    /// Orders lifecycle changes: each runs to its end before the next begins.
+    lifecycle: AsyncMutex<()>,
+    state: Mutex<NodeState<P, R>>,
+}
+
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Node<P, R> {
+    pub fn new(radio: Arc<P>, spawner: R::Spawner, application: fn() -> Application) -> Self {
+        Self {
+            radio,
+            spawner,
+            application,
+            lifecycle: AsyncMutex::new(()),
+            state: Mutex::new(NodeState::Empty),
+        }
+    }
+
+    pub fn state(&self) -> NodeState<P, R> {
+        self.state.lock().clone()
+    }
+
+    /// Replace any network with one built from `config`, configured but not started.
+    pub async fn configure(&self, config: NetworkConfig) -> Stack<P, R> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.shut_down_stack().await;
+
+        let stack = ZigbeeStack::new(
+            self.radio.clone(),
+            config,
+            (self.application)(),
+            Tunables::default(),
+            self.spawner.clone(),
+        );
+        *self.state.lock() = NodeState::Configured(stack.clone());
+
+        stack
+    }
+
+    /// Start the configured network and its receive loop. `deliver` gets every network
+    /// event until the stack shuts down.
+    pub async fn start(
+        &self,
+        deliver: impl FnMut(ZigbeeNotification) + Send + 'static,
+    ) -> Result<Stack<P, R>, StartError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let stack = match self.state() {
+            NodeState::Configured(stack) => stack,
+            NodeState::Empty => return Err(StartError::NotConfigured),
+            NodeState::Running(_) => return Err(StartError::AlreadyStarted),
+        };
+
+        stack.start_network().await?;
+        stack
+            .spawn_tracked(|arc_self| async move {
+                arc_self.run().await;
+            })
+            .map_err(StackError::from)?;
+        stack.spawn_notifier(deliver);
+        *self.state.lock() = NodeState::Running(stack.clone());
+
+        Ok(stack)
+    }
+
+    /// Stop any network completely, then clear the radio's frame-pending table.
+    pub async fn shutdown(&self) -> Result<(), RadioError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.shut_down_stack().await;
+
+        self.radio.set_frame_pending_table(&[], &[]).await
+    }
+
+    async fn shut_down_stack(&self) {
+        let previous = core::mem::replace(&mut *self.state.lock(), NodeState::Empty);
+        match previous {
+            NodeState::Configured(stack) | NodeState::Running(stack) => stack.shutdown().await,
+            NodeState::Empty => {}
+        }
+    }
+
+    /// The peak RSSI on `channel` over `duration`.
+    pub async fn energy_scan(&self, channel: u8, duration: Duration) -> Result<i8, RadioError> {
+        self.radio.energy_detect(channel, duration).await
+    }
+
+    /// Program the radio to capture on `channel`, and open a stream of every received
+    /// frame. Dropping the stream ends the capture.
+    pub async fn capture(&self, channel: u8) -> Result<P::RxStream, RadioError> {
+        let frames = self.radio.subscribe_rx();
+        self.set_capture_channel(channel).await?;
+
+        Ok(frames)
+    }
+
+    /// Program the radio to capture on `channel`.
+    pub async fn set_capture_channel(&self, channel: u8) -> Result<(), RadioError> {
+        self.radio.reconfigure(&capture_config(channel)).await
+    }
+}
+
+/// Radio programming for promiscuous capture: receive every frame on `channel`, no
+/// PAN/address filtering, no network required. Dummy addresses since nothing is
+/// addressed to us.
+const fn capture_config(channel: u8) -> RadioConfig {
+    RadioConfig {
+        channel,
+        short_address: Nwk(0xFFFF),
+        extended_address: Eui64([0; 8]),
+        pan_id: PanId(0xFFFF),
+        promiscuous: true,
+        rx_on_when_idle: true,
+        frame_pending_short: Vec::new(),
+        frame_pending_extended: Vec::new(),
+    }
+}
