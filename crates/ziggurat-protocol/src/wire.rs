@@ -62,7 +62,10 @@ pub enum RequestCommand {
     )]
     Configure = 0x10,
     LoadKeyTable = 0x11,
-    LoadChildren = 0x12,
+    #[deprecated(
+        note = "use LoadChildren, which carries the keepalive timeouts; removed after the deprecation period"
+    )]
+    DeprecatedLoadChildren = 0x12,
     LoadAddressCache = 0x13,
     LoadRouteTable = 0x14,
     LoadSourceRoutes = 0x15,
@@ -108,6 +111,7 @@ pub enum RequestCommand {
     SetApsFrameCounter = 0x4F,
     SetNetworkManager = 0x50,
     SetChannelMask = 0x51,
+    LoadChildren = 0x52,
 }
 
 impl From<RequestCommand> for u8 {
@@ -143,6 +147,7 @@ pub enum NotificationCommand {
     UpdateIdChanged = 0x36,
     NetworkManagerChanged = 0x37,
     ChannelMaskChanged = 0x38,
+    ChildTimeout = 0x39,
 }
 
 impl From<NotificationCommand> for u8 {
@@ -360,12 +365,35 @@ pub struct ChildFlags {
     pub reserved: u5,
 }
 
+/// A child of `DeprecatedLoadChildren`, without its keepalive timeout.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct DeprecatedChildEntry {
+    pub ieee: Eui64,
+    pub nwk: Nwk,
+    pub flags: ChildFlags,
+}
+
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct DeprecatedLoadChildrenPayload {
+    pub count: u16,
+    #[abstract_bits(length_from = count)]
+    pub entries: Vec<DeprecatedChildEntry>,
+}
+
+/// A child, as `LoadChildren` takes it and `ScanChildren` streams it. It starts like a
+/// `DeprecatedChildEntry`, so clients that predate the timeout read the rest of a
+/// `ScanChildren` event as that.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct ChildEntry {
     pub ieee: Eui64,
     pub nwk: Nwk,
     pub flags: ChildFlags,
+    /// The keepalive timeout it negotiated, in seconds; 0 if unknown, and the child
+    /// then ages out after a day
+    pub timeout: u32,
 }
 
 #[abstract_bits]
@@ -374,6 +402,14 @@ pub struct LoadChildrenPayload {
     pub count: u16,
     #[abstract_bits(length_from = count)]
     pub entries: Vec<ChildEntry>,
+}
+
+/// An end device child's negotiated keepalive timeout, in seconds.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct ChildTimeoutPayload {
+    pub ieee: Eui64,
+    pub timeout: u32,
 }
 
 #[abstract_bits]
@@ -1047,6 +1083,10 @@ pub enum Request {
     )]
     Configure(ConfigurePayload),
     LoadKeyTable(LoadKeyTablePayload),
+    #[deprecated(
+        note = "use LoadChildren, which carries the keepalive timeouts; removed after the deprecation period"
+    )]
+    DeprecatedLoadChildren(DeprecatedLoadChildrenPayload),
     LoadChildren(LoadChildrenPayload),
     LoadAddressCache(LoadAddressCachePayload),
     LoadRouteTable(LoadRouteTablePayload),
@@ -1102,6 +1142,10 @@ impl Request {
             #[allow(deprecated)]
             RequestCommand::Configure => Self::Configure(require(payload)?),
             RequestCommand::LoadKeyTable => Self::LoadKeyTable(require(payload)?),
+            #[allow(deprecated)]
+            RequestCommand::DeprecatedLoadChildren => {
+                Self::DeprecatedLoadChildren(require(payload)?)
+            }
             RequestCommand::LoadChildren => Self::LoadChildren(require(payload)?),
             RequestCommand::LoadAddressCache => Self::LoadAddressCache(require(payload)?),
             RequestCommand::LoadRouteTable => Self::LoadRouteTable(require(payload)?),
@@ -1280,6 +1324,7 @@ pub enum Notification {
     UpdateIdChanged(UpdateIdChangedPayload),
     NetworkManagerChanged(NetworkManagerPayload),
     ChannelMaskChanged(ChannelMaskPayload),
+    ChildTimeout(ChildTimeoutPayload),
 }
 
 impl Notification {
@@ -1305,6 +1350,7 @@ impl Notification {
             Self::UpdateIdChanged(_) => (NotificationCommand::UpdateIdChanged, 0),
             Self::NetworkManagerChanged(_) => (NotificationCommand::NetworkManagerChanged, 0),
             Self::ChannelMaskChanged(_) => (NotificationCommand::ChannelMaskChanged, 0),
+            Self::ChildTimeout(_) => (NotificationCommand::ChildTimeout, 0),
         };
         let mut bytes = envelope(FrameType::Notification, command.into(), request_id);
         let fits = match self {
@@ -1326,6 +1372,7 @@ impl Notification {
             Self::UpdateIdChanged(payload) => append(&mut bytes, payload),
             Self::NetworkManagerChanged(payload) => append(&mut bytes, payload),
             Self::ChannelMaskChanged(payload) => append(&mut bytes, payload),
+            Self::ChildTimeout(payload) => append(&mut bytes, payload),
         };
         fits.then_some(bytes)
     }

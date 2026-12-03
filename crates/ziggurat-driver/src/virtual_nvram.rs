@@ -133,6 +133,15 @@ fn write_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
             destination: *destination,
             relays: relays.clone(),
         }),
+        // The client restores a child with the timeout it negotiated
+        Persisted::Child {
+            ieee,
+            timeout: Some(timeout),
+            ..
+        } => Some(ZigbeeNotification::ChildTimeout {
+            ieee: *ieee,
+            timeout: *timeout,
+        }),
         Persisted::Role(_)
         | Persisted::Depth(_)
         | Persisted::PanId(_)

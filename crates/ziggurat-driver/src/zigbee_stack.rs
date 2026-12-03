@@ -724,6 +724,9 @@ pub enum ZigbeeNotification {
     /// The channel mask is about to change; the client persists it before the stack
     /// applies it
     ChannelMaskChanged { channel_mask: u32 },
+    /// An end device child's negotiated keepalive timeout; the client persists it to
+    /// restore the child with it
+    ChildTimeout { ieee: Eui64, timeout: Duration },
     /// A device left the network. The EUI64 is unknown when the leaving device never
     /// made it into the address map. `reason` records how we learned of the departure.
     DeviceLeft {
