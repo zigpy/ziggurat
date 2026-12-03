@@ -317,7 +317,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
                 }
             },
             Request::Shutdown => self.handle_shutdown(capture_change).await,
-            Request::Configure(payload) => self.handle_configure(payload).await,
+            Request::Configure(payload) => self.handle_configure(payload, capture_change).await,
             Request::LoadKeyTable(payload) => {
                 bridge::apply_key_table(&*self.loadable()?, payload);
                 Ok(Response::Empty)
@@ -528,8 +528,15 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
         Ok(Response::Empty)
     }
 
-    /// The transmit power reaches the radio when the network starts.
-    async fn handle_configure(&self, request: ConfigurePayload) -> Result<Response, Error> {
+    /// Replace any network. The transmit power reaches the radio when the network
+    /// starts. This session's capture stops.
+    async fn handle_configure(
+        &self,
+        request: ConfigurePayload,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
+        *capture_change = Some(CaptureChange::Stop);
+
         self.ziggurat()
             .configure(bridge::network_config(&request))
             .await;
