@@ -13,12 +13,13 @@ use ziggurat_zigbee::nwk::frame::{
 use alloc::vec::Vec;
 use core::time::Duration;
 use ziggurat_phy::RadioPhy;
+use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::flat_map::Entry;
 
 use super::TrafficClass;
 use super::{
     ApsAck, ApsAckData, ApsCounter, Broadcast, Confirm, EnqueueError, NwkSecurityMode,
-    RouteDirective, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeStack,
+    PersistedKey, RouteDirective, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -56,10 +57,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let mut core = self.core();
         let network_key = core.nib.nwk_security.network_key();
 
-        core.aib
-            .aps_security
-            .decrypt_data(source, frame, &network_key)
-            .map(|data| (data, source))
+        let (data, applied_key) =
+            core.aib
+                .aps_security
+                .decrypt_data(source, frame, &network_key)?;
+        drop(core);
+
+        self.note_replay_floor(source, applied_key);
+        Some((data, source))
     }
 
     /// Decrypt an inbound APS-secured acknowledgement.
@@ -73,9 +78,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let mut core = self.core();
         let network_key = core.nib.nwk_security.network_key();
 
-        core.aib
+        let (ack, applied_key) = core
+            .aib
             .aps_security
-            .decrypt_ack(source, frame, &network_key)
+            .decrypt_ack(source, frame, &network_key)?;
+        drop(core);
+
+        self.note_replay_floor(source, applied_key);
+        Some(ack)
+    }
+
+    /// A frame under a device's own link key raised its replay floor: store it.
+    pub(super) fn note_replay_floor(&self, source: Eui64, applied_key: AppliedKey) {
+        if applied_key == AppliedKey::Device {
+            self.mark_dirty(PersistedKey::LinkKey(source));
+        }
     }
 
     /// Resolve an inbound APS ACK against the send waiting for it.
@@ -155,7 +172,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 return;
             };
 
-            self.persist_aps_frame_counter();
+            self.reserve_aps_frame_counters();
             encrypted.to_bytes()
         } else {
             ack_frame.to_bytes()
@@ -305,7 +322,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 .encrypt_data(destination_eui64, &aps_frame);
             match encrypted {
                 Some(encrypted) => {
-                    self.persist_aps_frame_counter();
+                    self.reserve_aps_frame_counters();
                     write_frame(|writer| encrypted.serialize(writer))
                 }
                 None => return Err(EnqueueError::SecurityUnavailable),

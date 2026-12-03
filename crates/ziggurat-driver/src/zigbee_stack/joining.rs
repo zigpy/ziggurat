@@ -9,6 +9,7 @@ use crate::ziggurat_ieee_802154::{
     Ieee802154CommandFrame, Ieee802154CommandPayload, Ieee802154Frame, Ieee802154FrameControl,
     Ieee802154FrameHeader, Ieee802154FrameType, Ieee802154FrameVersion,
 };
+use core::sync::atomic::Ordering as AtomicOrdering;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_zigbee::aps::frame::{
     APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, ApsCommandFrame, ApsCommandFrameCommand,
@@ -33,9 +34,10 @@ use ziggurat_zigbee::nwk::commands::{
 };
 
 use super::{
-    AddrConflictSource, Broadcast, Confirm, DeviceLeaveReason, EnqueueError, Frame, JoinKind,
-    NwkDeviceType, NwkSecurityMode, RadioPhy, RouteDirective, SendHandle, SendMode, TxPolicy,
-    TxPriority, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
+    AddrConflictSource, Broadcast, Confirm, DeliveryError, DeviceLeaveReason, EnqueueError, Frame,
+    JoinKind, NwkDeviceType, NwkSecurityMode, Persisted, PersistedKey, RadioPhy, RouteDirective,
+    SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeNotification, ZigbeeStack,
+    neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -365,10 +367,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         short_address: Nwk,
         association_status: Ieee802154AssociationStatus,
     ) -> Ieee802154Frame<Payload> {
-        let (sequence_number, pan_id) = {
-            let core = self.core();
-            (core.mac.ieee802154_sequence_number, core.mac.pan_id)
-        };
+        let pan_id = self.core().nib.pan_id;
+        // Replaced when the frame is sent
+        let sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
 
         Ieee802154Frame::Command(Ieee802154CommandFrame {
             header: Ieee802154FrameHeader {
@@ -410,15 +411,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core().aib.aps_security.set_provisional_key(ieee, key);
     }
 
-    /// Reset a joining device's link key state. The provisional key kept in effect,
-    /// if any, is sent to the client so the device survives a stack restart.
+    /// Reset a joining device's link key state. A provisional key kept in effect is
+    /// not stored: it is stored once the device verifies it. A verified key the join
+    /// removed is erased from the NVRAM.
     fn begin_join(&self, ieee: Eui64) {
         let provisional_key = self.core().aib.aps_security.begin_join(ieee);
+        self.mark_dirty(PersistedKey::LinkKey(ieee));
 
-        if let Some(key) = provisional_key {
+        if provisional_key.is_some() {
             tracing::info!("Device {ieee:?} is joining with its provisional link key");
-
-            self.push_notification(ZigbeeNotification::LinkKeyUpdate { ieee, key });
         }
     }
 
@@ -481,7 +482,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .to_bytes();
         drop(core);
 
-        self.persist_aps_frame_counter();
+        self.reserve_aps_frame_counters();
         encrypted
     }
 
@@ -545,6 +546,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         match decrypted {
             Some((command_frame, applied_key)) => {
                 tracing::debug!("Decrypted APS command frame: {command_frame:?}");
+                self.note_replay_floor(extended_source, applied_key);
                 self.handle_aps_command_frame(
                     nwk_frame,
                     &command_frame,
@@ -761,7 +763,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
-        self.persist_aps_frame_counter();
+        self.reserve_aps_frame_counters();
         self.send_secured_aps_payload(nwk_frame.nwk_header.source, encrypted_command.to_bytes())
             .map_err(|err| tracing::warn!("Failed to send transport key to {source_ieee:?}: {err}"))
             .ok();
@@ -824,13 +826,42 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
                 // Persist only now that the device has proven possession (spec 4.7.3.3):
                 // the pending key has been promoted to the device's active key.
-                let key = self.core().aib.aps_security.device_link_key(source_ieee);
-                self.push_notification(ZigbeeNotification::LinkKeyUpdate {
+                let core = self.core();
+                let key = core.aib.aps_security.device_link_key(source_ieee);
+                let rx_counter = core
+                    .aib
+                    .aps_security
+                    .incoming_frame_counter(source_ieee)
+                    .unwrap_or(0);
+                drop(core);
+
+                let stored = self.persist(Persisted::LinkKey {
                     ieee: source_ieee,
-                    key,
+                    key: key.clone(),
+                    rx_counter,
                 });
 
-                APS_STATUS_SUCCESS
+                // The device uses the key once it is confirmed, so the confirmation
+                // waits until a restart cannot lose the key. A join in the meantime
+                // replaced it, and then nothing is confirmed.
+                let stack = self
+                    .self_weak
+                    .upgrade()
+                    .expect("Unable to upgrade self reference");
+                let destination = nwk_frame.nwk_header.source;
+                self.push_tasklet(async move {
+                    if stored.stored().await.is_err() {
+                        return;
+                    }
+                    let current = stack.core().aib.aps_security.stored_link_key(source_ieee);
+                    if current.as_ref() != Some(&key) {
+                        tracing::info!("Link key of {source_ieee:?} changed before it was stored");
+                        return;
+                    }
+
+                    stack.send_confirm_key(destination, source_ieee, APS_STATUS_SUCCESS, true);
+                });
+                return;
             }
             Some(false) => {
                 tracing::warn!("Verify key hash mismatch for {source_ieee:?}");
@@ -874,7 +905,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 &confirm_key_command,
             );
 
-            self.persist_aps_frame_counter();
+            self.reserve_aps_frame_counters();
             encrypted.to_bytes()
         } else {
             confirm_key_command.to_bytes()
@@ -1246,6 +1277,33 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
         .map_err(|err| tracing::warn!("Failed to send rejoin response: {err}"))
         .ok();
+    }
+
+    /// Spec 3.6.1.11.1: tell the neighbors that we leave the network for good, with a
+    /// one-hop broadcast leave (request 0, rejoin 0). Completes once it is on air.
+    pub async fn announce_leave(&self) -> Result<(), DeliveryError> {
+        // Spec 3.4.4.2: a leave that is not a request goes to every device with its
+        // receiver on, and is not relayed
+        let frame = self
+            .nwk_command_frame(
+                BROADCAST_RX_ON_WHEN_IDLE,
+                NwkCommand::Leave(NwkLeaveCommand {
+                    rejoin: false,
+                    request: false,
+                    remove_children: false,
+                }),
+            )
+            .with_radius(1);
+
+        let sent = self.send_oneshot_broadcast(Broadcast {
+            frame,
+            security: NwkSecurityMode::NetworkKey,
+            policy: TxPolicy {
+                priority: TxPriority::StackCritical,
+                class: TrafficClass::Critical,
+            },
+        });
+        sent.handed_off().await
     }
 
     /// Zigbee spec 3.6.1.10.3: a device announces that it is leaving the network, or

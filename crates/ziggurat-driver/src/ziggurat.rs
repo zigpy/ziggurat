@@ -5,6 +5,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU8;
 use core::time::Duration;
 
 use thiserror::Error;
@@ -14,61 +15,74 @@ use ziggurat_zigbee::zcl::application::Application;
 
 use crate::runtime::Runtime;
 use crate::sync::{AsyncMutex, Mutex, Notify};
-use crate::zigbee_stack::{NetworkConfig, StackError, Tunables, ZigbeeNotification, ZigbeeStack};
+use crate::zigbee_stack::{
+    Nvram, Persisted, ShutDown, StackError, Tunables, ZigbeeNotification, ZigbeeStack,
+};
 
 /// How many network events a subscriber can fall behind before it loses the oldest.
 const SUBSCRIPTION_DEPTH: usize = 64;
 
-/// The stack on the radio, if any.
-pub enum StackState<P: RadioPhy, R: Runtime> {
-    Empty,
-    /// Built but not started: the window for loading state into it.
-    Configured(Arc<ZigbeeStack<P, R>>),
-    Running(Arc<ZigbeeStack<P, R>>),
-}
-
-impl<P: RadioPhy, R: Runtime> Clone for StackState<P, R> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Empty => Self::Empty,
-            Self::Configured(stack) => Self::Configured(stack.clone()),
-            Self::Running(stack) => Self::Running(stack.clone()),
-        }
-    }
-}
-
 #[derive(Error, Debug)]
 pub enum StartError {
-    #[error("no network is configured")]
-    NotConfigured,
-    #[error("the network already runs")]
+    /// The NVRAM lacks an entry the network needs.
+    #[error("the NVRAM holds no network")]
+    NoNetwork,
+    #[error("a network already runs")]
     AlreadyStarted,
     #[error(transparent)]
     Stack(#[from] StackError),
 }
 
-pub struct Ziggurat<P: RadioPhy, R: Runtime> {
+/// The NVRAM is the running stack's: only an empty `Ziggurat` changes it.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("a network runs")]
+pub struct Busy;
+
+pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
     radio: Arc<P>,
+    /// Here while no stack runs. A stack holds it from its build to its shutdown, so
+    /// nothing writes it behind the stack's back.
+    nvram: Arc<Mutex<Option<N>>>,
     /// Each stack gets a clone.
     spawner: R::Spawner,
     /// The ZCL endpoints the stack serves, fixed at build time.
     application: fn() -> Application,
     /// Orders lifecycle changes: each runs to its end before the next begins.
     lifecycle: AsyncMutex<()>,
-    state: Mutex<StackState<P, R>>,
+    /// The running stack, if any.
+    stack: Mutex<Option<Arc<ZigbeeStack<P, R>>>>,
+    // The 802.15.4 MAC sequence number (macDSN) belongs to the MAC, so there is one
+    // per radio: every stack, scan and join sending on this radio takes from it, and
+    // a replaced stack continues it instead of restarting at 0. It starts random, as
+    // the MAC standard asks.
+    mac_sequence_number: Arc<AtomicU8>,
     /// Every stack's network events, for every subscriber.
     bus: Arc<Bus>,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Ziggurat<P, R> {
-    pub fn new(radio: Arc<P>, spawner: R::Spawner, application: fn() -> Application) -> Self {
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R, N> {
+    /// `nvram` builds the NVRAM. An NVRAM that tells the clients what it stores does so
+    /// through the `Notifier` it is given.
+    pub fn new(
+        radio: Arc<P>,
+        spawner: R::Spawner,
+        application: fn() -> Application,
+        nvram: impl FnOnce(Notifier) -> N,
+    ) -> Self {
+        let bus = Arc::new(Bus::default());
+        let nvram = nvram(Notifier(bus.clone()));
+        let mut mac_sequence_number = [0];
+        R::fill_random(&mut mac_sequence_number);
+
         Self {
             radio,
+            nvram: Arc::new(Mutex::new(Some(nvram))),
             spawner,
             application,
             lifecycle: AsyncMutex::new(()),
-            state: Mutex::new(StackState::Empty),
-            bus: Arc::new(Bus::default()),
+            stack: Mutex::new(None),
+            mac_sequence_number: Arc::new(AtomicU8::new(mac_sequence_number[0])),
+            bus,
         }
     }
 
@@ -77,63 +91,179 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Ziggurat<P, R> {
         self.bus.subscribe()
     }
 
-    pub fn state(&self) -> StackState<P, R> {
-        self.state.lock().clone()
+    /// The running stack, if any.
+    pub fn stack(&self) -> Option<Arc<ZigbeeStack<P, R>>> {
+        self.stack.lock().clone()
     }
 
-    /// Replace any network with one built from `config`, configured but not started.
-    pub async fn configure(&self, config: NetworkConfig) -> Arc<ZigbeeStack<P, R>> {
+    /// Store one piece of the network's state in the NVRAM, for the next `start`.
+    pub async fn write(&self, persisted: Persisted) -> Result<(), Busy> {
         let _lifecycle = self.lifecycle.lock().await;
-        self.shut_down_stack().await;
+        if self.stack().is_some() {
+            return Err(Busy);
+        }
 
-        let stack = ZigbeeStack::new(
+        self.commit(persisted).await;
+        Ok(())
+    }
+
+    /// Move the running network to `channel`, the coordinator's half of a channel
+    /// migration, or store it for the next `start`.
+    pub async fn set_channel(&self, channel: u8) -> Result<(), StackError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        match self.stack() {
+            Some(stack) => stack.set_channel(channel).await,
+            None => {
+                self.commit(Persisted::Channel(channel)).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Change the running network's `nwkUpdateId`, or store it for the next `start`.
+    pub async fn set_nwk_update_id(&self, update_id: u8) -> Result<(), ShutDown> {
+        let _lifecycle = self.lifecycle.lock().await;
+        match self.stack() {
+            Some(stack) => stack.set_nwk_update_id(update_id).await,
+            None => {
+                self.commit(Persisted::UpdateId(update_id)).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Change the running network's transmit power, or store it for the next `start`.
+    pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        match self.stack() {
+            Some(stack) => stack.set_tx_power(dbm).await,
+            None => {
+                self.commit(Persisted::TxPower(dbm)).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Make the running network a concentrator or stop it being one, or store the
+    /// setting for the next `start`.
+    pub async fn set_concentrator(&self, enabled: bool) {
+        let _lifecycle = self.lifecycle.lock().await;
+        match self.stack() {
+            Some(stack) => stack.set_concentrator(enabled),
+            None => self.commit(Persisted::Concentrator(enabled)).await,
+        }
+    }
+
+    /// Store `persisted` in the NVRAM. The caller holds the lifecycle lock, and no
+    /// stack runs.
+    async fn commit(&self, persisted: Persisted) {
+        let mut nvram = self.take_nvram();
+        nvram.commit(persisted).await;
+        *self.nvram.lock() = Some(nvram);
+    }
+
+    /// Build a stack from what the NVRAM holds, hand it the NVRAM, and start its network.
+    pub async fn start(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if self.stack().is_some() {
+            return Err(StartError::AlreadyStarted);
+        }
+
+        let mut nvram = self.take_nvram();
+        let persisted = nvram.load().await;
+        let Some(stack) = ZigbeeStack::restored(
             self.radio.clone(),
-            config,
+            persisted,
             (self.application)(),
             Tunables::default(),
             self.spawner.clone(),
-        );
-        *self.state.lock() = StackState::Configured(stack.clone());
-
-        stack
-    }
-
-    /// Start the configured network and its receive loop.
-    pub async fn start(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
-        let _lifecycle = self.lifecycle.lock().await;
-        let stack = match self.state() {
-            StackState::Configured(stack) => stack,
-            StackState::Empty => return Err(StartError::NotConfigured),
-            StackState::Running(_) => return Err(StartError::AlreadyStarted),
+            self.mac_sequence_number.clone(),
+        ) else {
+            *self.nvram.lock() = Some(nvram);
+            return Err(StartError::NoNetwork);
         };
 
-        stack.start_network().await?;
-        stack
-            .spawn_tracked(|arc_self| async move {
-                arc_self.run().await;
-            })
-            .map_err(StackError::from)?;
+        // Starting the network transmits, which waits for a stored frame counter reservation
+        let slot = self.nvram.clone();
+        stack.spawn_nvram(nvram, move |nvram| *slot.lock() = Some(nvram));
         let bus = self.bus.clone();
         stack.spawn_notifier(move |notification| bus.publish(notification));
-        *self.state.lock() = StackState::Running(stack.clone());
+
+        let started = match stack.start_network().await {
+            Ok(()) => stack
+                .spawn_tracked(|arc_self| async move {
+                    arc_self.run().await;
+                })
+                .map_err(StackError::from),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = started {
+            // Gives the NVRAM back
+            stack.shutdown().await;
+            return Err(e.into());
+        }
+        *self.stack.lock() = Some(stack.clone());
 
         Ok(stack)
     }
 
-    /// Stop any network completely, then clear the radio's frame-pending table.
+    /// Stop any network completely, then clear the radio's frame-pending table. The
+    /// NVRAM keeps the network: a node with durable storage starts it again at boot.
     pub async fn shutdown(&self) -> Result<(), RadioError> {
         let _lifecycle = self.lifecycle.lock().await;
-        self.shut_down_stack().await;
+        self.stop_stack().await
+    }
+
+    /// Leave any network: tell the neighbors, then stop it and erase the NVRAM as
+    /// [`factory_reset`](Self::factory_reset) does.
+    pub async fn leave(&self) -> Result<(), RadioError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if let Some(stack) = self.stack()
+            && let Err(e) = stack.announce_leave().await
+        {
+            // The network is erased all the same: the neighbors age us out
+            tracing::warn!("Failed to announce the leave: {e}");
+        }
+
+        self.stop_and_erase().await
+    }
+
+    /// Stop any network without telling the neighbors, and erase the NVRAM, so that no
+    /// later `start` finds the network.
+    pub async fn factory_reset(&self) -> Result<(), RadioError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_and_erase().await
+    }
+
+    /// [`factory_reset`](Self::factory_reset), with the lifecycle lock held by the
+    /// caller.
+    async fn stop_and_erase(&self) -> Result<(), RadioError> {
+        let stopped = self.stop_stack().await;
+
+        let mut nvram = self.take_nvram();
+        nvram.erase_all().await;
+        *self.nvram.lock() = Some(nvram);
+
+        stopped
+    }
+
+    /// Stop any network completely, then clear the radio's frame-pending table. The
+    /// caller holds the lifecycle lock.
+    async fn stop_stack(&self) -> Result<(), RadioError> {
+        let stack = self.stack.lock().take();
+        if let Some(stack) = stack {
+            stack.shutdown().await;
+        }
 
         self.radio.set_frame_pending_table(&[], &[]).await
     }
 
-    async fn shut_down_stack(&self) {
-        let previous = core::mem::replace(&mut *self.state.lock(), StackState::Empty);
-        match previous {
-            StackState::Configured(stack) | StackState::Running(stack) => stack.shutdown().await,
-            StackState::Empty => {}
-        }
+    /// The NVRAM, while no stack holds it.
+    fn take_nvram(&self) -> N {
+        self.nvram
+            .lock()
+            .take()
+            .expect("a stack gives the NVRAM back when it shuts down")
     }
 
     /// The radio's factory-programmed EUI-64.
@@ -179,6 +309,17 @@ const fn capture_config(channel: u8) -> RadioConfig {
         rx_on_when_idle: true,
         frame_pending_short: Vec::new(),
         frame_pending_extended: Vec::new(),
+    }
+}
+
+/// Hands network events to every subscriber, for an NVRAM that tells the clients what
+/// it stores.
+#[derive(Clone)]
+pub struct Notifier(Arc<Bus>);
+
+impl Notifier {
+    pub fn notify(&self, notification: ZigbeeNotification) {
+        self.0.publish(notification);
     }
 }
 

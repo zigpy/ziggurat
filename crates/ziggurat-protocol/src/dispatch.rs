@@ -15,8 +15,10 @@ use core::time::Duration;
 use futures::future::{join, join3, select, Either};
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
-use ziggurat_driver::zigbee_stack::{SendHandle, ZigbeeStack};
-use ziggurat_driver::ziggurat::{StackState, StartError, Subscription, Ziggurat};
+use ziggurat_driver::zigbee_stack::{
+    Nvram, Persisted, SendHandle, ShutDown, StackError, ZigbeeStack, MAX_DEPTH,
+};
+use ziggurat_driver::ziggurat::{Busy, StartError, Subscription, Ziggurat};
 use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
 
 use crate::bridge;
@@ -48,8 +50,8 @@ pub trait Frames: Send {
 pub struct Closed;
 
 /// Serves any number of sessions on one `Ziggurat`.
-pub struct Server<P: RadioPhy, R: Runtime> {
-    ziggurat: Arc<Ziggurat<P, R>>,
+pub struct Server<P: RadioPhy, R: Runtime, N: Nvram> {
+    ziggurat: Arc<Ziggurat<P, R, N>>,
     /// The platform field of the version string, e.g. `EFR32`.
     platform_info: &'static str,
     /// Reboots the board on a hard reset. Without one, a hard reset resets the radio.
@@ -58,9 +60,9 @@ pub struct Server<P: RadioPhy, R: Runtime> {
     last_reset: Mutex<Option<Vec<u8>>>,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Server<P, R> {
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Server<P, R, N> {
     pub const fn new(
-        ziggurat: Arc<Ziggurat<P, R>>,
+        ziggurat: Arc<Ziggurat<P, R, N>>,
         platform_info: &'static str,
         reboot: Option<fn() -> !>,
     ) -> Self {
@@ -82,11 +84,11 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Server<P, R> {
         .frame();
     }
 
-    /// The `hello` notification, saying whether a stack is configured.
+    /// The `hello` notification, saying whether a network runs.
     fn hello(&self) -> Vec<u8> {
         Notification::Hello(HelloPayload {
             protocol_version: PROTOCOL_VERSION,
-            configured: !matches!(self.ziggurat.state(), StackState::Empty),
+            configured: self.ziggurat.stack().is_some(),
         })
         .frame()
         .expect("a hello always fits")
@@ -153,8 +155,8 @@ enum CaptureChange<C> {
 }
 
 /// What one connection owns, for as long as it is served.
-struct Session<'a, P: RadioPhy, R: Runtime> {
-    server: &'a Server<P, R>,
+struct Session<'a, P: RadioPhy, R: Runtime, N: Nvram> {
+    server: &'a Server<P, R, N>,
     /// Every frame bound for the client, in the order it is written.
     outbound: Outbound,
     /// The sends of this session, by its request IDs. Its wake says a send resolved.
@@ -166,8 +168,8 @@ struct Session<'a, P: RadioPhy, R: Runtime> {
     client_gone: Notify,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
-    fn ziggurat(&self) -> &Ziggurat<P, R> {
+impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P, R, N> {
+    fn ziggurat(&self) -> &Ziggurat<P, R, N> {
         &self.server.ziggurat
     }
 
@@ -318,31 +320,88 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
                 }
             },
             Request::Shutdown => self.handle_shutdown(capture_change).await,
+            Request::Leave => self.handle_leave(capture_change).await,
+            #[allow(deprecated)]
             Request::Configure(payload) => self.handle_configure(payload, capture_change).await,
+            Request::FactoryReset => self.handle_factory_reset(capture_change).await,
+            Request::SetRole(payload) => {
+                self.write(Persisted::Role(bridge::node_role(payload.role)))
+                    .await
+            }
+            Request::SetDepth(payload) => {
+                // A deeper network than the stack profile allows cannot start
+                if payload.depth > MAX_DEPTH {
+                    return Err(Status::InvalidRequest.into());
+                }
+                self.write(Persisted::Depth(payload.depth)).await
+            }
+            Request::SetPanId(payload) => self.write(Persisted::PanId(payload.pan_id)).await,
+            Request::SetExtendedPanId(payload) => {
+                self.write(Persisted::ExtendedPanId(payload.extended_pan_id))
+                    .await
+            }
+            Request::SetNwkAddress(payload) => {
+                self.write(Persisted::NwkAddress(payload.nwk_address)).await
+            }
+            Request::SetIeeeAddress(payload) => {
+                self.write(Persisted::IeeeAddress(payload.ieee_address))
+                    .await
+            }
+            Request::SetNetworkKey(payload) => {
+                self.write(Persisted::NetworkKey {
+                    key: payload.key,
+                    seq: payload.seq,
+                })
+                .await
+            }
+            Request::SetTcLinkKey(payload) => self.write(Persisted::TcLinkKey(payload.key)).await,
+            Request::SetTclkSeed(payload) => {
+                self.write(Persisted::TclkSeed(bridge::tclk_seed(
+                    payload.seed,
+                    payload.flavor,
+                )))
+                .await
+            }
+            Request::SetNwkFrameCounter(payload) => {
+                self.write(Persisted::NwkFrameCounter(payload.frame_counter))
+                    .await
+            }
+            Request::SetApsFrameCounter(payload) => {
+                self.write(Persisted::ApsFrameCounter(payload.frame_counter))
+                    .await
+            }
+            Request::SetNetworkManager(payload) => {
+                self.write(Persisted::NetworkManager(payload.nwk_address))
+                    .await
+            }
+            Request::SetChannelMask(payload) => {
+                self.write(Persisted::ChannelMask(payload.channel_mask))
+                    .await
+            }
             Request::LoadKeyTable(payload) => {
-                bridge::apply_key_table(&*self.loadable()?, payload);
-                Ok(Response::Empty)
+                self.write_state(bridge::key_table_state(payload)).await
+            }
+            #[allow(deprecated)]
+            Request::DeprecatedLoadChildren(payload) => {
+                self.write_state(bridge::deprecated_children_state(payload))
+                    .await
             }
             Request::LoadChildren(payload) => {
-                bridge::apply_children(&*self.loadable()?, payload);
-                Ok(Response::Empty)
+                self.write_state(bridge::children_state(payload)).await
             }
             Request::LoadAddressCache(payload) => {
-                bridge::apply_address_cache(&*self.loadable()?, payload);
-                Ok(Response::Empty)
+                self.write_state(bridge::address_cache_state(payload)).await
             }
             Request::LoadRouteTable(payload) => {
-                bridge::apply_route_table(&*self.loadable()?, payload);
-                Ok(Response::Empty)
+                self.write_state(bridge::route_table_state(payload)).await
             }
             Request::LoadSourceRoutes(payload) => {
-                bridge::apply_source_routes(&*self.loadable()?, payload);
-                Ok(Response::Empty)
+                self.write_state(bridge::source_routes_state(payload)).await
             }
             Request::StartNetwork => self.handle_start_network().await,
             Request::GetNetworkInfo => Ok(Response::NetworkInfo(bridge::network_info_payload(
-                &*self.configured()?,
-                matches!(self.ziggurat().state(), StackState::Running(_)),
+                &*self.running()?,
+                true,
             ))),
             Request::ScanKeyTable => {
                 self.scan_table(request_id, |stack| {
@@ -403,7 +462,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
             }
             Request::PermitJoins(payload) => self.handle_permit_joins(payload),
             Request::SetChannel(payload) => self.handle_set_channel(payload).await,
-            Request::SetNwkUpdateId(payload) => self.handle_set_nwk_update_id(payload),
+            Request::SetNwkUpdateId(payload) => self.handle_set_nwk_update_id(payload).await,
             Request::SetProvisionalKey(payload) => self.handle_set_provisional_key(payload),
             Request::EnergyScan(payload) => self.handle_energy_scan(request_id, payload).await,
             Request::NetworkScan(payload) => self.handle_network_scan(request_id, payload).await,
@@ -415,19 +474,19 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
                 self.handle_packet_capture_channel(payload).await
             }
             Request::SetTunable(payload) => {
-                bridge::set_tunable(&*self.configured()?, &payload)?;
+                bridge::set_tunable(&*self.running()?, &payload)?;
                 Ok(Response::Empty)
             }
             Request::AddEndpoint(payload) => {
-                bridge::add_endpoint(&*self.configured()?, payload)?;
+                bridge::add_endpoint(&*self.running()?, payload)?;
                 Ok(Response::Empty)
             }
             Request::SetManufacturerCodes(payload) => {
-                bridge::set_manufacturer_codes(&*self.configured()?, payload)?;
+                bridge::set_manufacturer_codes(&*self.running()?, payload)?;
                 Ok(Response::Empty)
             }
             Request::SetConcentrator(payload) => {
-                self.configured()?.set_concentrator(payload.enabled);
+                self.ziggurat().set_concentrator(payload.enabled).await;
                 Ok(Response::Empty)
             }
             Request::SetTxPower(payload) => self.handle_set_tx_power(payload).await,
@@ -441,30 +500,11 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
 
     // -- guards ------------------------------------------------------------------------
 
-    /// The stack, in any state after `configure`.
-    fn configured(&self) -> Result<Arc<ZigbeeStack<P, R>>, Error> {
-        match self.ziggurat().state() {
-            StackState::Configured(stack) | StackState::Running(stack) => Ok(stack),
-            StackState::Empty => Err(Status::NotConfigured.into()),
-        }
-    }
-
-    /// The stack, if it is in the load window (configured but not started).
-    fn loadable(&self) -> Result<Arc<ZigbeeStack<P, R>>, Error> {
-        match self.ziggurat().state() {
-            StackState::Configured(stack) => Ok(stack),
-            StackState::Running(_) => Err(Status::AlreadyStarted.into()),
-            StackState::Empty => Err(Status::NotConfigured.into()),
-        }
-    }
-
-    /// The stack, if it is running.
+    /// The running stack.
     fn running(&self) -> Result<Arc<ZigbeeStack<P, R>>, Error> {
-        match self.ziggurat().state() {
-            StackState::Running(stack) => Ok(stack),
-            StackState::Configured(_) => Err(Status::NotStarted.into()),
-            StackState::Empty => Err(Status::NotConfigured.into()),
-        }
+        self.ziggurat()
+            .stack()
+            .ok_or_else(|| Status::NotConfigured.into())
     }
 
     // -- output ------------------------------------------------------------------------
@@ -529,18 +569,65 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
         Ok(Response::Empty)
     }
 
-    /// Replace any network. The transmit power reaches the radio when the network
-    /// starts. This session's capture stops.
+    /// Leave the network: tell the neighbors, stop it, and erase the NVRAM. This session's
+    /// capture stops.
+    async fn handle_leave(
+        &self,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
+        *capture_change = Some(CaptureChange::Stop);
+
+        if let Err(e) = self.ziggurat().leave().await {
+            tracing::warn!("Failed to clear the frame-pending table: {e}");
+            return Err(Status::RadioError.into());
+        }
+
+        Ok(Response::Empty)
+    }
+
+    /// Replace any network, for `start_network`: a `FactoryReset`, then every field and
+    /// setting of the new network, stored as their own requests store them. The
+    /// neighbors of the old network are not told.
     async fn handle_configure(
         &self,
         request: ConfigurePayload,
         capture_change: &mut Option<CaptureChange<P::RxStream>>,
     ) -> Result<Response, Error> {
+        self.handle_factory_reset(capture_change).await?;
+        self.write_state(bridge::configure_state(&request)).await
+    }
+
+    /// Stop any network without telling the neighbors, and erase the NVRAM. This
+    /// session's capture stops.
+    async fn handle_factory_reset(
+        &self,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
         *capture_change = Some(CaptureChange::Stop);
 
+        if let Err(e) = self.ziggurat().factory_reset().await {
+            tracing::warn!("Failed to clear the frame-pending table: {e}");
+            return Err(Status::RadioError.into());
+        }
+
+        Ok(Response::Empty)
+    }
+
+    /// Store a network's state in the NVRAM, for `start_network`.
+    async fn write_state(&self, state: Vec<Persisted>) -> Result<Response, Error> {
+        for persisted in state {
+            self.write(persisted).await?;
+        }
+
+        Ok(Response::Empty)
+    }
+
+    /// Store one piece of a network's state in the NVRAM, for `start_network`.
+    async fn write(&self, persisted: Persisted) -> Result<Response, Error> {
         self.ziggurat()
-            .configure(bridge::network_config(&request))
-            .await;
+            .write(persisted)
+            .await
+            .map_err(|Busy| Status::AlreadyStarted)?;
 
         Ok(Response::Empty)
     }
@@ -548,7 +635,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
     async fn handle_start_network(&self) -> Result<Response, Error> {
         match self.ziggurat().start().await {
             Ok(_) => Ok(Response::Empty),
-            Err(StartError::NotConfigured) => Err(Status::NotConfigured.into()),
+            Err(StartError::NoNetwork) => Err(Status::NotConfigured.into()),
             Err(StartError::AlreadyStarted) => Err(Status::AlreadyStarted.into()),
             Err(StartError::Stack(e)) => {
                 tracing::warn!("Network start failed: {e}");
@@ -564,7 +651,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
         request_id: RequestId,
         snapshot: impl FnOnce(&ZigbeeStack<P, R>) -> Vec<Event> + Send,
     ) -> Result<Response, Error> {
-        let stack = self.configured()?;
+        let stack = self.running()?;
 
         let events = snapshot(&stack);
         let count = events.len() as u16;
@@ -583,21 +670,18 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
     }
 
     async fn handle_set_channel(&self, request: ChannelPayload) -> Result<Response, Error> {
-        let stack = self.running()?;
-
-        match stack.set_channel(request.channel).await {
+        match self.ziggurat().set_channel(request.channel).await {
             Ok(()) => Ok(Response::Empty),
-            Err(e) => {
+            Err(StackError::Radio(e)) => {
                 tracing::warn!("set_channel failed: {e}");
                 Err(Status::RadioError.into())
             }
+            Err(StackError::ShutDown(ShutDown)) => Err(Status::NotStarted.into()),
         }
     }
 
     async fn handle_set_tx_power(&self, request: TxPowerPayload) -> Result<Response, Error> {
-        let stack = self.configured()?;
-
-        match stack.set_tx_power(request.dbm).await {
+        match self.ziggurat().set_tx_power(request.dbm).await {
             Ok(()) => Ok(Response::Empty),
             Err(e) => {
                 tracing::warn!("Failed to set the transmit power: {e}");
@@ -606,10 +690,14 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
         }
     }
 
-    fn handle_set_nwk_update_id(&self, request: NwkUpdateIdPayload) -> Result<Response, Error> {
-        let stack = self.running()?;
-
-        stack.set_nwk_update_id(request.nwk_update_id);
+    async fn handle_set_nwk_update_id(
+        &self,
+        request: NwkUpdateIdPayload,
+    ) -> Result<Response, Error> {
+        self.ziggurat()
+            .set_nwk_update_id(request.nwk_update_id)
+            .await
+            .map_err(|ShutDown| Status::NotStarted)?;
         Ok(Response::Empty)
     }
 

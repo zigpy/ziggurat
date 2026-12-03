@@ -505,12 +505,19 @@ impl Routing {
         self.route_table.remove(&destination).is_some()
     }
 
-    /// The device at `nwk` left or joined again, clear associated state.
-    pub fn forget(&mut self, own_address: Nwk, nwk: Nwk, now: Instant, activity: ActivityParams) {
+    /// The device at `nwk` left or joined again, clear associated state. Returns
+    /// whether a route record was removed.
+    pub fn forget(
+        &mut self,
+        own_address: Nwk,
+        nwk: Nwk,
+        now: Instant,
+        activity: ActivityParams,
+    ) -> bool {
         self.decay_activity(now, activity.period);
 
         self.route_table.remove(&nwk);
-        self.route_record_table.remove(&nwk);
+        let removed_record = self.route_record_table.remove(&nwk).is_some();
         self.discoveries_left.remove(&nwk);
 
         // Only our own discoveries toward it are dropped. Discoveries we relay stay
@@ -534,6 +541,8 @@ impl Routing {
                 TableEntry::new(nwk, Status::DiscoveryUnderway, UNKNOWN_NEXT_HOP, activity),
             );
         }
+
+        removed_record
     }
 
     /// Seed an active routing entry restored by the client on startup. Unlike a route
@@ -576,12 +585,23 @@ impl Routing {
         }
     }
 
+    /// Restore one stored source route, without the routes to its relays that a
+    /// received route record implies: those are stored as their own entries.
+    pub fn restore_route_record(&mut self, destination: Nwk, relays: Vec<Nwk>) {
+        self.replace_route_record(destination, relays);
+    }
+
     /// Store one source route, returning whether it differs from the one it replaces.
     fn replace_route_record(&mut self, destination: Nwk, relays: Vec<Nwk>) -> bool {
         let changed = self.route_record_table.get(&destination) != Some(&relays);
         self.route_record_table.insert(destination, relays);
 
         changed
+    }
+
+    /// The stored source route to `destination`.
+    pub fn route_record(&self, destination: Nwk) -> Option<&[Nwk]> {
+        self.route_record_table.get(&destination).map(Vec::as_slice)
     }
 
     pub fn remove_route_record(&mut self, destination: Nwk) -> bool {
