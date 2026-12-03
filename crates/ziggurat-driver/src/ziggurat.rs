@@ -5,6 +5,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU8;
 use core::time::Duration;
 
 use thiserror::Error;
@@ -49,6 +50,11 @@ pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
     lifecycle: AsyncMutex<()>,
     /// The running stack, if any.
     stack: Mutex<Option<Arc<ZigbeeStack<P, R>>>>,
+    // The 802.15.4 MAC sequence number (macDSN) belongs to the MAC, so there is one
+    // per radio: every stack, scan and join sending on this radio takes from it, and
+    // a replaced stack continues it instead of restarting at 0. It starts random, as
+    // the MAC standard asks.
+    mac_sequence_number: Arc<AtomicU8>,
     /// Every stack's network events, for every subscriber.
     bus: Arc<Bus>,
 }
@@ -64,6 +70,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     ) -> Self {
         let bus = Arc::new(Bus::default());
         let nvram = nvram(Notifier(bus.clone()));
+        let mut mac_sequence_number = [0];
+        R::fill_random(&mut mac_sequence_number);
 
         Self {
             radio,
@@ -72,6 +80,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             application,
             lifecycle: AsyncMutex::new(()),
             stack: Mutex::new(None),
+            mac_sequence_number: Arc::new(AtomicU8::new(mac_sequence_number[0])),
             bus,
         }
     }
@@ -130,6 +139,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             (self.application)(),
             Tunables::default(),
             self.spawner.clone(),
+            self.mac_sequence_number.clone(),
         ) else {
             *self.nvram.lock() = Some(nvram);
             return Err(StartError::NoNetwork);

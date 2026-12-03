@@ -9,6 +9,7 @@ use crate::ziggurat_ieee_802154::{
     Ieee802154CommandFrame, Ieee802154CommandPayload, Ieee802154Frame, Ieee802154FrameControl,
     Ieee802154FrameHeader, Ieee802154FrameType, Ieee802154FrameVersion,
 };
+use core::sync::atomic::Ordering as AtomicOrdering;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_zigbee::aps::frame::{
     APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, ApsCommandFrame, ApsCommandFrameCommand,
@@ -365,10 +366,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         short_address: Nwk,
         association_status: Ieee802154AssociationStatus,
     ) -> Ieee802154Frame<Payload> {
-        let (sequence_number, pan_id) = {
-            let core = self.core();
-            (core.mac.ieee802154_sequence_number, core.mac.pan_id)
-        };
+        let pan_id = self.core().mac.pan_id;
+        // Replaced when the frame is sent
+        let sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
 
         Ieee802154Frame::Command(Ieee802154CommandFrame {
             header: Ieee802154FrameHeader {

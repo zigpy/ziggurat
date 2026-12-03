@@ -22,7 +22,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering as AtomicOrdering};
 use core::time::Duration;
 use ziggurat_zigbee::debouncer::Debouncer;
 use ziggurat_zigbee::flat_map::FlatMap;
@@ -419,7 +419,6 @@ pub struct Aib {
 #[derive(Debug)]
 pub struct MacState {
     pub channel: u8,
-    pub ieee802154_sequence_number: u8,
     pub pan_id: PanId,
     /// The transmit power in dBm. `None` leaves the radio at its own power.
     pub tx_power: Option<i8>,
@@ -587,7 +586,6 @@ impl State {
                 mac: MacState {
                     // Restored before the network starts
                     channel: 0,
-                    ieee802154_sequence_number: 0,
                     pan_id: config.pan_id,
                     tx_power: None,
                 },
@@ -892,6 +890,8 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// Held from storing a change of the channel or the network manager until it is
     /// applied.
     network_change: AsyncMutex<()>,
+    /// The radio's MAC sequence number, shared with whatever else sends on the radio.
+    pub(crate) mac_sequence_number: Arc<AtomicU8>,
 
     /// Spawns and owns the stack's background tasks, so that a replaced stack can be fully
     /// stopped: a leaked background task would keep the replaced stack processing frames
@@ -997,6 +997,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         application: Application,
         tunables: Tunables,
         spawner: R::Spawner,
+        mac_sequence_number: Arc<AtomicU8>,
     ) -> Arc<Self> {
         let raw_frame_rx = radio.subscribe_rx();
         let reset_rx = radio.subscribe_reset();
@@ -1037,6 +1038,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             outbox: Arc::new(Outbox::default()),
             frame_counter_reserved: Notify::new(),
             network_change: AsyncMutex::new(()),
+            mac_sequence_number,
             spawner,
             closed: AtomicBool::new(false),
             cancels: Mutex::new(FlatMap::new()),

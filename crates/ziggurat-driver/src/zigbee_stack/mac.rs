@@ -1,3 +1,4 @@
+use core::sync::atomic::Ordering as AtomicOrdering;
 use core::time::Duration;
 
 use crate::runtime::Runtime;
@@ -112,14 +113,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let end_device_capacity = { self.core().nib.neighbors.end_device_child_count() }
             < usize::from(self.tunables.max_children());
 
-        let (ieee802154_sequence_number, pan_id, update_id) = {
+        let (pan_id, update_id) = {
             let core = self.core();
-            (
-                core.mac.ieee802154_sequence_number,
-                core.mac.pan_id,
-                core.nib.update_id,
-            )
+            (core.mac.pan_id, core.nib.update_id)
         };
+        // Replaced when the frame is sent
+        let ieee802154_sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
 
         let beacon_frame = Ieee802154Frame::Beacon(ziggurat_ieee_802154::Ieee802154BeaconFrame {
             header: Ieee802154FrameHeader {
@@ -210,13 +209,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
+    /// The next MAC sequence number of the radio.
+    fn next_mac_sequence_number(&self) -> u8 {
+        self.mac_sequence_number
+            .fetch_add(1, AtomicOrdering::Relaxed)
+            .wrapping_add(1)
+    }
+
     pub(super) fn beacon_request_psdu(&self) -> Psdu {
-        let sequence_number = {
-            let mut core = self.core();
-            core.mac.ieee802154_sequence_number =
-                core.mac.ieee802154_sequence_number.wrapping_add(1);
-            core.mac.ieee802154_sequence_number
-        };
+        let sequence_number = self.next_mac_sequence_number();
 
         let frame: Ieee802154Frame = Ieee802154Frame::Command(Ieee802154CommandFrame {
             header: Ieee802154FrameHeader {
@@ -458,16 +459,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         }
 
-        // Hold the lock for the shortest time possible
-        let ieee802154_sequence_number = {
-            let mut core = self.core();
-            core.mac.ieee802154_sequence_number =
-                core.mac.ieee802154_sequence_number.wrapping_add(1);
-
-            core.mac.ieee802154_sequence_number
-        };
-
-        frame.header_mut().sequence_number = Some(ieee802154_sequence_number);
+        frame.header_mut().sequence_number = Some(self.next_mac_sequence_number());
     }
 
     fn serialize_psdu<Payload: ziggurat_ieee_802154::FramePayload>(
