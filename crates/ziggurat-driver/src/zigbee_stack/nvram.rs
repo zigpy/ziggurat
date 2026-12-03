@@ -36,8 +36,11 @@ pub trait Nvram: Send {
     /// Every piece of state the NVRAM holds, in any order.
     fn load(&mut self) -> impl Future<Output = Vec<Persisted>> + Send;
 
+    /// Remove the piece of state under `key`.
+    fn erase(&mut self, key: PersistedKey) -> impl Future<Output = ()> + Send;
+
     /// Remove everything the NVRAM holds, durably before returning.
-    fn erase(&mut self) -> impl Future<Output = ()> + Send;
+    fn erase_all(&mut self) -> impl Future<Output = ()> + Send;
 }
 
 /// Which piece of state: the key of a non-critical write, or of a deletion.

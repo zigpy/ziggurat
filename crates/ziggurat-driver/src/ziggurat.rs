@@ -189,7 +189,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         let stopped = self.stop_stack().await;
 
         let mut nvram = self.take_nvram();
-        nvram.erase().await;
+        nvram.erase_all().await;
         *self.nvram.lock() = Some(nvram);
 
         stopped

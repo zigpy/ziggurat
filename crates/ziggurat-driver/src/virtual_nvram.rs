@@ -9,7 +9,7 @@ use crate::ziggurat::Notifier;
 
 pub struct VirtualNvram {
     notifier: Notifier,
-    /// What a client wrote since the last `erase`, until `load` hands it to a stack.
+    /// What a client wrote since the last `erase_all`, until `load` hands it to a stack.
     /// `None` once a stack loaded it: from then on, every change goes to the clients.
     staged: Option<Vec<Persisted>>,
 }
@@ -57,7 +57,19 @@ impl Nvram for VirtualNvram {
         Vec::new()
     }
 
-    async fn erase(&mut self) {
+    async fn erase(&mut self, key: PersistedKey) {
+        // Once a stack runs, the clients learn of removals from the stack itself
+        let Some(staged) = &mut self.staged else {
+            return;
+        };
+        match key {
+            PersistedKey::SourceRoute(destination) => staged.retain(|persisted| {
+                !matches!(persisted, Persisted::SourceRoute { destination: stored, .. } if *stored == destination)
+            }),
+        }
+    }
+
+    async fn erase_all(&mut self) {
         self.staged = Some(Vec::new());
     }
 }
