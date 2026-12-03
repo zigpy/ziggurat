@@ -10,7 +10,7 @@ use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::neighbors::{ChildDescriptor, Relationship};
 use ziggurat_zigbee::zcl::application::Application;
 
-use super::{NetworkParams, PersistHandle, ShutDown, Tunables, ZigbeeStack};
+use super::{NetworkParams, PersistHandle, PersistedKey, ShutDown, Tunables, ZigbeeStack};
 
 /// Child entries restored from a backup re-negotiate their real timeout at the
 /// first keepalive; until then they age out after a conservative day.
@@ -62,6 +62,25 @@ pub enum Persisted {
 }
 
 impl Persisted {
+    /// Where this piece of state is stored.
+    pub const fn key(&self) -> PersistedKey {
+        match self {
+            Self::Network(_) => PersistedKey::Network,
+            Self::Channel(_) => PersistedKey::Channel,
+            Self::UpdateId(_) => PersistedKey::UpdateId,
+            Self::TxPower(_) => PersistedKey::TxPower,
+            Self::NetworkManager(_) => PersistedKey::NetworkManager,
+            Self::ChannelMask(_) => PersistedKey::ChannelMask,
+            Self::NwkFrameCounter(_) => PersistedKey::NwkFrameCounter,
+            Self::ApsFrameCounter(_) => PersistedKey::ApsFrameCounter,
+            Self::LinkKey { ieee, .. } => PersistedKey::LinkKey(*ieee),
+            Self::Child { ieee, .. } => PersistedKey::Child(*ieee),
+            Self::Address { ieee, .. } => PersistedKey::Address(*ieee),
+            Self::Route { destination, .. } => PersistedKey::Route(*destination),
+            Self::SourceRoute { destination, .. } => PersistedKey::SourceRoute(*destination),
+        }
+    }
+
     /// Whether `entries` hold a network a stack can run: its identity and its channel.
     pub fn hold_network(entries: &[Self]) -> bool {
         entries
