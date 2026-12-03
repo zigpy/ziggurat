@@ -24,6 +24,7 @@ const SUBSCRIPTION_DEPTH: usize = 64;
 
 #[derive(Error, Debug)]
 pub enum StartError {
+    /// The NVRAM lacks a `Network` or a `Channel` entry.
     #[error("the NVRAM holds no network")]
     NoNetwork,
     #[error("a network already runs")]

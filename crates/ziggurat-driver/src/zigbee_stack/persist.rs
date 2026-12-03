@@ -61,9 +61,22 @@ pub enum Persisted {
     },
 }
 
+impl Persisted {
+    /// Whether `entries` hold a network a stack can run: its identity and its channel.
+    pub fn hold_network(entries: &[Self]) -> bool {
+        entries
+            .iter()
+            .any(|entry| matches!(entry, Self::Network(_)))
+            && entries
+                .iter()
+                .any(|entry| matches!(entry, Self::Channel(_)))
+    }
+}
+
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Build the stack from its `Network` entry and restore every other entry, or
-    /// `None` without one. More than one `Network` entry panics.
+    /// `None` if the entries hold no network (see [`Persisted::hold_network`]). More
+    /// than one `Network` entry panics.
     pub fn restored(
         radio: Arc<P>,
         persisted: Vec<Persisted>,
@@ -72,6 +85,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         spawner: R::Spawner,
         mac_sequence_number: Arc<AtomicU8>,
     ) -> Option<Arc<Self>> {
+        if !Persisted::hold_network(&persisted) {
+            return None;
+        }
+
         let mut network = None;
         let mut rest = Vec::with_capacity(persisted.len());
 
@@ -100,7 +117,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let stack = Self::new(
             radio,
-            network?,
+            network.expect("checked above"),
             application,
             tunables,
             spawner,
