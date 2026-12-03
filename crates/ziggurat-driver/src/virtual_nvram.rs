@@ -47,7 +47,17 @@ impl Nvram for VirtualNvram {
     }
 
     async fn load(&mut self) -> Vec<Persisted> {
-        self.staged.take().unwrap_or_default()
+        let staged = self.staged.take().unwrap_or_default();
+        if staged
+            .iter()
+            .any(|persisted| matches!(persisted, Persisted::Network(_)))
+        {
+            return staged;
+        }
+
+        // No stack is built without a network: keep what a client wrote so far
+        self.staged = Some(staged);
+        Vec::new()
     }
 
     async fn erase(&mut self) {
