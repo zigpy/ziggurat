@@ -190,6 +190,7 @@ pub(crate) fn children_state(payload: LoadChildrenPayload) -> Vec<Persisted> {
                 ChildDeviceType::Unknown | ChildDeviceType::EndDevice => NwkDeviceType::EndDevice,
             },
             rx_on_when_idle: entry.flags.rx_on_when_idle,
+            timeout: None,
         })
         .collect()
 }

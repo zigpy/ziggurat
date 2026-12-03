@@ -287,6 +287,7 @@ fn row_value(core: &ZigbeeCore, key: PersistedKey) -> Option<Persisted> {
                 nwk: entry.network_address,
                 device_type: entry.device_type,
                 rx_on_when_idle: entry.rx_on_when_idle,
+                timeout: entry.device_timeout,
             })
         }
         PersistedKey::Address(ieee) => {

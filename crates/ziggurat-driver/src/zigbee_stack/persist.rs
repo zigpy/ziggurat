@@ -12,8 +12,9 @@ use ziggurat_zigbee::zcl::application::Application;
 
 use super::{NetworkParams, PersistHandle, PersistedKey, ShutDown, Tunables, ZigbeeStack};
 
-/// Child entries restored from a backup re-negotiate their real timeout at the
-/// first keepalive; until then they age out after a conservative day.
+/// The keepalive timeout of an end device child restored without one. It re-negotiates
+/// its real timeout at its next keepalive; until then it ages out after a conservative
+/// day.
 const RESTORED_CHILD_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A piece of state that outlives a restart.
@@ -45,6 +46,9 @@ pub enum Persisted {
         nwk: Nwk,
         device_type: NwkDeviceType,
         rx_on_when_idle: bool,
+        /// The keepalive timeout an end device negotiated. `None` if it is not known,
+        /// e.g. for a child a client restored.
+        timeout: Option<Duration>,
     },
     Address {
         ieee: Eui64,
@@ -190,6 +194,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 nwk,
                 device_type,
                 rx_on_when_idle,
+                timeout,
             } => {
                 core.nib.neighbors.restore_child(
                     ChildDescriptor {
@@ -198,7 +203,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         device_type,
                         rx_on_when_idle,
                         device_timeout: (device_type == NwkDeviceType::EndDevice)
-                            .then_some(RESTORED_CHILD_TIMEOUT),
+                            .then(|| timeout.unwrap_or(RESTORED_CHILD_TIMEOUT)),
                         relationship: Relationship::Child,
                     },
                     now,
