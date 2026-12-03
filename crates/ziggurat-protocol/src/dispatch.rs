@@ -28,7 +28,7 @@ use crate::wire::{
     FirmwareInfoPayload, FrameType, Header, HelloPayload, HwAddressPayload, LastResetPayload,
     Notification, NwkUpdateIdPayload, PermitJoinsPayload, ProvisionalKeyPayload, Request,
     RequestCommand, RequestId, ResetPayload, Response, ScanCountPayload, ScanRequestPayload,
-    Status, PROTOCOL_VERSION,
+    Status, TxPowerPayload, PROTOCOL_VERSION,
 };
 
 /// Where a session's requests come from, one frame each.
@@ -410,6 +410,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
                 self.configured()?.set_concentrator(payload.enabled);
                 Ok(Response::Empty)
             }
+            Request::SetTxPower(payload) => self.handle_set_tx_power(payload).await,
             Request::CancelRequest(payload) => {
                 let stack = self.running()?;
                 let result = bridge::cancel_request(&*stack, &mut self.sends.lock(), &payload);
@@ -568,6 +569,18 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
             Ok(()) => Ok(Response::Empty),
             Err(e) => {
                 tracing::warn!("set_channel failed: {e}");
+                Err(Status::RadioError.into())
+            }
+        }
+    }
+
+    async fn handle_set_tx_power(&self, request: TxPowerPayload) -> Result<Response, Error> {
+        let stack = self.configured()?;
+
+        match stack.set_tx_power(request.dbm).await {
+            Ok(()) => Ok(Response::Empty),
+            Err(e) => {
+                tracing::warn!("Failed to set the transmit power: {e}");
                 Err(Status::RadioError.into())
             }
         }
