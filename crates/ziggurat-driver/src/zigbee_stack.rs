@@ -839,6 +839,10 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     notifications: Arc<Notifications>,
     pub raw_frame_rx: AsyncMutex<P::RxStream>,
     pub reset_rx: AsyncMutex<P::ResetStream>,
+    /// Held while a radio setting changes on the radio and in [`MacState`], and while
+    /// recovery programs the radio from [`MacState`]. Recovery then never programs an
+    /// old value over a new one.
+    radio_settings: AsyncMutex<()>,
     /// Whether a network scan is collecting. The receive loop only queues beacons while
     /// this is set, so stray beacons outside a scan are dropped.
     scan_active: AtomicBool,
@@ -1013,6 +1017,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             notifications: Arc::new(Notifications::default()),
             raw_frame_rx: AsyncMutex::new(raw_frame_rx),
             reset_rx: AsyncMutex::new(reset_rx),
+            radio_settings: AsyncMutex::new(()),
             scan_active: AtomicBool::new(false),
             scan_claimed: AtomicBool::new(false),
             scan_beacon_frames: AtomicU32::new(0),
@@ -1378,6 +1383,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Program the radio with our network parameters. A radio reset wipes all of this,
     /// so it must be re-applied after every reset.
     async fn apply_radio_configuration(&self) -> Result<(), RadioError> {
+        let _settings = self.radio_settings.lock().await;
         let (config, table) = {
             let core = self.core();
             let table = core.sends.poll_addresses(core.nib.address_map.map());
@@ -1413,6 +1419,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Set the transmit power in dBm. The radio is given it again whenever it is
     /// programmed.
     pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
+        let _settings = self.radio_settings.lock().await;
         self.radio.set_tx_power(dbm).await?;
         self.core().mac.tx_power = Some(dbm);
         Ok(())
@@ -1594,6 +1601,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// channel migration. Mesh state is untouched; subsequent resets and energy scans
     /// return to the new channel.
     pub async fn set_channel(&self, channel: u8) -> Result<(), RadioError> {
+        let _settings = self.radio_settings.lock().await;
         self.radio.lock().await.set_channel(channel).await?;
         self.core().mac.channel = channel;
         Ok(())
