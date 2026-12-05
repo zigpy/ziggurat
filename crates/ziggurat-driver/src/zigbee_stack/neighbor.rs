@@ -181,6 +181,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.invalidate_routes_via(neighbor_nwk);
         }
 
+        // Sends held for the neighbor, or for a route through it, are resolved again
+        if outcome.outgoing_cost_changed {
+            self.send_timer_wake.notify_one();
+        }
+
         if outcome.link_status_answer_due {
             self.request_early_link_status();
         } else if outcome.link_status_due {
