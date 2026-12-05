@@ -203,6 +203,8 @@ pub struct LinkStatusOutcome {
     pub lost_link: Option<Nwk>,
     /// The sender's previous network address, if the link status came from a new one.
     pub replaced_address: Option<Nwk>,
+    /// The sender's outgoing cost changed, so held sends may now reach it another way.
+    pub outgoing_cost_changed: bool,
     /// Our link status lists the sender from now on and did not before, so the sender
     /// has yet to learn its cost from us.
     pub link_status_due: bool,
@@ -1039,6 +1041,7 @@ impl Neighbors {
         LinkStatusOutcome {
             lost_link: lost_link.then_some(neighbor_entry.network_address),
             replaced_address,
+            outgoing_cost_changed: neighbor_entry.outgoing_cost != previous_outgoing_cost,
             link_status_due: !was_in_link_status && neighbor_entry.is_in_link_status(),
             link_status_answer_due: link_status_cmd.link_statuses.is_empty(),
         }
@@ -1154,6 +1157,7 @@ mod test {
             LinkStatusOutcome {
                 lost_link: None,
                 replaced_address: Some(old),
+                outgoing_cost_changed: false,
                 link_status_due: false,
                 link_status_answer_due: false,
             }
@@ -1224,6 +1228,7 @@ mod test {
             LinkStatusOutcome {
                 lost_link: None,
                 replaced_address: None,
+                outgoing_cost_changed: false,
                 link_status_due: true,
                 link_status_answer_due: true,
             }
@@ -1236,6 +1241,7 @@ mod test {
             LinkStatusOutcome {
                 lost_link: None,
                 replaced_address: None,
+                outgoing_cost_changed: false,
                 link_status_due: false,
                 link_status_answer_due: true,
             }
@@ -1305,6 +1311,7 @@ mod test {
             LinkStatusOutcome {
                 lost_link: Some(router_nwk),
                 replaced_address: None,
+                outgoing_cost_changed: true,
                 link_status_due: false,
                 link_status_answer_due: false,
             }
