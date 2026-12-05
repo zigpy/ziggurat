@@ -3,6 +3,7 @@
 //! 3.6.1.6.1).
 
 use alloc::collections::VecDeque;
+use core::time::Duration;
 
 use ziggurat_ieee_802154::Ieee802154Frame;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
@@ -11,7 +12,7 @@ use ziggurat_zigbee::constants::MAX_DEPTH;
 use ziggurat_zigbee::nwk::commands::Nwk802154AssociationStatus;
 
 use crate::discovery::{ChannelMask, PotentialParent, Scan, ScanPurpose};
-use crate::{APS_SECURITY_TIMEOUT, Action, MAC_RESPONSE_WAIT_TIME, RadioSetup};
+use crate::{APS_SECURITY_TIMEOUT, Action, RadioSetup};
 
 /// nwkMaxRejoinParentAttempts default: how many parents each kind of rejoin tries after
 /// a scan.
@@ -33,6 +34,8 @@ pub struct RejoinConfig {
     /// bdbcfScanDuration: each channel is scanned for
     /// aBaseSuperframeDuration * (2^n + 1).
     pub scan_duration: u8,
+    /// macResponseWaitTime: the wait for a rejoin response
+    pub mac_response_wait_time: Duration,
 }
 
 impl RejoinConfig {
@@ -215,7 +218,7 @@ impl Rejoin {
 
         // Spec 3.6.1.6.1.2. We keep the receiver on, so no poll is needed.
         *awaiting = Awaiting::Response {
-            deadline: now + MAC_RESPONSE_WAIT_TIME,
+            deadline: now + self.config.mac_response_wait_time,
         };
     }
 
@@ -462,6 +465,7 @@ mod tests {
             primary_channels: ChannelMask(1 << 11),
             secondary_channels: ChannelMask(0),
             scan_duration: 3,
+            mac_response_wait_time: crate::BASE_SUPERFRAME_DURATION * 32,
         }
     }
 
