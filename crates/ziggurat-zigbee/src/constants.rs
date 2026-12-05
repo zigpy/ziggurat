@@ -344,6 +344,15 @@ tunables! {
     /// collide every period.
     link_status_jitter: Duration = Duration::from_secs(1),
 
+    /// The time between link status command frames right after the stack starts. Our
+    /// neighbors refuse our route requests until a link status that lists them reaches
+    /// them, and one sent during the join can collide with the join traffic.
+    fast_link_status_period: Duration = Duration::from_millis(3750),
+
+    /// How many link status periods after the stack starts last
+    /// `fast_link_status_period` instead of `link_status_period`.
+    fast_link_status_count: u8 = 3,
+
     /// `nwkcMinRouterBootstrapJitter`: the shortest delay before a gratuitous link
     /// status.
     min_router_bootstrap_jitter: Duration = Duration::from_millis(500),
