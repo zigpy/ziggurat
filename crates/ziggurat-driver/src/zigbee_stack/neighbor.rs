@@ -23,7 +23,7 @@ use super::{
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Keep the router or coordinator we just joined through as our parent. We send to
     /// it directly until link statuses give us a link to it.
-    pub fn add_parent(&self, eui64: Eui64, nwk: Nwk) {
+    pub fn add_parent(&self, eui64: Eui64, nwk: Nwk, lqi: u8) {
         let device_type = if nwk == Nwk(0x0000) {
             NwkDeviceType::Coordinator
         } else {
@@ -35,7 +35,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core()
             .nib
             .neighbors
-            .add_parent(eui64, nwk, device_type, now, activity);
+            .add_parent(eui64, nwk, device_type, lqi, now, activity);
+
+        // Our startup link status was empty, and the parent drops our route requests
+        // until one from us lists it: send one now, not a full period later
+        if let Err(err) = self.send_link_status_broadcast(false) {
+            tracing::warn!("Failed to send a link status listing our parent: {err}");
+        }
     }
 
     pub(super) fn maybe_recompute_lqa(&self, sender_nwk: Nwk, lqi: u8, _rssi: i8) {

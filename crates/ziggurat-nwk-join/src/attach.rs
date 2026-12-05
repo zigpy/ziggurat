@@ -254,6 +254,7 @@ impl Attach {
             network_address: address,
             parent: self.parent.address,
             parent_ieee,
+            parent_lqi: self.parent.lqi,
             depth: (self.parent.depth + 1).min(MAX_DEPTH),
             network_key: descriptor.key,
             network_key_seq_number: descriptor.sequence_number,

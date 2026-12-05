@@ -74,6 +74,8 @@ pub struct Joined {
     pub parent: Nwk,
     /// From the source of the parent's association response.
     pub parent_ieee: Eui64,
+    /// The LQI of the parent's beacon.
+    pub parent_lqi: u8,
     pub depth: u8,
     pub network_key: Key,
     pub network_key_seq_number: u8,

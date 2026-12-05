@@ -617,6 +617,7 @@ impl Neighbors {
         eui64: Eui64,
         network_address: Nwk,
         device_type: NwkDeviceType,
+        lqi: u8,
         now: Instant,
         activity: ActivityParams,
     ) {
@@ -629,6 +630,13 @@ impl Neighbors {
             relationship: Relationship::Parent,
         };
         self.upsert(parent, now, Some(now), activity);
+
+        // A link quality measured while joining, so our link status lists it at once
+        self.table
+            .get_mut(&eui64)
+            .expect("the parent was just added")
+            .lqas
+            .push(lqi);
     }
 
     /// Seed a child entry restored by the client on startup. Unlike a device that
