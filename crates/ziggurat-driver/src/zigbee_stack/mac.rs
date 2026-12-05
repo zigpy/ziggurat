@@ -350,11 +350,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 nwk_frame.nwk_header.frame_control.frame_type,
                 Nsdu::from_slice(nwk_frame.ciphertext).expect("the parser bounds the payload"),
             );
-            self.handle_unsecured_nwk_frame(&NwkFrame {
-                nwk_header: nwk_frame.nwk_header,
-                aux_header: None,
-                payload,
-            });
+            self.handle_unsecured_nwk_frame(
+                &NwkFrame {
+                    nwk_header: nwk_frame.nwk_header,
+                    aux_header: None,
+                    payload,
+                },
+                lqi,
+            );
             return None;
         }
 
@@ -429,8 +432,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         // Spec 4.3.1.2 step 8: the first NWK-secured frame from an unauthenticated
-        // child authenticates it
-        if self.core().nib.neighbors.note_nwk_secured_frame(src_eui64) {
+        // child authenticates it. A router child also gets its outgoing cost from it.
+        let now = self.core_now();
+        if self
+            .core()
+            .nib
+            .neighbors
+            .note_nwk_secured_frame(src_eui64, lqi, now)
+        {
             tracing::debug!("Child {src_eui64:?} sent a NWK-secured frame, now authenticated");
         }
 
