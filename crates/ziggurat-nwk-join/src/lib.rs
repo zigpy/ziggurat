@@ -15,7 +15,7 @@ use core::time::Duration;
 
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 
-pub use discovery::{ChannelMask, Scan};
+pub use discovery::{ChannelMask, Scan, ScanPurpose};
 pub use steering::{Steering, SteeringConfig, SteeringError};
 
 /// 802.15.4 aBaseSuperframeDuration on the 2.4 GHz PHY: 960 symbols of 16 us.
