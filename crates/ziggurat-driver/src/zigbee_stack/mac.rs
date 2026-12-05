@@ -16,6 +16,7 @@ use ziggurat_phy::{ExclusiveRadio, RadioPhy, TxAt, TxFrame, TxResult};
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::constants::GP_PROTOCOL_VERSION;
 use ziggurat_zigbee::gp::{GpNwkFrameControl, GpSecurityLevel, GpdfHeader};
+use ziggurat_zigbee::nwk::commands::NwkCommand;
 use ziggurat_zigbee::nwk::frame::{
     BROADCAST_ALL_ROUTERS_AND_COORDINATOR, EncryptedNwkFrame, Nsdu, NwkFrame, NwkPayload,
     NwkSecurityHeaderKeyId, NwkSecurityLevel,
@@ -41,6 +42,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         command_frame: &Ieee802154CommandFrame,
         acked_frame_pending: bool,
     ) {
+        // Off the network, we answer no MAC command
+        if !self.on_network() {
+            return;
+        }
+
         // Not every radio filters by address. Without this check, a data poll sent to a
         // parent in another PAN looks like a poll from an unknown child of ours.
         let (pan_id, network_address) = {
@@ -410,6 +416,17 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 return None;
             }
         };
+
+        // Off the network, only a rejoin response gets through: nothing is relayed,
+        // answered or delivered
+        if !self.on_network()
+            && !matches!(
+                decrypted_nwk_frame.payload,
+                NwkPayload::Command(NwkCommand::RejoinResponse(_))
+            )
+        {
+            return None;
+        }
 
         // Spec 4.3.1.2 step 8: the first NWK-secured frame from an unauthenticated
         // child authenticates it

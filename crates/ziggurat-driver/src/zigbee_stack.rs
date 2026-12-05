@@ -117,6 +117,9 @@ pub enum EnqueueError {
     RouteDiscoverySuppressed,
     #[error("network not started")]
     NotStarted,
+    /// We rejoin the network, so we are not on it
+    #[error("not on the network")]
+    NotOnNetwork,
 }
 
 /// A radio failure, or the stack shutting down before the work was done.
@@ -126,6 +129,15 @@ pub enum StackError {
     Radio(#[from] RadioError),
     #[error(transparent)]
     ShutDown(#[from] ShutDown),
+}
+
+/// Why our leave was not announced.
+#[derive(Error, Debug, Clone)]
+pub enum LeaveAnnouncementError {
+    #[error(transparent)]
+    Enqueue(#[from] EnqueueError),
+    #[error(transparent)]
+    Delivery(#[from] DeliveryError),
 }
 
 /// A send's terminal verdict, resolved into its watch once the mesh has spoken. `Clone`
@@ -935,7 +947,7 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// Wakes our rejoin when a rejoin response or the network key came
     rejoin_wake: Notify,
     /// Set from the start of our rejoin until it succeeds, including the waits between
-    /// attempts
+    /// attempts. We are not on the network meanwhile.
     rejoining: AtomicBool,
     /// The TSN of the node descriptor request the trust center contact check waits on
     trust_center_contact_tsn: Mutex<Option<u8>>,
