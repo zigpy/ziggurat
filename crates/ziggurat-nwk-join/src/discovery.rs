@@ -35,6 +35,21 @@ impl ChannelMask {
     }
 }
 
+/// What a scan looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPurpose {
+    /// Networks that permit joining, or only the one with this extended PAN ID. The radio
+    /// has no PAN ID and no short address.
+    Join { extended_pan_id: Option<Eui64> },
+    /// Our own network, whether it permits joining or not. The radio keeps our PAN ID and
+    /// short address.
+    Rejoin {
+        extended_pan_id: Eui64,
+        pan_id: PanId,
+        network_address: Nwk,
+    },
+}
+
 /// An active scan: on each channel in turn, send a beacon request and collect the
 /// beacons heard for the scan duration. It ends with the discovery table.
 #[derive(Debug)]
@@ -42,8 +57,7 @@ pub struct Scan {
     channels: VecDeque<u8>,
     /// How long each channel is listened to
     dwell: core::time::Duration,
-    /// Keep only the beacons of this network, when set
-    extended_pan_id: Option<Eui64>,
+    purpose: ScanPurpose,
     dwell_until: Instant,
     table: DiscoveryTable,
 }
@@ -56,14 +70,14 @@ impl Scan {
         now: Instant,
         channels: ChannelMask,
         scan_duration: u8,
-        extended_pan_id: Option<Eui64>,
+        purpose: ScanPurpose,
     ) -> Self {
         tracing::debug!("Scanning channels {:?}", channels.0);
 
         Self {
             channels: channels.channels().collect(),
             dwell: BASE_SUPERFRAME_DURATION * ((1 << scan_duration) + 1),
-            extended_pan_id,
+            purpose,
             dwell_until: now,
             table: DiscoveryTable::default(),
         }
@@ -88,10 +102,18 @@ impl Scan {
             return Some(core::mem::take(&mut self.table));
         };
 
+        let (pan_id, short_address) = match self.purpose {
+            ScanPurpose::Join { .. } => (PanId(0xFFFF), NO_SHORT_ADDRESS),
+            ScanPurpose::Rejoin {
+                pan_id,
+                network_address,
+                ..
+            } => (pan_id, network_address),
+        };
         actions.push_back(Action::Radio(RadioSetup {
             channel,
-            pan_id: PanId(0xFFFF),
-            short_address: NO_SHORT_ADDRESS,
+            pan_id,
+            short_address,
             promiscuous: true,
         }));
         actions.push_back(Action::SendBeaconRequest);
@@ -104,9 +126,7 @@ impl Scan {
         let Ieee802154Frame::Beacon(beacon) = frame else {
             return;
         };
-        if let Some(parent) =
-            PotentialParent::from_beacon(beacon, channel, lqi, self.extended_pan_id)
-        {
+        if let Some(parent) = PotentialParent::from_beacon(beacon, channel, lqi, self.purpose) {
             self.table.insert(parent);
         }
     }
@@ -125,13 +145,12 @@ pub struct PotentialParent {
 }
 
 impl PotentialParent {
-    /// Spec 3.6.1.5.1: keep a beacon only from a device we can join as a router.
-    /// `extended_pan_id` limits the search to one network.
+    /// Spec 3.6.1.5.1: keep a beacon only from a device we can join or rejoin as a router.
     pub fn from_beacon(
         beacon: &Ieee802154BeaconFrame,
         channel: u8,
         lqi: u8,
-        extended_pan_id: Option<Eui64>,
+        purpose: ScanPurpose,
     ) -> Option<Self> {
         let info = ZigbeeBeacon::from_abstract_bytes(&beacon.beacon_payload).ok()?;
 
@@ -142,18 +161,29 @@ impl PotentialParent {
             return None;
         }
 
-        // BDB 9.1 asks for networks that permit joining
-        if !beacon.superframe_specification.association_permit {
-            return None;
-        }
-
-        // The spec filters on end device capacity, for end devices. We join as a router.
+        // The spec filters on end device capacity, for end devices. We join and rejoin as a router.
         if !info.router_capacity {
             return None;
         }
 
-        if extended_pan_id.is_some_and(|wanted| wanted != info.extended_pan_id) {
-            return None;
+        match purpose {
+            ScanPurpose::Join { extended_pan_id } => {
+                // BDB 9.1 asks for networks that permit joining
+                if !beacon.superframe_specification.association_permit {
+                    return None;
+                }
+                if extended_pan_id.is_some_and(|wanted| wanted != info.extended_pan_id) {
+                    return None;
+                }
+            }
+            // Spec 3.6.1.6.1: a device may rejoin a parent that does not permit joining
+            ScanPurpose::Rejoin {
+                extended_pan_id, ..
+            } => {
+                if extended_pan_id != info.extended_pan_id {
+                    return None;
+                }
+            }
         }
 
         let Some(Ieee802154Address::Nwk(address)) = beacon.header.src_address else {

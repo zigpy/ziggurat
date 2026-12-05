@@ -8,7 +8,7 @@ use ziggurat_ieee_802154::types::{Eui64, Key};
 use ziggurat_zigbee::Instant;
 
 use crate::attach::{Attach, AttachError};
-use crate::discovery::{ChannelMask, DiscoveryTable, PotentialParent, Scan};
+use crate::discovery::{ChannelMask, DiscoveryTable, PotentialParent, Scan, ScanPurpose};
 use crate::{Action, Joined};
 
 /// How many parents of one network are tried before moving to the next network.
@@ -147,7 +147,9 @@ impl Steering {
             now,
             channels,
             self.config.scan_duration,
-            self.config.extended_pan_id,
+            ScanPurpose::Join {
+                extended_pan_id: self.config.extended_pan_id,
+            },
         ));
         self.handle_timeout(now);
     }
