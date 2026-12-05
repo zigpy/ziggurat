@@ -399,6 +399,8 @@ pub struct Nib {
     pub neighbors: Neighbors,
     /// When the next link status broadcast is due
     pub link_status_debouncer: Debouncer,
+    /// How many more link status periods last `fast_link_status_period`
+    pub fast_link_statuses: u8,
     /// When the next many-to-one route request is due
     pub mtorr_debouncer: Debouncer,
     /// NWK routing state and decision logic (route/discovery/record tables)
@@ -631,6 +633,7 @@ impl State {
                     tx_total: 0,
                     neighbors: Neighbors::default(),
                     link_status_debouncer: Debouncer::default(),
+                    fast_link_statuses: 0,
                     mtorr_debouncer: Debouncer::default(),
                     routing: Routing::default(),
                     broadcasts: Broadcasts::default(),
@@ -1475,6 +1478,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         // The period starts here, not in the task, so an early link status requested
         // before the task first runs is kept
+        self.core().nib.fast_link_statuses = self.tunables.fast_link_status_count();
         self.restart_link_status_period();
         self.spawn_tracked(|arc_self| async move {
             arc_self.periodic_link_status_broadcast_task().await;

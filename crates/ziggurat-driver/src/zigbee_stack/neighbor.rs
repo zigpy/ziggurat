@@ -293,9 +293,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .tunables
             .link_status_jitter()
             .mul_f32(crate::rng::random_f32::<R>());
-        let period = self.tunables.link_status_period().saturating_sub(jitter);
 
-        self.core().nib.link_status_debouncer.fired(now, period);
+        let mut core = self.core();
+
+        let period = if core.nib.fast_link_statuses > 0 {
+            core.nib.fast_link_statuses -= 1;
+            self.tunables.fast_link_status_period()
+        } else {
+            self.tunables.link_status_period()
+        };
+
+        core.nib
+            .link_status_debouncer
+            .fired(now, period.saturating_sub(jitter));
     }
 
     /// The network start sent the first link status and started the period.
