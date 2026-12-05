@@ -1,6 +1,5 @@
 use crate::runtime::Runtime;
 use alloc::vec::Vec;
-use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 
@@ -52,8 +51,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Send the next link status soon: a router it will newly list waits for it to
-    /// learn its cost. Both callers go through here, so clearing
+    /// Send a link status soon: a router it will newly list waits for it to learn its
+    /// cost. Both callers go through here, so clearing
     /// `hack_early_link_status_for_unknown_routers` turns every such request off.
     fn request_link_status_for_new_router(&self) {
         if !self.tunables.hack_early_link_status_for_unknown_routers() {
@@ -68,7 +67,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Send the next link status after the delay of a gratuitous one (spec 3.6.4.4.2).
+    /// Spec 3.6.4.4.2: send a gratuitous link status after a random bootstrap delay.
     fn request_early_link_status(&self) {
         let min_jitter = self.tunables.min_router_bootstrap_jitter();
         let max_jitter = self.tunables.max_router_bootstrap_jitter();
@@ -79,14 +78,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let at = self.core_now() + jitter;
 
-        if self
-            .core()
+        // Requests close together share one link status, sent at the earliest time
+        let mut core = self.core();
+        if core
             .nib
-            .link_status_debouncer
-            .request(at, Duration::ZERO)
+            .gratuitous_link_status_at
+            .is_some_and(|due| due <= at)
         {
-            self.link_status_wake.notify_one();
+            return;
         }
+        core.nib.gratuitous_link_status_at = Some(at);
+        drop(core);
+
+        self.gratuitous_link_status_wake.notify_one();
     }
 
     pub(super) fn end_device_child_eui64(&self, nwk: Nwk) -> Option<Eui64> {
@@ -311,13 +315,42 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// The network start sent the first link status and started the period.
     pub async fn periodic_link_status_broadcast_task(&self) {
         loop {
-            self.wait_for_debouncer(|nib| &nib.link_status_debouncer, &self.link_status_wake)
-                .await;
+            let next = self.core().nib.link_status_debouncer.next();
+            self.sleep_until_core(next).await;
 
             self.restart_link_status_period();
 
             // The link status broadcast has a radius of 1 so delivery does not wait for
             // a relay quorum.
+            if let Ok(link_status) = self.send_link_status_broadcast(false) {
+                let _ = link_status.delivered().await;
+            }
+        }
+    }
+
+    /// Send each gratuitous link status when it is due.
+    pub async fn gratuitous_link_status_task(&self) {
+        // The periodic link statuses keep their own schedule. If each gratuitous one
+        // restarted the period, every router that answers the same empty link status
+        // would send in step from then on, and their link statuses would collide.
+        loop {
+            let due = self.core().nib.gratuitous_link_status_at;
+            let requested = core::pin::pin!(self.gratuitous_link_status_wake.notified());
+
+            let Some(at) = due else {
+                requested.await;
+                continue;
+            };
+
+            let elapsed = core::pin::pin!(self.sleep_until_core(at));
+            if let futures::future::Either::Right(((), _)) =
+                futures::future::select(elapsed, requested).await
+            {
+                continue;
+            }
+
+            self.core().nib.gratuitous_link_status_at = None;
+
             if let Ok(link_status) = self.send_link_status_broadcast(false) {
                 let _ = link_status.delivered().await;
             }
