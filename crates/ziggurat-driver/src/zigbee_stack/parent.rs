@@ -20,6 +20,7 @@ use ziggurat_zigbee::nwk::commands::{
     NwkRejoinCapabilityInformationDeviceType, NwkRejoinRequestCommand, NwkRejoinResponseCommand,
 };
 
+use super::authorization::Authorization;
 use super::{
     Confirm, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy,
     Unicast, ZigbeeCore, ZigbeeNotification, ZigbeeStack, neighbors,
@@ -101,6 +102,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 // NWK-secured frame (4.3.1.2 step 8)
                 relationship: neighbors::Relationship::UnauthenticatedChild,
             },
+            None,
             self.core_now(),
             self.activity_params(),
         );
@@ -140,18 +142,23 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         }
 
-        let actions = self.report_child_join(
-            short_address,
-            eui64,
-            ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
-        );
-        match actions {
-            Some(actions) => self.carry_out_child_join(actions).await,
-            None => self.deliver_key_and_announce(short_address, eui64).await,
+        // Spec 4.6.3.2.1: the trust center sends the key
+        let status = ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin;
+        match self.authorization() {
+            Authorization::Local => {
+                let actions = self.report_child_join(short_address, eui64, status);
+                self.carry_out_child_join(actions).await;
+            }
+            Authorization::Remote(trust_center) => {
+                self.send_update_device(trust_center, short_address, eui64, status);
+            }
+            Authorization::Distributed => {
+                self.deliver_key_and_announce(short_address, eui64).await;
+            }
         }
     }
 
-    /// Without a trust center: deliver the network key under the device's stored link
+    /// On a distributed network: deliver the network key under the device's stored link
     /// key, otherwise the well-known one, and announce the join once the transport lands.
     async fn deliver_key_and_announce(&self, nwk: Nwk, eui64: Eui64) {
         let link_key = {
@@ -176,7 +183,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Emit the `DeviceJoined` notification for a device whose key material is in place.
-    fn announce_join(&self, nwk: Nwk, eui64: Eui64) {
+    pub(super) fn announce_join(&self, nwk: Nwk, eui64: Eui64) {
         let (device_type, rx_on_when_idle) = self.device_join_capability(eui64);
         let parent = self.core().nib.network_address;
 
@@ -275,12 +282,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
     }
 
-    /// Process the rare NWK frames that arrive without encryption. The only one we
-    /// accept is a trust center rejoin request from a device that lost the network key.
-    pub(super) fn handle_unsecured_nwk_frame(&self, nwk_frame: &NwkFrame) {
+    /// Process the rare NWK frames that arrive without encryption: a trust center rejoin
+    /// request from a device that lost the network key, and during our own trust center
+    /// rejoin, the rejoin response and the network key.
+    pub(super) fn handle_unsecured_nwk_frame(&self, nwk_frame: &NwkFrame, lqi: u8) {
+        let rejoining = self.core().rejoin.is_some();
         match &nwk_frame.payload {
-            NwkPayload::Command(NwkCommand::RejoinRequest(cmd)) => {
-                self.handle_rejoin_request(nwk_frame, cmd.clone(), false);
+            // Off the network, we are no parent
+            NwkPayload::Command(NwkCommand::RejoinRequest(cmd)) if self.on_network() => {
+                self.handle_rejoin_request(nwk_frame, cmd.clone(), false, lqi);
+            }
+            NwkPayload::Command(NwkCommand::RejoinResponse(cmd)) => {
+                self.handle_rejoin_response(nwk_frame, cmd, false);
+            }
+            NwkPayload::Opaque(aps_payload) if rejoining => {
+                self.handle_rejoin_network_key(aps_payload);
             }
             NwkPayload::Command(other) => {
                 tracing::debug!("Ignoring unencrypted NWK command: {:?}", other.command_id());
@@ -307,6 +323,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         nwk_frame: &NwkFrame,
         rejoin_request: NwkRejoinRequestCommand,
         secured: bool,
+        lqi: u8,
     ) {
         tracing::info!("Rejoin request (secured: {secured}): {rejoin_request:#?}");
 
@@ -319,8 +336,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // with the well-known key unless the device holds a unique link key. Reject
         // when it has neither, so the network key is never exposed to anyone who
         // knows the well-known key. Nobody authenticated this frame, so it is rejected
-        // before it changes any state.
-        if !secured && !self.may_rejoin_unsecured(source_ieee) {
+        // before it changes any state. A remote trust center holds the link keys and
+        // decides for itself.
+        let authorization = self.authorization();
+        if !secured
+            && !matches!(authorization, Authorization::Remote(_))
+            && !self.may_rejoin_unsecured(source_ieee)
+        {
             tracing::warn!(
                 "Rejecting unsecured rejoin from {source_ieee:?} without a unique link key"
             );
@@ -408,6 +430,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     neighbors::Relationship::UnauthenticatedChild
                 },
             },
+            Some(lqi),
             self.core_now(),
             self.activity_params(),
         );
@@ -429,31 +452,43 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         } else {
             ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin
         };
-        let actions = self.report_child_join(assigned_nwk, source_ieee, status);
-
-        if secured {
-            match actions {
-                Some(actions) => self.run_trust_center_actions(actions),
-                None => self.announce_join(assigned_nwk, source_ieee),
-            }
-        } else {
-            // A trust center rejoin means the device no longer has the network key. The
-            // join is announced only once the key transport lands
-            let stack = self
-                .self_weak
-                .upgrade()
-                .expect("Unable to upgrade self reference");
-
-            self.push_tasklet(async move {
-                match actions {
-                    Some(actions) => stack.carry_out_child_join(actions).await,
-                    None => {
-                        stack
-                            .deliver_key_and_announce(assigned_nwk, source_ieee)
-                            .await
-                    }
+        match authorization {
+            Authorization::Local => {
+                let actions = self.report_child_join(assigned_nwk, source_ieee, status);
+                if secured {
+                    self.run_trust_center_actions(actions);
+                } else {
+                    // A trust center rejoin means the device no longer has the network
+                    // key. The join is announced only once the key transport lands
+                    let stack = self
+                        .self_weak
+                        .upgrade()
+                        .expect("Unable to upgrade self reference");
+                    self.push_tasklet(async move {
+                        stack.carry_out_child_join(actions).await;
+                    });
                 }
-            });
+            }
+            // A remote trust center tunnels the key to us, and the join is announced once
+            // it is relayed
+            Authorization::Remote(trust_center) => {
+                self.send_update_device(trust_center, assigned_nwk, source_ieee, status);
+                if secured {
+                    self.announce_join(assigned_nwk, source_ieee);
+                }
+            }
+            Authorization::Distributed if secured => self.announce_join(assigned_nwk, source_ieee),
+            Authorization::Distributed => {
+                let stack = self
+                    .self_weak
+                    .upgrade()
+                    .expect("Unable to upgrade self reference");
+                self.push_tasklet(async move {
+                    stack
+                        .deliver_key_and_announce(assigned_nwk, source_ieee)
+                        .await;
+                });
+            }
         }
     }
 

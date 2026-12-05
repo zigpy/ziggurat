@@ -5,6 +5,7 @@ use core::time::Duration;
 use crate::Instant;
 
 /// A periodic deadline that a request can move earlier. A burst of requests fires once.
+/// Requests before the first `fired` change nothing.
 #[derive(Debug, Default)]
 pub struct Debouncer {
     next: Instant,

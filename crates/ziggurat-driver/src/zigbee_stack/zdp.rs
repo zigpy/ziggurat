@@ -12,12 +12,14 @@ use ziggurat_zigbee::nwk::frame::{
 
 use ziggurat_zigbee::zdp::nwk_update::{self, NwkUpdate};
 use ziggurat_zigbee::zdp::{
-    DeviceAnnce, MgmtBindReq, MgmtBindRsp, MgmtLqiReq, MgmtLqiRsp, MgmtNwkUpdateReq, MgmtRtgReq,
-    MgmtRtgRsp, NeighborDescriptor, ParentAnnce, ParentAnnceRsp, RoutingDescriptor, ZDP_PROFILE_ID,
+    DeviceAnnce, MgmtBindReq, MgmtBindRsp, MgmtLeaveReq, MgmtLeaveRsp, MgmtLqiReq, MgmtLqiRsp,
+    MgmtNwkUpdateReq, MgmtPermitJoiningReq, MgmtPermitJoiningRsp, MgmtRtgReq, MgmtRtgRsp,
+    NeighborDescriptor, ParentAnnce, ParentAnnceRsp, RoutingDescriptor, ZDP_PROFILE_ID,
     ZdpAffinity, ZdpClusterId, ZdpCommand, ZdpDeviceType, ZdpPermitJoining, ZdpRouteStatus,
     ZdpRxOnWhenIdle, ZdpStatus, mgmt_table_page,
 };
 
+use super::key_exchange::TRUST_CENTER_NWK;
 use super::{
     ApsAck, EnqueueError, MAX_DEPTH, NwkDeviceType, Persisted, RouteDirective, SendHandle,
     TxPriority, ZigbeeCore, ZigbeeStack, neighbors, routing,
@@ -51,6 +53,30 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let source = nwk_frame.nwk_header.source;
         let broadcast = is_broadcast(nwk_frame.nwk_header.destination);
         let cluster_id = ZdpClusterId::try_from(aps_frame.cluster_id);
+
+        // The link key exchange and the trust center contact check read the trust
+        // center's node descriptor. The client observes the response all the same.
+        if cluster_id == Ok(ZdpClusterId::NodeDescRsp) && source == TRUST_CENTER_NWK {
+            self.handle_trust_center_node_desc_rsp(&aps_frame.asdu);
+            self.handle_trust_center_contact_rsp(&aps_frame.asdu);
+        }
+
+        // Without a trust center, we open and close our own join window on request. The
+        // trust center's join window is its policy, which the client sets.
+        if cluster_id == Ok(ZdpClusterId::MgmtPermitJoiningReq)
+            && !self.is_trust_center(&self.core())
+        {
+            self.handle_mgmt_permit_joining_req(aps_frame, source, broadcast, aps_security);
+        }
+
+        // Spec 3.6.1.11.3.1: only a router accepts a leave request, and only a unicast
+        // one. The coordinator leaves the request to the client.
+        if cluster_id == Ok(ZdpClusterId::MgmtLeaveReq)
+            && self.core().nib.device_type != NwkDeviceType::Coordinator
+            && !broadcast
+        {
+            self.handle_mgmt_leave_req(aps_frame, source, aps_security);
+        }
 
         if passthrough_zcl_zdo {
             match cluster_id {
@@ -88,6 +114,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     | ZdpClusterId::MgmtLqiRsp
                     | ZdpClusterId::MgmtRtgRsp
                     | ZdpClusterId::MgmtBindRsp
+                    | ZdpClusterId::MgmtPermitJoiningReq
+                    | ZdpClusterId::MgmtPermitJoiningRsp
+                    | ZdpClusterId::MgmtLeaveReq
+                    | ZdpClusterId::MgmtLeaveRsp
                     | ZdpClusterId::MgmtNwkUpdateNotify,
                 ) => {}
                 Ok(ZdpClusterId::NwkAddrReq) => {
@@ -463,14 +493,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     },
                     permit_joining: ZdpPermitJoining::Unknown,
                     // Spec Table 2-102: the neighbor's tree depth. We know only the
-                    // coordinator's, the root's, and our children's, one below ours.
-                    // Other neighbors are reported as if they were our children. A
-                    // coordinator first heard in a link status is stored as a router,
-                    // but its address is always 0x0000
+                    // coordinator's, the root's, our parent's, one above ours, and our
+                    // children's, one below ours. Other neighbors are reported as if
+                    // they were our children. A coordinator first heard in a link status
+                    // is stored as a router, but its address is always 0x0000
                     depth: if entry.device_type == NwkDeviceType::Coordinator
                         || entry.network_address == Nwk(0x0000)
                     {
                         0
+                    } else if entry.relationship == neighbors::Relationship::Parent {
+                        core.nib.depth - 1
                     } else {
                         (core.nib.depth + 1).min(MAX_DEPTH)
                     },
@@ -663,7 +695,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Unicast a ZDP command between endpoints 0. `aps_security` secures it with the
     /// link key shared with that device. Unacknowledged: a lost response is covered by
     /// the requester's own retries.
-    fn send_zdp_unicast<T: ZdpCommand>(
+    pub(super) fn send_zdp_unicast<T: ZdpCommand>(
         &self,
         destination: Nwk,
         tsn: u8,
@@ -715,6 +747,90 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             asdu.to_vec(),
             TxPriority::UserNormal,
         )
+    }
+
+    /// Spec 2.4.3.3.7.2: permit joining for the requested time. Only a unicast request
+    /// is answered.
+    fn handle_mgmt_permit_joining_req(
+        &self,
+        aps_frame: &ApsDataFrame,
+        source: Nwk,
+        broadcast: bool,
+        aps_security: Option<Eui64>,
+    ) {
+        let (tsn, request) = match MgmtPermitJoiningReq::deserialize(&aps_frame.asdu) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!("Malformed permit joining request from {source:?}: {err}");
+                return;
+            }
+        };
+
+        // 0xFF meant "forever" before R21, and now means 0xFE
+        let duration = request.permit_duration.min(0xFE);
+        self.permit_joins(u64::from(duration), true);
+
+        if broadcast {
+            return;
+        }
+        let response = MgmtPermitJoiningRsp {
+            status: ZdpStatus::Success,
+        };
+        if let Err(err) = self.send_zdp_unicast(source, tsn, response, aps_security) {
+            tracing::warn!("Failed to answer the permit joining request from {source:?}: {err}");
+        }
+    }
+
+    /// Spec 2.4.3.3.5.2: leave the network if asked to, after answering. Removing a
+    /// child is not supported.
+    fn handle_mgmt_leave_req(
+        &self,
+        aps_frame: &ApsDataFrame,
+        source: Nwk,
+        aps_security: Option<Eui64>,
+    ) {
+        let (tsn, request) = match MgmtLeaveReq::deserialize(&aps_frame.asdu) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!("Malformed leave request from {source:?}: {err}");
+                return;
+            }
+        };
+
+        let for_us = request.device_address == self.state.ieee_address
+            || request.device_address == Eui64([0; 8]);
+        let status = if for_us {
+            ZdpStatus::Success
+        } else {
+            ZdpStatus::NotSupported
+        };
+
+        let reply = match self.send_zdp_unicast(source, tsn, MgmtLeaveRsp { status }, aps_security)
+        {
+            Ok(reply) => Some(reply),
+            Err(err) => {
+                tracing::warn!("Failed to answer the leave request from {source:?}: {err}");
+                None
+            }
+        };
+
+        if for_us {
+            tracing::info!("Asked to leave by {source:?}: {request:?}");
+            self.leave_on_request(request.rejoin, request.remove_children, reply);
+        }
+    }
+
+    /// BDB 9.7 steps 2 and 4: ask every router to permit joining for `duration`
+    /// seconds, and permit it here.
+    pub fn open_network(&self, duration: u8) -> Result<SendHandle, EnqueueError> {
+        let request = MgmtPermitJoiningReq {
+            permit_duration: duration,
+            tc_significance: 1,
+        };
+        let tsn = self.next_aps_counter();
+        let sent = self.send_zdp_broadcast(BROADCAST_ALL_ROUTERS_AND_COORDINATOR, tsn, request);
+        self.permit_joins(u64::from(duration), true);
+        sent
     }
 
     /// Spec 2.4.3.1.11: broadcast our address pair so other devices learn it.

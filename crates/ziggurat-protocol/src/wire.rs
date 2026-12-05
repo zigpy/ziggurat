@@ -112,6 +112,8 @@ pub enum RequestCommand {
     SetNetworkManager = 0x50,
     SetChannelMask = 0x51,
     LoadChildren = 0x52,
+    // Joining a network as a router.
+    Steer = 0x53,
     SetTrustCenterAddress = 0x54,
 }
 
@@ -149,6 +151,10 @@ pub enum NotificationCommand {
     NetworkManagerChanged = 0x37,
     ChannelMaskChanged = 0x38,
     ChildTimeout = 0x39,
+    NwkAddressChanged = 0x3A,
+    PanIdChanged = 0x3B,
+    NetworkKeyChanged = 0x3C,
+    DepthChanged = 0x3D,
 }
 
 impl From<NotificationCommand> for u8 {
@@ -197,22 +203,28 @@ pub enum Status {
     /// No route to the destination exists, and the request's route control forbade
     /// discovering one.
     NoRoute = 0x24,
+    /// The node rejoins its network, so it is not on it.
+    NotOnNetwork = 0x25,
     // Execution.
     RadioError = 0x30,
     NetworkStartFailed = 0x31,
     ScanFailed = 0x32,
+    /// Steering joined no network, or the joined network's trust center link key
+    /// exchange failed and the network was left again.
+    JoinFailed = 0x33,
     // Device-side failures.
     /// The device built a reply exceeding [`MAX_FRAME`].
     ResponseTooLarge = 0x40,
 }
 
-/// Role a `configure` sets the coordinator up as.
+/// The node's logical device type.
 #[abstract_bits(bits = 8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromPrimitive)]
 #[repr(u8)]
 pub enum NodeRole {
     Coordinator = 0,
     Router = 1,
+    EndDevice = 2,
 }
 
 /// The trust-center-link-key derivation scheme carried over from a prior stack.
@@ -453,12 +465,25 @@ pub struct LoadSourceRoutesPayload {
     pub entries: Vec<SourceRouteEntry>,
 }
 
+/// The running network: everything a client writes back with the `Set*` requests to
+/// restore it, with `key_count` and `started`.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct NetworkInfoPayload {
     pub state: NetworkState,
     pub key_count: u16,
     pub started: bool,
+    pub reserved: u7,
+    pub device_type: NodeRole,
+    /// A router's tree depth; the coordinator's is 0
+    pub depth: u8,
+    /// `apsTrustCenterAddress`
+    pub trust_center_address: Eui64,
+    /// `nwkManagerAddr`
+    pub network_manager: Nwk,
+    /// `apsChannelMaskList`
+    pub channel_mask: u32,
+    pub concentrator: bool,
     pub reserved: u7,
 }
 
@@ -758,13 +783,17 @@ pub struct RolePayload {
     pub role: NodeRole,
 }
 
-/// A router's tree depth, at most 15. The coordinator's is always 0.
+/// A router's tree depth, at most 15. The coordinator's is always 0. In a request it
+/// is stored for the next start; in a notification it is sent before the stack changes
+/// it.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct DepthPayload {
     pub depth: u8,
 }
 
+/// In a request it is stored for the next start; in a notification it is sent before
+/// the stack changes it.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct PanIdPayload {
@@ -777,7 +806,8 @@ pub struct ExtendedPanIdPayload {
     pub extended_pan_id: Eui64,
 }
 
-/// The node's own NWK address.
+/// The node's own NWK address. In a request it is stored for the next start; in a
+/// notification it is sent before the stack changes it.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct NwkAddressPayload {
@@ -791,6 +821,8 @@ pub struct IeeeAddressPayload {
     pub ieee_address: Eui64,
 }
 
+/// In a request it is stored for the next start; in a notification it is sent before
+/// the stack changes it.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct NetworkKeyPayload {
@@ -819,6 +851,27 @@ pub struct TclkSeedPayload {
 #[derive(Debug, Clone)]
 pub struct TrustCenterAddressPayload {
     pub ieee_address: Eui64,
+}
+
+/// Off-network steering (BDB 9.8): scan, join a network as a router, and start it.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct SteerPayload {
+    pub ieee_address: Eui64,
+    /// The trust center link key to join with: the well-known key, or one derived from
+    /// an install code
+    pub tc_link_key: Key,
+    /// Join only the network with `extended_pan_id`
+    pub has_extended_pan_id: bool,
+    pub reserved: u7,
+    pub extended_pan_id: Eui64,
+    /// `bdbcfPrimaryChannelList`, one bit per channel
+    pub primary_channels: u32,
+    /// `bdbcfSecondaryChannelList`, scanned when no network on the primary channels
+    /// could be joined
+    pub secondary_channels: u32,
+    /// `bdbcfScanDuration`: each channel is scanned for 15.36 ms * (2^n + 1)
+    pub scan_duration: u8,
 }
 
 /// Set the radio's transmit power in dBm. A running network takes it at once; otherwise
@@ -1139,6 +1192,7 @@ pub enum Request {
     SetNetworkManager(NetworkManagerPayload),
     SetChannelMask(ChannelMaskPayload),
     SetTrustCenterAddress(TrustCenterAddressPayload),
+    Steer(SteerPayload),
 }
 
 impl Request {
@@ -1199,6 +1253,7 @@ impl Request {
             RequestCommand::SetNetworkManager => Self::SetNetworkManager(require(payload)?),
             RequestCommand::SetChannelMask => Self::SetChannelMask(require(payload)?),
             RequestCommand::SetTrustCenterAddress => Self::SetTrustCenterAddress(require(payload)?),
+            RequestCommand::Steer => Self::Steer(require(payload)?),
         })
     }
 }
@@ -1336,6 +1391,10 @@ pub enum Notification {
     NetworkManagerChanged(NetworkManagerPayload),
     ChannelMaskChanged(ChannelMaskPayload),
     ChildTimeout(ChildTimeoutPayload),
+    NwkAddressChanged(NwkAddressPayload),
+    PanIdChanged(PanIdPayload),
+    NetworkKeyChanged(NetworkKeyPayload),
+    DepthChanged(DepthPayload),
 }
 
 impl Notification {
@@ -1362,6 +1421,10 @@ impl Notification {
             Self::NetworkManagerChanged(_) => (NotificationCommand::NetworkManagerChanged, 0),
             Self::ChannelMaskChanged(_) => (NotificationCommand::ChannelMaskChanged, 0),
             Self::ChildTimeout(_) => (NotificationCommand::ChildTimeout, 0),
+            Self::NwkAddressChanged(_) => (NotificationCommand::NwkAddressChanged, 0),
+            Self::PanIdChanged(_) => (NotificationCommand::PanIdChanged, 0),
+            Self::NetworkKeyChanged(_) => (NotificationCommand::NetworkKeyChanged, 0),
+            Self::DepthChanged(_) => (NotificationCommand::DepthChanged, 0),
         };
         let mut bytes = envelope(FrameType::Notification, command.into(), request_id);
         let fits = match self {
@@ -1384,6 +1447,10 @@ impl Notification {
             Self::NetworkManagerChanged(payload) => append(&mut bytes, payload),
             Self::ChannelMaskChanged(payload) => append(&mut bytes, payload),
             Self::ChildTimeout(payload) => append(&mut bytes, payload),
+            Self::NwkAddressChanged(payload) => append(&mut bytes, payload),
+            Self::PanIdChanged(payload) => append(&mut bytes, payload),
+            Self::NetworkKeyChanged(payload) => append(&mut bytes, payload),
+            Self::DepthChanged(payload) => append(&mut bytes, payload),
         };
         fits.then_some(bytes)
     }

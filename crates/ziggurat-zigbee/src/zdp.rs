@@ -46,6 +46,8 @@ pub enum ZdpClusterId {
     MgmtLqiReq = 0x0031,
     MgmtRtgReq = 0x0032,
     MgmtBindReq = 0x0033,
+    MgmtLeaveReq = 0x0034,
+    MgmtPermitJoiningReq = 0x0036,
     MgmtNwkUpdateReq = 0x0038,
     NwkAddrRsp = 0x8000,
     IeeeAddrRsp = 0x8001,
@@ -58,6 +60,8 @@ pub enum ZdpClusterId {
     MgmtLqiRsp = 0x8031,
     MgmtRtgRsp = 0x8032,
     MgmtBindRsp = 0x8033,
+    MgmtLeaveRsp = 0x8034,
+    MgmtPermitJoiningRsp = 0x8036,
     MgmtNwkUpdateNotify = 0x8038,
 }
 
@@ -686,6 +690,57 @@ pub struct MgmtBindRsp {
 
 impl ZdpCommand for MgmtBindRsp {
     const CLUSTER_ID: ZdpClusterId = ZdpClusterId::MgmtBindRsp;
+}
+
+/// Zigbee spec 2.4.3.3.5: ask `device_address` to leave the network. An all-zero
+/// address means the receiver itself.
+#[abstract_bits]
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MgmtLeaveReq {
+    pub device_address: Eui64,
+    reserved: u6,
+    pub remove_children: bool,
+    pub rejoin: bool,
+}
+
+impl ZdpCommand for MgmtLeaveReq {
+    const CLUSTER_ID: ZdpClusterId = ZdpClusterId::MgmtLeaveReq;
+}
+
+/// Zigbee spec 2.4.4.3.5: the answer to a Mgmt_Leave_req, sent before leaving.
+#[abstract_bits]
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MgmtLeaveRsp {
+    pub status: ZdpStatus,
+}
+
+impl ZdpCommand for MgmtLeaveRsp {
+    const CLUSTER_ID: ZdpClusterId = ZdpClusterId::MgmtLeaveRsp;
+}
+
+/// Zigbee spec 2.4.3.3.7: permit joining for `permit_duration` seconds, or stop with 0.
+/// An R23 sender appends TLVs, which are ignored.
+#[abstract_bits]
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MgmtPermitJoiningReq {
+    pub permit_duration: u8,
+    /// Always 1 since R21: every request asks to change the trust center policy too
+    pub tc_significance: u8,
+}
+
+impl ZdpCommand for MgmtPermitJoiningReq {
+    const CLUSTER_ID: ZdpClusterId = ZdpClusterId::MgmtPermitJoiningReq;
+}
+
+/// Zigbee spec 2.4.4.3.7: the answer to a unicast Mgmt_Permit_Joining_req.
+#[abstract_bits]
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MgmtPermitJoiningRsp {
+    pub status: ZdpStatus,
+}
+
+impl ZdpCommand for MgmtPermitJoiningRsp {
+    const CLUSTER_ID: ZdpClusterId = ZdpClusterId::MgmtPermitJoiningRsp;
 }
 
 /// Zigbee spec 2.4.3.3.9: ask for an energy scan, a channel change, or a new channel

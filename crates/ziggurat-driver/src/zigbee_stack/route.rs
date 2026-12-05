@@ -17,8 +17,8 @@ use super::routing::RouteReplyDisposition;
 use super::{Persisted, PersistedKey, TrafficClass};
 
 use super::{
-    AddrConflictSource, Broadcast, Confirm, Frame, NwkSecurityMode, SendHandle, SendMode, TxPolicy,
-    TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
+    AddrConflictSource, Broadcast, Confirm, EnqueueError, Frame, NwkSecurityMode, SendHandle,
+    SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -301,7 +301,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// router records a path toward the concentrator. Devices can then reach us without
     /// per-device route discoveries, and respond with route record commands that we
     /// store for future source routing.
-    pub fn send_many_to_one_route_request(&self) -> SendHandle {
+    pub fn send_many_to_one_route_request(&self) -> Result<SendHandle, EnqueueError> {
         let mut core = self.core();
         let network_address = core.nib.network_address;
         let route_request_identifier = core.nib.routing.begin_many_to_one_advertisement(
@@ -338,6 +338,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
     }
 
+    /// Wait until link status exchanges establish a link to a router neighbor, for at
+    /// most two link status periods in case the network is silent.
+    pub(super) async fn wait_for_router_link(&self) {
+        let deadline = self.core_now() + 2 * self.tunables.link_status_period();
+
+        while !self.core().nib.neighbors.any_live_router_link()
+            && self
+                .timeout_at_core(deadline, self.link_status_received.notified())
+                .await
+                .is_ok()
+        {}
+    }
+
     /// Advertise many-to-one routes while we are a concentrator, idling otherwise.
     pub async fn periodic_many_to_one_route_request_task(&self) {
         loop {
@@ -345,24 +358,17 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 self.concentrator_changed.notified().await;
             }
 
-            // Receivers drop route requests from senders with a zero outgoing cost, so
-            // the first advertisement waits until link status exchanges establish a
-            // neighbor link, bounded by a fixed ceiling in case the network is silent
-            let startup_deadline = self.core_now() + 2 * self.tunables.link_status_period();
-
-            while !self.core().nib.neighbors.any_live_router_link()
-                && self
-                    .timeout_at_core(startup_deadline, self.link_status_received.notified())
-                    .await
-                    .is_ok()
-            {}
+            // Receivers drop route requests from senders with a zero outgoing cost
+            self.wait_for_router_link().await;
 
             while self.is_concentrator() {
                 let now = self.core_now();
                 let max_interval = self.tunables.mtorr_max_interval();
                 self.core().nib.mtorr_debouncer.fired(now, max_interval);
 
-                let _ = self.send_many_to_one_route_request().delivered().await;
+                if let Ok(request) = self.send_many_to_one_route_request() {
+                    let _ = request.delivered().await;
+                }
 
                 self.core().nib.routing.reset_mtorr_triggers();
 

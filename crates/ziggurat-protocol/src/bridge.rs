@@ -28,6 +28,7 @@ pub(crate) const fn node_role(role: NodeRole) -> NwkDeviceType {
     match role {
         NodeRole::Router => NwkDeviceType::Router,
         NodeRole::Coordinator => NwkDeviceType::Coordinator,
+        NodeRole::EndDevice => NwkDeviceType::EndDevice,
     }
 }
 
@@ -53,7 +54,7 @@ pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
         .then(|| Persisted::TclkSeed(tclk_seed(state.tclk_seed.clone(), state.tclk_flavor)));
     let trust_center_address = match payload.role {
         // `Configure` carries no trust center address for a router
-        NodeRole::Router => Eui64([0; 8]),
+        NodeRole::Router | NodeRole::EndDevice => Eui64([0; 8]),
         NodeRole::Coordinator => state.ieee_address,
     };
 
@@ -126,6 +127,16 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
         },
         key_count: aps_security.device_key_count() as u16,
         started,
+        device_type: match core.nib.device_type {
+            NwkDeviceType::Coordinator => NodeRole::Coordinator,
+            NwkDeviceType::Router => NodeRole::Router,
+            NwkDeviceType::EndDevice => NodeRole::EndDevice,
+        },
+        depth: core.nib.depth,
+        trust_center_address: core.aib.trust_center_address,
+        network_manager: core.nib.manager_address,
+        channel_mask: core.aib.channel_mask,
+        concentrator: core.nib.is_concentrator,
     }
 }
 
@@ -475,6 +486,7 @@ fn enqueue_error(e: &EnqueueError) -> Error {
         EnqueueError::PayloadTooLong => Status::PayloadTooLong.into(),
         EnqueueError::SecurityUnavailable => Status::SecurityUnavailable.into(),
         EnqueueError::RouteDiscoverySuppressed => Status::NoRoute.into(),
+        EnqueueError::NotOnNetwork => Status::NotOnNetwork.into(),
     }
 }
 
@@ -696,6 +708,23 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
             Notification::ChannelMaskChanged(ChannelMaskPayload {
                 channel_mask: *channel_mask,
             })
+        }
+        ZigbeeNotification::NwkAddressChanged { nwk_address } => {
+            Notification::NwkAddressChanged(NwkAddressPayload {
+                nwk_address: *nwk_address,
+            })
+        }
+        ZigbeeNotification::PanIdChanged { pan_id } => {
+            Notification::PanIdChanged(PanIdPayload { pan_id: *pan_id })
+        }
+        ZigbeeNotification::NetworkKeyChanged { key, seq } => {
+            Notification::NetworkKeyChanged(NetworkKeyPayload {
+                key: key.clone(),
+                seq: *seq,
+            })
+        }
+        ZigbeeNotification::DepthChanged { depth } => {
+            Notification::DepthChanged(DepthPayload { depth: *depth })
         }
         ZigbeeNotification::ChildTimeout { ieee, timeout } => {
             Notification::ChildTimeout(ChildTimeoutPayload {

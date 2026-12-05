@@ -16,6 +16,7 @@ use ziggurat_phy::{ExclusiveRadio, RadioPhy, TxAt, TxFrame, TxResult};
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::constants::GP_PROTOCOL_VERSION;
 use ziggurat_zigbee::gp::{GpNwkFrameControl, GpSecurityLevel, GpdfHeader};
+use ziggurat_zigbee::nwk::commands::NwkCommand;
 use ziggurat_zigbee::nwk::frame::{
     BROADCAST_ALL_ROUTERS_AND_COORDINATOR, EncryptedNwkFrame, Nsdu, NwkFrame, NwkPayload,
     NwkSecurityHeaderKeyId, NwkSecurityLevel,
@@ -41,15 +42,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         command_frame: &Ieee802154CommandFrame,
         acked_frame_pending: bool,
     ) {
+        // Off the network, we answer no MAC command
+        if !self.on_network() {
+            return;
+        }
+
         // Not every radio filters by address. Without this check, a data poll sent to a
         // parent in another PAN looks like a poll from an unknown child of ours.
-        let (pan_id, network_address, device_type) = {
+        let (pan_id, network_address) = {
             let core = self.core();
-            (
-                core.nib.pan_id,
-                core.nib.network_address,
-                core.nib.device_type,
-            )
+            (core.nib.pan_id, core.nib.network_address)
         };
 
         match command_frame.header.dest_pan_id {
@@ -92,14 +94,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             ziggurat_ieee_802154::Ieee802154CommandPayload::AssociationRequest(
                 ieee802154_association_request_command,
             ) => {
-                if device_type == NwkDeviceType::Coordinator {
-                    self.process_802154_association_request(
-                        command_frame,
-                        ieee802154_association_request_command,
-                    );
-                } else {
-                    tracing::debug!("Ignoring association request: not the coordinator");
-                }
+                // Accepted only while we permit joining
+                self.process_802154_association_request(
+                    command_frame,
+                    ieee802154_association_request_command,
+                );
             }
             ziggurat_ieee_802154::Ieee802154CommandPayload::DataRequest(_) => {
                 self.handle_data_request(command_frame, acked_frame_pending);
@@ -276,9 +275,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return None;
         }
 
+        // While our rejoin runs, the radio has the PAN ID and short address it gave it
+        #[allow(clippy::option_if_let_else)]
         let (pan_id, network_address) = {
             let core = self.core();
-            (core.nib.pan_id, core.nib.network_address)
+            match &core.rejoin {
+                Some(rejoin) => (rejoin.radio.pan_id, rejoin.radio.short_address),
+                None => (core.nib.pan_id, core.nib.network_address),
+            }
         };
 
         // A GPDF carries a stub NWK header instead (GP A.1.4.1), for the client to process
@@ -339,17 +343,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             && nwk_frame.nwk_header.destination.as_u16()
                 < BROADCAST_ALL_ROUTERS_AND_COORDINATOR.as_u16();
 
-        // The only unencrypted NWK frames we accept are trust center rejoin requests
+        // The only unencrypted NWK frames we accept are trust center rejoin requests, and
+        // during our own rejoin, a rejoin response and the network key
         if !nwk_frame.nwk_header.frame_control.security {
             let payload = NwkPayload::from_bytes(
                 nwk_frame.nwk_header.frame_control.frame_type,
                 Nsdu::from_slice(nwk_frame.ciphertext).expect("the parser bounds the payload"),
             );
-            self.handle_unsecured_nwk_frame(&NwkFrame {
-                nwk_header: nwk_frame.nwk_header,
-                aux_header: None,
-                payload,
-            });
+            self.handle_unsecured_nwk_frame(
+                &NwkFrame {
+                    nwk_header: nwk_frame.nwk_header,
+                    aux_header: None,
+                    payload,
+                },
+                lqi,
+            );
             return None;
         }
 
@@ -412,9 +420,26 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
         };
 
+        // Off the network, only a rejoin response gets through: nothing is relayed,
+        // answered or delivered
+        if !self.on_network()
+            && !matches!(
+                decrypted_nwk_frame.payload,
+                NwkPayload::Command(NwkCommand::RejoinResponse(_))
+            )
+        {
+            return None;
+        }
+
         // Spec 4.3.1.2 step 8: the first NWK-secured frame from an unauthenticated
-        // child authenticates it
-        if self.core().nib.neighbors.note_nwk_secured_frame(src_eui64) {
+        // child authenticates it. A router child also gets its outgoing cost from it.
+        let now = self.core_now();
+        if self
+            .core()
+            .nib
+            .neighbors
+            .note_nwk_secured_frame(src_eui64, lqi, now)
+        {
             tracing::debug!("Child {src_eui64:?} sent a NWK-secured frame, now authenticated");
         }
 
@@ -467,7 +492,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         });
     }
 
-    fn assign_mac_sequence_number<Payload: ziggurat_ieee_802154::FramePayload>(
+    pub(super) fn assign_mac_sequence_number<Payload: ziggurat_ieee_802154::FramePayload>(
         &self,
         frame: &mut Ieee802154Frame<Payload>,
     ) {
@@ -478,7 +503,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         frame.header_mut().sequence_number = Some(self.next_mac_sequence_number());
     }
 
-    fn serialize_psdu<Payload: ziggurat_ieee_802154::FramePayload>(
+    pub(super) fn serialize_psdu<Payload: ziggurat_ieee_802154::FramePayload>(
         frame: &Ieee802154Frame<Payload>,
     ) -> Result<Psdu, DeliveryError> {
         let mut psdu = Psdu::new();

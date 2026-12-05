@@ -1,24 +1,48 @@
 use crate::runtime::Runtime;
 use alloc::vec::Vec;
-use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 
+use ziggurat_zigbee::aps::frame::ApsUpdateDeviceStatus;
 use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand, NwkLinkStatusCommand};
 use ziggurat_zigbee::nwk::frame::{
-    BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame,
+    BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame, is_broadcast,
 };
 use ziggurat_zigbee::nwk::next_hop;
 
 use super::TrafficClass;
+use super::authorization::Authorization;
 
 use super::{
-    Broadcast, DeliveryError, DeviceLeaveReason, EnqueueError, NwkSecurityMode, SendHandle,
-    TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
+    Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode,
+    SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+    /// Keep the router or coordinator we just joined through as our parent. We send to
+    /// it directly until link statuses give us a link to it.
+    pub fn add_parent(&self, eui64: Eui64, nwk: Nwk, lqi: u8) {
+        let device_type = if nwk == Nwk(0x0000) {
+            NwkDeviceType::Coordinator
+        } else {
+            NwkDeviceType::Router
+        };
+        let now = self.core_now();
+        let activity = self.activity_params();
+
+        self.core()
+            .nib
+            .neighbors
+            .add_parent(eui64, nwk, device_type, lqi, now, activity);
+
+        // Our startup link status was empty, and the parent drops our route requests
+        // until one from us lists it: send one now, not a full period later
+        if let Err(err) = self.send_link_status_broadcast(false) {
+            tracing::warn!("Failed to send a link status listing our parent: {err}");
+        }
+    }
+
     pub(super) fn maybe_recompute_lqa(&self, sender_nwk: Nwk, lqi: u8, _rssi: i8) {
         let link_status_due = self.core().nib.neighbors.record_lqa(sender_nwk, lqi);
 
@@ -27,8 +51,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Send the next link status soon: a router it will newly list waits for it to
-    /// learn its cost. Both callers go through here, so clearing
+    /// Send a link status soon: a router it will newly list waits for it to learn its
+    /// cost. Both callers go through here, so clearing
     /// `hack_early_link_status_for_unknown_routers` turns every such request off.
     fn request_link_status_for_new_router(&self) {
         if !self.tunables.hack_early_link_status_for_unknown_routers() {
@@ -43,7 +67,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Send the next link status after the delay of a gratuitous one (spec 3.6.4.4.2).
+    /// Spec 3.6.4.4.2: send a gratuitous link status after a random bootstrap delay.
     fn request_early_link_status(&self) {
         let min_jitter = self.tunables.min_router_bootstrap_jitter();
         let max_jitter = self.tunables.max_router_bootstrap_jitter();
@@ -54,14 +78,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let at = self.core_now() + jitter;
 
-        if self
-            .core()
+        // Requests close together share one link status, sent at the earliest time
+        let mut core = self.core();
+        if core
             .nib
-            .link_status_debouncer
-            .request(at, Duration::ZERO)
+            .gratuitous_link_status_at
+            .is_some_and(|due| due <= at)
         {
-            self.link_status_wake.notify_one();
+            return;
         }
+        core.nib.gratuitous_link_status_at = Some(at);
+        drop(core);
+
+        self.gratuitous_link_status_wake.notify_one();
     }
 
     pub(super) fn end_device_child_eui64(&self, nwk: Nwk) -> Option<Eui64> {
@@ -162,6 +191,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.invalidate_routes_via(neighbor_nwk);
         }
 
+        // Sends held for the neighbor, or for a route through it, are resolved again
+        if outcome.outgoing_cost_changed {
+            self.send_timer_wake.notify_one();
+        }
+
         if outcome.link_status_answer_due {
             self.request_early_link_status();
         } else if outcome.link_status_due {
@@ -247,7 +281,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 },
             };
 
-            let sent = self.send_oneshot_broadcast(send);
+            let sent = self.send_oneshot_broadcast(send)?;
             if is_last {
                 return Ok(sent);
             }
@@ -257,24 +291,32 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    fn restart_link_status_period(&self) {
+    pub(super) fn restart_link_status_period(&self) {
         let now = self.core_now();
         let jitter = self
             .tunables
             .link_status_jitter()
             .mul_f32(crate::rng::random_f32::<R>());
-        let period = self.tunables.link_status_period().saturating_sub(jitter);
 
-        self.core().nib.link_status_debouncer.fired(now, period);
+        let mut core = self.core();
+
+        let period = if core.nib.fast_link_statuses > 0 {
+            core.nib.fast_link_statuses -= 1;
+            self.tunables.fast_link_status_period()
+        } else {
+            self.tunables.link_status_period()
+        };
+
+        core.nib
+            .link_status_debouncer
+            .fired(now, period.saturating_sub(jitter));
     }
 
+    /// The network start sent the first link status and started the period.
     pub async fn periodic_link_status_broadcast_task(&self) {
-        // The network start has just sent one
-        self.restart_link_status_period();
-
         loop {
-            self.wait_for_debouncer(|nib| &nib.link_status_debouncer, &self.link_status_wake)
-                .await;
+            let next = self.core().nib.link_status_debouncer.next();
+            self.sleep_until_core(next).await;
 
             self.restart_link_status_period();
 
@@ -286,9 +328,38 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
+    /// Send each gratuitous link status when it is due.
+    pub async fn gratuitous_link_status_task(&self) {
+        // The periodic link statuses keep their own schedule. If each gratuitous one
+        // restarted the period, every router that answers the same empty link status
+        // would send in step from then on, and their link statuses would collide.
+        loop {
+            let due = self.core().nib.gratuitous_link_status_at;
+            let requested = core::pin::pin!(self.gratuitous_link_status_wake.notified());
+
+            let Some(at) = due else {
+                requested.await;
+                continue;
+            };
+
+            let elapsed = core::pin::pin!(self.sleep_until_core(at));
+            if let futures::future::Either::Right(((), _)) =
+                futures::future::select(elapsed, requested).await
+            {
+                continue;
+            }
+
+            self.core().nib.gratuitous_link_status_at = None;
+
+            if let Ok(link_status) = self.send_link_status_broadcast(false) {
+                let _ = link_status.delivered().await;
+            }
+        }
+    }
+
     /// Spec 3.6.1.11.1: tell the neighbors that we leave the network for good, with a
     /// one-hop broadcast leave (request 0, rejoin 0). Completes once it is on air.
-    pub async fn announce_leave(&self) -> Result<(), DeliveryError> {
+    pub async fn announce_leave(&self) -> Result<(), LeaveAnnouncementError> {
         self.broadcast_leave(false, false).await
     }
 
@@ -298,7 +369,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         &self,
         rejoin: bool,
         remove_children: bool,
-    ) -> Result<(), DeliveryError> {
+    ) -> Result<(), LeaveAnnouncementError> {
         // Spec 3.4.4.2: a leave that is not a request goes to every device with its
         // receiver on, and is not relayed
         let network_address = self.core().nib.network_address;
@@ -321,18 +392,28 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 priority: TxPriority::StackCritical,
                 class: TrafficClass::Critical,
             },
-        });
-        sent.handed_off().await
+        })?;
+        sent.handed_off().await?;
+        Ok(())
     }
 
-    /// Zigbee spec 3.6.1.10.3: a device announces that it is leaving the network, or
-    /// asks us to leave (which a coordinator ignores).
+    /// Spec 3.6.1.11.3: a device announces that it is leaving the network, or asks us
+    /// to leave.
     pub(super) fn handle_leave(&self, nwk_frame: &NwkFrame, leave_cmd: NwkLeaveCommand) {
         let source = nwk_frame.nwk_header.source;
 
         if leave_cmd.request {
-            // Spec 3.6.1.10.3.1: coordinators drop leave requests
-            tracing::warn!("Ignoring leave request from {source:?}: {leave_cmd:?}");
+            // Spec 3.6.1.11.3.1: only a router accepts a leave request, and only a
+            // unicast one
+            if self.core().nib.device_type == NwkDeviceType::Coordinator
+                || is_broadcast(nwk_frame.nwk_header.destination)
+            {
+                tracing::warn!("Ignoring leave request from {source:?}: {leave_cmd:?}");
+                return;
+            }
+
+            tracing::info!("Asked to leave by {source:?}: {leave_cmd:?}");
+            self.leave_on_request(leave_cmd.rejoin, leave_cmd.remove_children, None);
             return;
         }
 
@@ -347,7 +428,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .or_else(|| self.core().nib.address_map.eui64_for(source));
 
         if let Some(source_ieee) = source_ieee {
-            self.core().nib.neighbors.remove(source_ieee);
+            let was_child = self.core().nib.neighbors.remove(source_ieee);
+
+            // Spec 4.6.3.6.2: a child that leaves for good is reported to a remote
+            // trust center
+            if let Authorization::Remote(trust_center) = self.authorization()
+                && was_child
+                && !leave_cmd.rejoin
+            {
+                self.send_update_device(
+                    trust_center,
+                    source,
+                    source_ieee,
+                    ApsUpdateDeviceStatus::DeviceLeft,
+                );
+            }
         }
 
         // The address map entry and any negotiated link key are kept around so that the
@@ -362,5 +457,43 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 rejoin: leave_cmd.rejoin,
             },
         });
+    }
+
+    /// Spec 3.6.1.11.1: leave the network on a validated request, once `reply` (the
+    /// answer to the request, if any) is on air. With `rejoin` we keep the network and
+    /// rejoin it from BDB 10.1 step 1. Otherwise the network is stopped and erased, as
+    /// `leave_requested` tells the owner of the stack.
+    pub(super) fn leave_on_request(
+        &self,
+        rejoin: bool,
+        remove_children: bool,
+        reply: Option<SendHandle>,
+    ) {
+        let stack = self
+            .self_weak
+            .upgrade()
+            .expect("Unable to upgrade self reference");
+
+        self.push_tasklet(async move {
+            if let Some(reply) = reply {
+                let _ = reply.handed_off().await;
+            }
+            if let Err(err) = stack.broadcast_leave(rejoin, remove_children).await {
+                tracing::warn!("Failed to announce the leave: {err}");
+            }
+
+            if rejoin {
+                tracing::info!("Asked to rejoin, keeping the network");
+                stack.start_rejoin(false);
+            } else {
+                stack.leave_wake.notify_one();
+            }
+        });
+    }
+
+    /// Wait until a remote device made us leave the network for good. The owner of the
+    /// stack then stops it and erases the network.
+    pub async fn leave_requested(&self) {
+        self.leave_wake.notified().await;
     }
 }

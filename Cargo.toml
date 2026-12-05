@@ -26,6 +26,7 @@ ziggurat-phy-spinel = { path = "crates/ziggurat-phy-spinel", version = "0.1.0", 
 ziggurat-runtime = { path = "crates/ziggurat-runtime", version = "0.1.0", default-features = false }
 ziggurat-spinel = { path = "crates/ziggurat-spinel", version = "0.1.0", default-features = false }
 ziggurat-zigbee = { path = "crates/ziggurat-zigbee", version = "0.1.0" }
+ziggurat-nwk-join = { path = "crates/ziggurat-nwk-join", version = "0.1.0" }
 ziggurat-trust-center = { path = "crates/ziggurat-trust-center", version = "0.1.0" }
 ziggurat-driver = { path = "crates/ziggurat-driver", version = "0.1.0" }
 ziggurat-protocol = { path = "crates/ziggurat-protocol", version = "0.1.0" }

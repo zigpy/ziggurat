@@ -18,7 +18,10 @@ use ziggurat_driver::sync::{Mutex, Notify};
 use ziggurat_driver::zigbee_stack::{
     Nvram, Persisted, SendHandle, ShutDown, StackError, ZigbeeStack, MAX_DEPTH,
 };
-use ziggurat_driver::ziggurat::{Busy, CaptureError, StartError, Subscription, Ziggurat};
+use ziggurat_driver::ziggurat::{
+    Busy, CaptureError, StartError, SteerError, Subscription, Ziggurat,
+};
+use ziggurat_driver::ziggurat_nwk_join::{ChannelMask, SteeringConfig};
 use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
 
 use crate::bridge;
@@ -30,7 +33,7 @@ use crate::wire::{
     FirmwareInfoPayload, FrameType, Header, HelloPayload, HwAddressPayload, LastResetPayload,
     Notification, NwkUpdateIdPayload, PermitJoinsPayload, ProvisionalKeyPayload, Request,
     RequestCommand, RequestId, ResetPayload, Response, ScanCountPayload, ScanRequestPayload,
-    Status, TxPowerPayload, PROTOCOL_VERSION,
+    Status, SteerPayload, TxPowerPayload, PROTOCOL_VERSION,
 };
 
 /// Where a session's requests come from, one frame each.
@@ -494,6 +497,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
                 Ok(Response::Empty)
             }
             Request::SetTxPower(payload) => self.handle_set_tx_power(payload).await,
+            Request::Steer(payload) => self.handle_steer(payload).await,
             Request::CancelRequest(payload) => {
                 let stack = self.running()?;
                 let result = bridge::cancel_request(&*stack, &mut self.sends.lock(), &payload);
@@ -634,6 +638,39 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
             .map_err(|Busy| Status::AlreadyStarted)?;
 
         Ok(Response::Empty)
+    }
+
+    /// Join a network as a router and start it. The reply is the joined network.
+    async fn handle_steer(&self, request: SteerPayload) -> Result<Response, Error> {
+        let config = SteeringConfig {
+            ieee_address: request.ieee_address,
+            tc_link_key: request.tc_link_key,
+            extended_pan_id: request
+                .has_extended_pan_id
+                .then_some(request.extended_pan_id),
+            primary_channels: ChannelMask(request.primary_channels),
+            secondary_channels: ChannelMask(request.secondary_channels),
+            scan_duration: request.scan_duration,
+        };
+
+        match self.ziggurat().steer(config).await {
+            Ok(stack) => Ok(Response::NetworkInfo(bridge::network_info_payload(
+                &stack, true,
+            ))),
+            Err(SteerError::Busy(Busy)) => Err(Status::AlreadyStarted.into()),
+            Err(SteerError::Radio(e)) => {
+                tracing::warn!("Steering failed: {e}");
+                Err(Status::RadioError.into())
+            }
+            Err(SteerError::Start(e)) => {
+                tracing::warn!("The joined network did not start: {e}");
+                Err(Status::NetworkStartFailed.into())
+            }
+            Err(e @ (SteerError::Steering(_) | SteerError::KeyExchange(_))) => {
+                tracing::warn!("Steering failed: {e}");
+                Err(Status::JoinFailed.into())
+            }
+        }
     }
 
     async fn handle_start_network(&self) -> Result<Response, Error> {
