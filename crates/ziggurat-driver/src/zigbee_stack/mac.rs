@@ -42,7 +42,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) {
         // Not every radio filters by address. Without this check, a data poll sent to a
         // parent in another PAN looks like a poll from an unknown child of ours.
-        let pan_id = self.core().mac.pan_id;
+        let (pan_id, network_address, device_type) = {
+            let core = self.core();
+            (
+                core.mac.pan_id,
+                core.nib.network_address,
+                core.nib.device_type,
+            )
+        };
 
         match command_frame.header.dest_pan_id {
             Some(dest_pan_id) if dest_pan_id == pan_id || dest_pan_id == PanId(0xFFFF) => {}
@@ -55,8 +62,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         match command_frame.header.dest_address {
-            Some(Ieee802154Address::Nwk(nwk))
-                if nwk == self.state.network_address || nwk == Nwk(0xFFFF) => {}
+            Some(Ieee802154Address::Nwk(nwk)) if nwk == network_address || nwk == Nwk(0xFFFF) => {}
             Some(Ieee802154Address::Eui64(eui64)) if eui64 == self.state.ieee_address => {}
             dest_address => {
                 tracing::trace!("Ignoring command frame, destination {dest_address:?} is not us");
@@ -85,7 +91,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             ziggurat_ieee_802154::Ieee802154CommandPayload::AssociationRequest(
                 ieee802154_association_request_command,
             ) => {
-                if self.state.role == NwkDeviceType::Coordinator {
+                if device_type == NwkDeviceType::Coordinator {
                     self.process_802154_association_request(
                         command_frame,
                         ieee802154_association_request_command,
@@ -112,12 +118,24 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let end_device_capacity = { self.core().nib.neighbors.end_device_child_count() }
             < usize::from(self.tunables.max_children());
 
-        let (ieee802154_sequence_number, pan_id, update_id) = {
+        let (
+            ieee802154_sequence_number,
+            pan_id,
+            update_id,
+            network_address,
+            extended_pan_id,
+            device_type,
+            depth,
+        ) = {
             let core = self.core();
             (
                 core.mac.ieee802154_sequence_number,
                 core.mac.pan_id,
                 core.nib.update_id,
+                core.nib.network_address,
+                core.nib.extended_pan_id,
+                core.nib.device_type,
+                core.nib.depth,
             )
         };
 
@@ -137,7 +155,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     src_addr_mode: Ieee802154AddressingMode::Short,
                 },
                 sequence_number: Some(ieee802154_sequence_number),
-                src_address: Some(Ieee802154Address::Nwk(self.state.network_address)),
+                src_address: Some(Ieee802154Address::Nwk(network_address)),
                 dest_address: None,
                 src_pan_id: Some(pan_id),
                 dest_pan_id: None,
@@ -148,7 +166,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 final_cap_slot: 15,
                 battery_extension: false,
                 reserved1: 0,
-                pan_coordinator: self.state.role == NwkDeviceType::Coordinator,
+                pan_coordinator: device_type == NwkDeviceType::Coordinator,
                 association_permit: permitting_joins,
             },
             beacon_payload: write_frame(|writer| {
@@ -158,9 +176,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     protocol_version: PROTOCOL_VERSION,
                     reserved1: 0b00,
                     router_capacity: true,
-                    device_depth: self.state.depth,
+                    device_depth: depth,
                     end_device_capacity,
-                    extended_pan_id: self.state.extended_pan_id,
+                    extended_pan_id,
                     tx_offset: 0xFFFFFF,
                     update_id,
                 })
@@ -262,7 +280,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return None;
         }
 
-        let pan_id = self.core().mac.pan_id;
+        let (pan_id, network_address) = {
+            let core = self.core();
+            (core.mac.pan_id, core.nib.network_address)
+        };
 
         // A GPDF carries a stub NWK header instead (GP A.1.4.1), for the client to process
         if GpNwkFrameControl::read_abstract_bits(&mut BitReader::from(data_frame.payload))
@@ -292,7 +313,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         if !self.state.hack_disable_tx {
             match data_frame.header.dest_address {
                 Some(Ieee802154Address::Nwk(nwk))
-                    if nwk == self.state.network_address || nwk == Nwk(0xFFFF) => {}
+                    if nwk == network_address || nwk == Nwk(0xFFFF) => {}
                 Some(Ieee802154Address::Eui64(eui64)) if eui64 == self.state.ieee_address => {}
                 _ => {
                     tracing::debug!("Ignoring frame, not addressed to us at the MAC layer");
@@ -318,7 +339,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         // Unicast frames addressed to other devices are relayed after decryption
-        let is_transit = nwk_frame.nwk_header.destination != self.state.network_address
+        let is_transit = nwk_frame.nwk_header.destination != network_address
             && nwk_frame.nwk_header.destination.as_u16()
                 < BROADCAST_ALL_ROUTERS_AND_COORDINATOR.as_u16();
 

@@ -155,6 +155,15 @@ impl ApsSecurity {
         }
     }
 
+    /// The trust center link key devices join with.
+    pub const fn global_link_key(&self) -> &Key {
+        &self.global_link_key
+    }
+
+    pub const fn tclk_seed(&self) -> Option<&TclkSeed> {
+        self.tclk_seed.as_ref()
+    }
+
     /// The unique link key on record for a device, if any.
     fn device_key(&self, eui64: Eui64) -> Option<&DeviceLinkKey> {
         self.devices.get(&eui64).and_then(|e| e.key.as_ref())

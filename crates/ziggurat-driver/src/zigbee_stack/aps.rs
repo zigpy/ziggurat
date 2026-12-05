@@ -162,8 +162,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         };
 
         // Send our ACK back to the sender
+        let network_address = self.core().nib.network_address;
         let aps_ack_frame = self
-            .nwk_data_frame(nwk_frame.nwk_header.source, payload)
+            .nwk_data_frame(network_address, nwk_frame.nwk_header.source, payload)
             .with_discover_route(NwkRouteDiscovery::Enable);
 
         let send = Unicast {
@@ -271,8 +272,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             counter: aps_seq,
         };
 
+        let network_address = self.core().nib.network_address;
         let mut nwk_frame = self
-            .nwk_data_frame(destination, Nsdu::new())
+            .nwk_data_frame(network_address, destination, Nsdu::new())
             .with_discover_route(NwkRouteDiscovery::Enable)
             .with_requested_radius(radius);
 
@@ -390,8 +392,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let aps_payload = write_frame(|writer| aps_frame.serialize(writer))
             .map_err(|TooLong| EnqueueError::PayloadTooLong)?;
+        let network_address = self.core().nib.network_address;
         let nwk_frame = self
-            .nwk_data_frame(destination, aps_payload)
+            .nwk_data_frame(network_address, destination, aps_payload)
             .with_discover_route(NwkRouteDiscovery::Enable)
             .with_requested_radius(radius);
 
@@ -445,8 +448,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let aps_payload = write_frame(|writer| aps_frame.serialize(writer))
             .map_err(|TooLong| EnqueueError::PayloadTooLong)?;
+        let network_address = self.core().nib.network_address;
         let nwk_frame = self
-            .nwk_data_frame(BROADCAST_RX_ON_WHEN_IDLE, aps_payload)
+            .nwk_data_frame(network_address, BROADCAST_RX_ON_WHEN_IDLE, aps_payload)
             .with_discover_route(NwkRouteDiscovery::Enable)
             .with_requested_radius(radius);
 

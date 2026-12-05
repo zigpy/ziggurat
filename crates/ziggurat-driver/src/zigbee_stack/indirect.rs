@@ -91,8 +91,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         tracing::info!("Poll from unknown device {nwk:?}, queueing a leave request");
 
         // Spec 3.6.10.4.1: no destination IEEE address is included
+        let network_address = self.core().nib.network_address;
         let mut nwk_frame = self
             .nwk_command_frame(
+                network_address,
                 nwk,
                 NwkCommand::Leave(NwkLeaveCommand {
                     rejoin: true,

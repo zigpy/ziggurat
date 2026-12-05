@@ -367,6 +367,15 @@ pub struct Nib {
     pub sequence_number: u8,
     pub update_id: u8,
 
+    /// `nwkNetworkAddress`
+    pub network_address: Nwk,
+    /// `nwkExtendedPANID`
+    pub extended_pan_id: Eui64,
+    /// Our tree depth, advertised in beacons. The coordinator is the root, at 0.
+    pub depth: u8,
+    /// Our logical device type
+    pub device_type: NwkDeviceType,
+
     /// A count of Unicast transmissions made by the NWK layer on this device.
     /// Each time the NWK layer transmits a Unicast frame, by invoking the
     /// MCPS-state.request primitive of the MAC sub-layer, it SHALL increment
@@ -520,14 +529,8 @@ pub struct State {
     /// much slower but ensures that routing logic is always followed.
     pub hack_force_route_discovery: bool,
 
-    pub role: NwkDeviceType,
     pub capability_information: NwkCapabilityInformation,
-    /// Our tree depth, advertised in beacons. The coordinator is the root, at 0.
-    pub depth: u8,
-
     pub ieee_address: Eui64,
-    pub network_address: Nwk,
-    pub extended_pan_id: Eui64,
 
     pub security_level: u8,
 
@@ -553,8 +556,7 @@ pub struct State {
 
 impl State {
     pub fn new(config: &NetworkConfig, application: Application, aps_counter: u8) -> Self {
-        let mut descriptors =
-            Descriptors::new(config.network_address, config.ieee_address, config.role);
+        let mut descriptors = Descriptors::new(config.ieee_address);
         for descriptor in application.simple_descriptors() {
             descriptors.add_endpoint(descriptor);
         }
@@ -578,6 +580,13 @@ impl State {
                 nib: Nib {
                     sequence_number: 0,
                     update_id: config.update_id,
+                    network_address: config.network_address,
+                    extended_pan_id: config.extended_pan_id,
+                    depth: match config.role {
+                        NwkDeviceType::Coordinator => 0,
+                        NwkDeviceType::Router | NwkDeviceType::EndDevice => config.depth,
+                    },
+                    device_type: config.role,
                     tx_total: 0,
                     neighbors: Neighbors::default(),
                     link_status_debouncer: Debouncer::default(),
@@ -620,11 +629,6 @@ impl State {
             hack_disable_tx: false,
             hack_force_route_discovery: false,
 
-            role: config.role,
-            depth: match config.role {
-                NwkDeviceType::Coordinator => 0,
-                NwkDeviceType::Router | NwkDeviceType::EndDevice => config.depth,
-            },
             capability_information: NwkCapabilityInformation {
                 alternate_pan_coordinator: false,
                 device_type: match config.role {
@@ -640,8 +644,6 @@ impl State {
                 security_capability: NwkSecurityCapability::Capable,
                 allocate_address: true,
             },
-            network_address: config.network_address,
-            extended_pan_id: config.extended_pan_id,
             security_level: 5,
             time_stamp: false,
             leave_request_allowed: false,
@@ -833,7 +835,6 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     start_time: R::Instant,
 
     pub state: State,
-    pub config: NetworkConfig,
     pub tunables: Tunables,
     pub radio: Arc<P>,
     notifications: Arc<Notifications>,
@@ -1011,7 +1012,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self_weak: weak_self.clone(),
             start_time: R::now(),
             state: State::new(&config, application, crate::rng::random_u8::<R>()),
-            config,
             tunables,
             radio,
             notifications: Arc::new(Notifications::default()),
@@ -1125,7 +1125,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             ) {
                 // Allow through all IEEE 802.15.4 beacon frames
             } else if ieee802154_frame.header().src_address
-                == Some(Ieee802154Address::Nwk(self.state.network_address))
+                == Some(Ieee802154Address::Nwk(self.core().nib.network_address))
             {
                 tracing::debug!("Ignoring our own packet");
                 continue;
@@ -1302,7 +1302,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let _ = link_status.handed_off().await;
         }
 
-        if self.state.role != NwkDeviceType::Coordinator
+        let device_type = self.core().nib.device_type;
+        if device_type != NwkDeviceType::Coordinator
             || !self.tunables.hack_skip_coordinator_device_annce()
         {
             self.send_device_annce();
@@ -1390,7 +1391,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             let config = RadioConfig {
                 channel: core.mac.channel,
-                short_address: self.state.network_address,
+                short_address: core.nib.network_address,
                 extended_address: self.state.ieee_address,
                 pan_id: core.mac.pan_id,
                 promiscuous: self.state.hack_disable_tx,

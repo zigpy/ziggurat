@@ -35,7 +35,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // Coordinator only. Routers must not run this as it is: every router that
         // hears a new neighbor would send within the same half second, each with its
         // whole list, and most of those frames would collide.
-        if self.state.role == NwkDeviceType::Coordinator {
+        if self.core().nib.device_type == NwkDeviceType::Coordinator {
             self.request_early_link_status();
         }
     }
@@ -130,15 +130,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
-        let outcome = self.core().nib.neighbors.on_link_status(
-            self.state.network_address,
-            source_ieee,
-            nwk_frame.nwk_header.source,
-            lqi,
-            &link_status_cmd,
-            self.core_now(),
-            self.activity_params(),
-        );
+        let outcome = {
+            let mut core = self.core();
+            let network_address = core.nib.network_address;
+            core.nib.neighbors.on_link_status(
+                network_address,
+                source_ieee,
+                nwk_frame.nwk_header.source,
+                lqi,
+                &link_status_cmd,
+                self.core_now(),
+                self.activity_params(),
+            )
+        };
 
         // The neighbor no longer answers at its old address, so routes through it
         // there would only fail on their next frame. Another neighbor at that address
@@ -169,7 +173,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub fn send_link_status_broadcast(&self, empty: bool) -> Result<SendHandle, EnqueueError> {
         tracing::debug!("Sending periodic link status broadcast");
 
-        if self.state.network_address == Nwk(0xFFFF) {
+        let network_address = self.core().nib.network_address;
+        if network_address == Nwk(0xFFFF) {
             tracing::debug!("Skipping, stack has not been initialized yet");
             return Err(EnqueueError::NotStarted);
         }
@@ -188,6 +193,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let total = link_statuses.len();
         let build_frame = |start: usize, end: usize| {
             self.nwk_command_frame(
+                network_address,
                 BROADCAST_ALL_ROUTERS_AND_COORDINATOR,
                 NwkCommand::LinkStatus(NwkLinkStatusCommand {
                     is_first_frame: start == 0,

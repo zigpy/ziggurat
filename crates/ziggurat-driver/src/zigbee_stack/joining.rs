@@ -180,11 +180,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Emit the `DeviceJoined` notification for a device whose key material is in place.
     fn announce_join(&self, nwk: Nwk, eui64: Eui64) {
         let (device_type, rx_on_when_idle) = self.device_join_capability(eui64);
+        let parent = self.core().nib.network_address;
 
         self.push_notification(ZigbeeNotification::DeviceJoined {
             nwk,
             ieee: eui64,
-            parent: self.state.network_address,
+            parent,
             device_type,
             rx_on_when_idle,
         });
@@ -228,6 +229,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let core = self.core();
 
         core.nib.address_map.allocate(
+            core.nib.network_address,
             eui64,
             &core.nib.neighbors,
             core::iter::repeat_with(|| Nwk(crate::rng::random_u16::<R>())),
@@ -238,6 +240,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let core = self.core();
 
         core.nib.address_map.generate_unused(
+            core.nib.network_address,
             &core.nib.neighbors,
             core::iter::repeat_with(|| Nwk(crate::rng::random_u16::<R>())),
         )
@@ -268,7 +271,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.address_conflict_wake.notify_one();
         }
 
-        if address == self.state.network_address {
+        let network_address = self.core().nib.network_address;
+        if address == network_address {
             // A coordinator never changes its address (spec 3.6.1.10.5); the
             // notification tells the conflicting device to move
             tracing::error!("Another device is using our own network address");
@@ -312,10 +316,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// arrived during the jitter window.
     fn drive_conflict_reports(&self) {
         let now = self.core_now();
-        let due = self.core().address_conflicts.take_due_reports(now);
+        let (network_address, due) = {
+            let mut core = self.core();
+            let due = core.address_conflicts.take_due_reports(now);
+            (core.nib.network_address, due)
+        };
 
         for address in due {
             let conflict_frame = self.nwk_command_frame(
+                network_address,
                 BROADCAST_RX_ON_WHEN_IDLE,
                 NwkCommand::NetworkStatus(NwkNetworkStatusCommand {
                     status_code: NwkNetworkStatus::AddressConflict,
@@ -497,8 +506,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let encrypted_command =
             self.build_encrypted_network_key_transport(destination_eui64, join_kind);
 
+        let network_address = self.core().nib.network_address;
         let nwk_frame = self
-            .nwk_data_frame(destination, encrypted_command)
+            .nwk_data_frame(network_address, destination, encrypted_command)
             .unsecured();
 
         // A direct one-hop unicast without an APS ack: next-hop acceptance is the
@@ -577,13 +587,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         applied_key: Option<AppliedKey>,
     ) {
         let source = nwk_frame.nwk_header.source;
+        let device_type = self.core().nib.device_type;
 
         match &command_frame.command {
             ApsCommandFrameCommand::TransportKey(cmd) => {
                 tracing::warn!("Ignoring transport key from {source:?}: {cmd:?}");
             }
             ApsCommandFrameCommand::UpdateDevice(cmd) => {
-                if self.state.role == NwkDeviceType::Coordinator {
+                if device_type == NwkDeviceType::Coordinator {
                     self.handle_update_device(nwk_frame, cmd, aps_source_ieee.is_some());
                 } else {
                     tracing::debug!("Ignoring update-device from {source:?}: not the trust center");
@@ -593,7 +604,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 tracing::warn!("Remove device from {source:?} is not yet handled: {cmd:?}");
             }
             ApsCommandFrameCommand::RequestKey(cmd) => {
-                if self.state.role == NwkDeviceType::Coordinator {
+                if device_type == NwkDeviceType::Coordinator {
                     self.handle_request_key(
                         nwk_frame,
                         command_frame,
@@ -612,7 +623,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 tracing::warn!("Tunnel command from {source:?} is not yet handled: {cmd:?}");
             }
             ApsCommandFrameCommand::VerifyKey(cmd) => {
-                if self.state.role == NwkDeviceType::Coordinator {
+                if device_type == NwkDeviceType::Coordinator {
                     self.handle_verify_key(nwk_frame, cmd);
                 } else {
                     tracing::debug!("Ignoring verify-key from {source:?}: not the trust center");
@@ -632,8 +643,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) -> Result<SendHandle, EnqueueError> {
         // Routed delivery to a non-neighbor must be allowed to discover a route (NWK data
         // frames default to suppressing discovery).
+        let network_address = self.core().nib.network_address;
         let nwk_frame = self
-            .nwk_data_frame(destination, payload)
+            .nwk_data_frame(network_address, destination, payload)
             .with_discover_route(NwkRouteDiscovery::Enable);
 
         self.send_unicast(Unicast {
@@ -1131,11 +1143,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         // The device keeps its requested address unless it collides with another device
-        let conflict = self
-            .core()
-            .nib
-            .address_map
-            .claimed_by_other(requested_nwk, source_ieee);
+        let conflict = {
+            let core = self.core();
+            core.nib.address_map.claimed_by_other(
+                core.nib.network_address,
+                requested_nwk,
+                source_ieee,
+            )
+        };
 
         let assigned_nwk = if conflict {
             self.allocate_network_address(source_ieee)
@@ -1218,8 +1233,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         status: Nwk802154AssociationStatus,
         secured: bool,
     ) {
+        let network_address = self.core().nib.network_address;
         let mut response_frame = self
             .nwk_command_frame(
+                network_address,
                 destination,
                 NwkCommand::RejoinResponse(NwkRejoinResponseCommand {
                     network_address: assigned,
@@ -1339,9 +1356,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         status: NwkEndDeviceTimeoutResponseStatus,
     ) {
         let parent_information = self.state.parent_information;
+        let network_address = self.core().nib.network_address;
 
         let response_frame = self
             .nwk_command_frame(
+                network_address,
                 destination,
                 NwkCommand::EndDeviceTimeoutResponse(NwkEndDeviceTimeoutResponseCommand {
                     status,

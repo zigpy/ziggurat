@@ -8,7 +8,6 @@ use crate::nwk::neighbors::Neighbors;
 /// that a network address has a single owner.
 #[derive(Debug)]
 pub struct AddressMap {
-    own_address: Nwk,
     map: FlatMap<Eui64, Nwk>,
 }
 
@@ -17,7 +16,6 @@ impl AddressMap {
     /// carry our extended source and must not read as address conflicts.
     pub fn new(own_address: Nwk, own_eui64: Eui64) -> Self {
         Self {
-            own_address,
             map: FlatMap::from([(own_eui64, own_address)]),
         }
     }
@@ -33,22 +31,22 @@ impl AddressMap {
     }
 
     /// Every known mapping except our own, for the client to persist.
-    pub fn entries(&self) -> impl Iterator<Item = (Eui64, Nwk)> + '_ {
+    pub fn entries(&self, own_address: Nwk) -> impl Iterator<Item = (Eui64, Nwk)> + '_ {
         self.map
             .iter()
             .map(|(&eui64, &nwk)| (eui64, nwk))
-            .filter(|&(_, nwk)| nwk != self.own_address)
+            .filter(move |&(_, nwk)| nwk != own_address)
     }
 
     /// Record a mapping learned from a frame. Returns true when the network address
     /// is already claimed by a second IEEE address — an address conflict
     /// (spec 3.6.1.10.2); the mapping is left untouched in that case.
-    pub fn update_mapping(&mut self, eui64: Eui64, nwk: Nwk) -> bool {
+    pub fn update_mapping(&mut self, own_address: Nwk, eui64: Eui64, nwk: Nwk) -> bool {
         if self.map.get(&eui64) == Some(&nwk) {
             return false;
         }
 
-        if self.claimed_by_other(nwk, eui64) {
+        if self.claimed_by_other(own_address, nwk, eui64) {
             return true;
         }
 
@@ -64,8 +62,8 @@ impl AddressMap {
 
     /// Whether the network address belongs to a device other than the given one,
     /// including ourselves.
-    pub fn claimed_by_other(&self, nwk: Nwk, eui64: Eui64) -> bool {
-        nwk == self.own_address
+    pub fn claimed_by_other(&self, own_address: Nwk, nwk: Nwk, eui64: Eui64) -> bool {
+        nwk == own_address
             || self
                 .map
                 .iter()
@@ -76,12 +74,13 @@ impl AddressMap {
     /// before, otherwise a fresh unused one.
     pub fn allocate(
         &self,
+        own_address: Nwk,
         eui64: Eui64,
         neighbors: &Neighbors,
         candidates: impl Iterator<Item = Nwk>,
     ) -> Nwk {
         self.nwk_for(eui64)
-            .unwrap_or_else(|| self.generate_unused(neighbors, candidates))
+            .unwrap_or_else(|| self.generate_unused(own_address, neighbors, candidates))
     }
 
     /// The first candidate address that lies in the assigned range (0x0001-0xFFF7)
@@ -89,6 +88,7 @@ impl AddressMap {
     /// is the caller's randomness.
     pub fn generate_unused(
         &self,
+        own_address: Nwk,
         neighbors: &Neighbors,
         mut candidates: impl Iterator<Item = Nwk>,
     ) -> Nwk {
@@ -96,7 +96,7 @@ impl AddressMap {
             .find(|&candidate| {
                 candidate.as_u16() != 0x0000
                     && candidate.as_u16() < 0xFFF8
-                    && candidate != self.own_address
+                    && candidate != own_address
                     && !self.map.values().any(|&nwk| nwk == candidate)
                     && !neighbors.has_network_address(candidate)
             })

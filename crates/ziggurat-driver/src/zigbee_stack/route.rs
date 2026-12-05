@@ -38,8 +38,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let updated_path_cost = route_reply_cmd.path_cost;
 
         let now = self.core_now();
-        let outcome = self.core().nib.routing.accept_route_reply(
-            self.state.network_address,
+        let mut core = self.core();
+        let network_address = core.nib.network_address;
+        let outcome = core.nib.routing.accept_route_reply(
+            network_address,
             route_reply_cmd.originator_nwk,
             route_reply_cmd.route_request_identifier,
             route_reply_cmd.responder_nwk,
@@ -48,6 +50,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             now,
             self.activity_params(),
         );
+        drop(core);
 
         let (next_hop_nwk, path_cost) = match outcome.disposition {
             RouteReplyDisposition::Drop => return,
@@ -72,6 +75,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let relayed_route_reply_frame = self
             .nwk_command_frame(
+                network_address,
                 next_hop_nwk,
                 NwkCommand::RouteReply(NwkRouteReplyCommand {
                     route_request_identifier: route_reply_cmd.route_request_identifier,
@@ -114,7 +118,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             "Route request command frame (sender {sender_nwk:?}): {route_request_cmd:?}"
         );
 
-        let network_address = self.state.network_address;
+        let network_address = self.core().nib.network_address;
         let many_to_one = route_request_cmd.many_to_one != NwkRouteRequestManyToOne::NotManyToOne;
 
         // Neighbors relay our own route requests back to us. Our discovery entry may
@@ -204,6 +208,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             // on the way back
             let route_reply_frame = self
                 .nwk_command_frame(
+                    network_address,
                     sender_nwk,
                     NwkCommand::RouteReply(NwkRouteReplyCommand {
                         route_request_identifier: route_request_cmd.route_request_identifier,
@@ -252,6 +257,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // and sequence number are preserved, only the path cost and radius change
         let relayed_route_request_cmd = self
             .nwk_command_frame(
+                network_address,
                 nwk_frame.nwk_header.destination,
                 NwkCommand::RouteRequest(NwkRouteRequestCommand {
                     many_to_one: route_request_cmd.many_to_one,
@@ -296,16 +302,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// per-device route discoveries, and respond with route record commands that we
     /// store for future source routing.
     pub fn send_many_to_one_route_request(&self) -> SendHandle {
-        let route_request_identifier = self.core().nib.routing.begin_many_to_one_advertisement(
-            self.state.network_address,
+        let mut core = self.core();
+        let network_address = core.nib.network_address;
+        let route_request_identifier = core.nib.routing.begin_many_to_one_advertisement(
+            network_address,
             self.core_now(),
             self.tunables.route_discovery_time(),
         );
+        drop(core);
 
         tracing::debug!("Sending many-to-one route request {route_request_identifier}");
 
         let many_to_one_request_frame = self
             .nwk_command_frame(
+                network_address,
                 BROADCAST_ALL_ROUTERS_AND_COORDINATOR,
                 NwkCommand::RouteRequest(NwkRouteRequestCommand {
                     many_to_one: NwkRouteRequestManyToOne::ManyToOneSenderSupportsRouteRecordTable,
@@ -446,31 +456,24 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let mut frame = {
             let mut core = self.core();
             let nib = &mut core.nib;
+            let network_address = nib.network_address;
 
-            let Some(record) = next_hop::route_record_due(
-                &nib.routing,
-                &nib.neighbors,
-                data,
-                self.state.network_address,
-            ) else {
+            let Some(record) =
+                next_hop::route_record_due(&nib.routing, &nib.neighbors, data, network_address)
+            else {
                 return;
             };
 
             let (source, source_eui64, relays) = match record {
-                RouteRecord::Ours => (
-                    self.state.network_address,
-                    self.state.ieee_address,
-                    Vec::new(),
-                ),
+                RouteRecord::Ours => (network_address, self.state.ieee_address, Vec::new()),
                 // The path from our child starts with us
-                RouteRecord::Child { nwk, eui64 } => {
-                    (nwk, eui64, Vec::from([self.state.network_address]))
-                }
+                RouteRecord::Child { nwk, eui64 } => (nwk, eui64, Vec::from([network_address])),
             };
 
             tracing::debug!("Sending a route record for {source:?} to {concentrator:?}");
 
             self.nwk_command_frame(
+                network_address,
                 concentrator,
                 NwkCommand::RouteRecord(NwkRouteRecordCommand { relays }),
             )
@@ -571,6 +574,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let route_request_frame = self
             .nwk_command_frame(
+                core.nib.network_address,
                 BROADCAST_ALL_ROUTERS_AND_COORDINATOR,
                 NwkCommand::RouteRequest(NwkRouteRequestCommand {
                     many_to_one: NwkRouteRequestManyToOne::NotManyToOne,
