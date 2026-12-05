@@ -41,9 +41,11 @@ pub(crate) const fn tclk_seed(seed: Key, flavor: TclkFlavorId) -> TclkSeed {
     }
 }
 
-/// The persisted state a `configure` payload carries. The optional TCLK seed comes
-/// first: a network is complete once every required entry is stored, so an interrupted
-/// write must not lose the seed.
+/// The persisted state a `configure` payload carries: what `SetRole` through
+/// `SetApsFrameCounter`, `SetTrustCenterAddress`, `SetChannel`, `SetNwkUpdateId`,
+/// `SetTxPower` and `SetConcentrator` store. The optional TCLK seed comes first: a
+/// network is complete once every required entry is stored, so an interrupted write must
+/// not lose the seed.
 pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
     let state = &payload.state;
     let seed = state

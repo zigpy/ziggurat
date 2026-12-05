@@ -208,15 +208,39 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         self.stop_stack().await
     }
 
+    /// Leave any network: tell the neighbors, then stop it and erase it from the NVRAM.
+    /// The NWK frame counter is kept for the next network (spec 4.3.4).
+    pub async fn leave(&self) -> Result<(), RadioError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if let Some(stack) = self.stack()
+            && let Err(e) = stack.announce_leave().await
+        {
+            // The network is erased all the same: the neighbors age us out
+            tracing::warn!("Failed to announce the leave: {e}");
+        }
+
+        self.stop_and_erase(false).await
+    }
+
     /// Stop any network without telling the neighbors, and erase all of the NVRAM, the
     /// NWK frame counter too, so that no later `start` finds the network. Spec 4.3.4
     /// allows this full erase only as a separate user action.
     pub async fn factory_reset(&self) -> Result<(), RadioError> {
         let _lifecycle = self.lifecycle.lock().await;
+        self.stop_and_erase(true).await
+    }
+
+    /// Stop any network and erase it from the NVRAM, with the NWK frame counter when
+    /// `frame_counter` is set.
+    async fn stop_and_erase(&self, frame_counter: bool) -> Result<(), RadioError> {
         let stopped = self.stop_stack().await;
 
         let mut nvram = self.take_nvram();
-        nvram.erase_all().await;
+        if frame_counter {
+            nvram.erase_all().await;
+        } else {
+            nvram.erase_network().await;
+        }
         *self.nvram.lock() = Some(nvram);
 
         stopped

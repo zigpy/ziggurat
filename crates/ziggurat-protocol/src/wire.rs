@@ -55,7 +55,11 @@ pub enum RequestCommand {
     GetFirmwareInfo = 0x01,
     GetHwAddress = 0x02,
     Shutdown = 0x03,
+    Leave = 0x04,
     // Phased bring-up: configure, load state into the stopped stack, start.
+    #[deprecated(
+        note = "use FactoryReset, the Set* requests and StartNetwork; removed after the deprecation period"
+    )]
     Configure = 0x10,
     LoadKeyTable = 0x11,
     LoadChildren = 0x12,
@@ -89,6 +93,22 @@ pub enum RequestCommand {
     NetworkScan = 0x41,
     PacketCapture = 0x42,
     PacketCaptureChannel = 0x43,
+    // Network state while stopped: erased, then stored field by field for the next start.
+    FactoryReset = 0x44,
+    SetRole = 0x45,
+    SetDepth = 0x46,
+    SetPanId = 0x47,
+    SetExtendedPanId = 0x48,
+    SetNwkAddress = 0x49,
+    SetIeeeAddress = 0x4A,
+    SetNetworkKey = 0x4B,
+    SetTcLinkKey = 0x4C,
+    SetTclkSeed = 0x4D,
+    SetNwkFrameCounter = 0x4E,
+    SetApsFrameCounter = 0x4F,
+    SetNetworkManager = 0x50,
+    SetChannelMask = 0x51,
+    SetTrustCenterAddress = 0x54,
 }
 
 impl From<RequestCommand> for u8 {
@@ -686,8 +706,8 @@ pub struct SetManufacturerCodesPayload {
 }
 
 /// Become a concentrator, advertising many-to-one routes to the node and
-/// source-routing through the route records they bring back, or stop being one. It
-/// takes effect at once.
+/// source-routing through the route records they bring back, or stop being one. A
+/// running network takes it at once; otherwise it is stored for the next start.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct ConcentratorPayload {
@@ -695,7 +715,78 @@ pub struct ConcentratorPayload {
     pub reserved: u7,
 }
 
-/// Set the radio's transmit power in dBm. It takes effect at once.
+/// The node's role in the network.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct RolePayload {
+    pub role: NodeRole,
+}
+
+/// A router's tree depth, at most 15. The coordinator's is always 0.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct DepthPayload {
+    pub depth: u8,
+}
+
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct PanIdPayload {
+    pub pan_id: PanId,
+}
+
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct ExtendedPanIdPayload {
+    pub extended_pan_id: Eui64,
+}
+
+/// The node's own NWK address.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct NwkAddressPayload {
+    pub nwk_address: Nwk,
+}
+
+/// The node's own IEEE address, which may differ from the radio's.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct IeeeAddressPayload {
+    pub ieee_address: Eui64,
+}
+
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct NetworkKeyPayload {
+    pub key: Key,
+    pub seq: u8,
+}
+
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct TcLinkKeyPayload {
+    pub key: Key,
+}
+
+/// The TCLK seed of the stack the network was taken over from. Optional: without it,
+/// unique link keys are generated randomly.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct TclkSeedPayload {
+    pub seed: Key,
+    pub flavor: TclkFlavorId,
+}
+
+/// `apsTrustCenterAddress`: the trust center's IEEE address. A coordinator's is its
+/// own.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct TrustCenterAddressPayload {
+    pub ieee_address: Eui64,
+}
+
+/// Set the radio's transmit power in dBm. A running network takes it at once; otherwise
+/// it is stored for the next start.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct TxPowerPayload {
@@ -959,6 +1050,10 @@ pub enum Request {
     GetFirmwareInfo,
     GetHwAddress,
     Shutdown,
+    Leave,
+    #[deprecated(
+        note = "use FactoryReset, the Set* requests and StartNetwork; removed after the deprecation period"
+    )]
     Configure(ConfigurePayload),
     LoadKeyTable(LoadKeyTablePayload),
     LoadChildren(LoadChildrenPayload),
@@ -989,6 +1084,21 @@ pub enum Request {
     SetManufacturerCodes(SetManufacturerCodesPayload),
     SetConcentrator(ConcentratorPayload),
     SetTxPower(TxPowerPayload),
+    FactoryReset,
+    SetRole(RolePayload),
+    SetDepth(DepthPayload),
+    SetPanId(PanIdPayload),
+    SetExtendedPanId(ExtendedPanIdPayload),
+    SetNwkAddress(NwkAddressPayload),
+    SetIeeeAddress(IeeeAddressPayload),
+    SetNetworkKey(NetworkKeyPayload),
+    SetTcLinkKey(TcLinkKeyPayload),
+    SetTclkSeed(TclkSeedPayload),
+    SetNwkFrameCounter(FrameCounterPayload),
+    SetApsFrameCounter(ApsFrameCounterPayload),
+    SetNetworkManager(NetworkManagerPayload),
+    SetChannelMask(ChannelMaskPayload),
+    SetTrustCenterAddress(TrustCenterAddressPayload),
 }
 
 impl Request {
@@ -998,6 +1108,8 @@ impl Request {
             RequestCommand::GetFirmwareInfo => Self::GetFirmwareInfo,
             RequestCommand::GetHwAddress => Self::GetHwAddress,
             RequestCommand::Shutdown => Self::Shutdown,
+            RequestCommand::Leave => Self::Leave,
+            #[allow(deprecated)]
             RequestCommand::Configure => Self::Configure(require(payload)?),
             RequestCommand::LoadKeyTable => Self::LoadKeyTable(require(payload)?),
             RequestCommand::LoadChildren => Self::LoadChildren(require(payload)?),
@@ -1028,6 +1140,21 @@ impl Request {
             RequestCommand::SetManufacturerCodes => Self::SetManufacturerCodes(require(payload)?),
             RequestCommand::SetConcentrator => Self::SetConcentrator(require(payload)?),
             RequestCommand::SetTxPower => Self::SetTxPower(require(payload)?),
+            RequestCommand::FactoryReset => Self::FactoryReset,
+            RequestCommand::SetRole => Self::SetRole(require(payload)?),
+            RequestCommand::SetDepth => Self::SetDepth(require(payload)?),
+            RequestCommand::SetPanId => Self::SetPanId(require(payload)?),
+            RequestCommand::SetExtendedPanId => Self::SetExtendedPanId(require(payload)?),
+            RequestCommand::SetNwkAddress => Self::SetNwkAddress(require(payload)?),
+            RequestCommand::SetIeeeAddress => Self::SetIeeeAddress(require(payload)?),
+            RequestCommand::SetNetworkKey => Self::SetNetworkKey(require(payload)?),
+            RequestCommand::SetTcLinkKey => Self::SetTcLinkKey(require(payload)?),
+            RequestCommand::SetTclkSeed => Self::SetTclkSeed(require(payload)?),
+            RequestCommand::SetNwkFrameCounter => Self::SetNwkFrameCounter(require(payload)?),
+            RequestCommand::SetApsFrameCounter => Self::SetApsFrameCounter(require(payload)?),
+            RequestCommand::SetNetworkManager => Self::SetNetworkManager(require(payload)?),
+            RequestCommand::SetChannelMask => Self::SetChannelMask(require(payload)?),
+            RequestCommand::SetTrustCenterAddress => Self::SetTrustCenterAddress(require(payload)?),
         })
     }
 }
