@@ -171,7 +171,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// stack starts and then every 24 hours. Contact is lost when it does not answer
     /// three node descriptor requests in a row (BDB 7.3.3).
     pub(super) async fn trust_center_contact_task(&self) {
-        R::sleep(self.tunables.link_status_period()).await;
+        // The check needs a route to the trust center, and neighbors drop route requests
+        // from a sender whose cost they do not know. Once a neighbor link exists, list
+        // our neighbors in a link status so they learn their cost to us.
+        self.wait_for_router_link().await;
+        if let Ok(link_status) = self.send_link_status_broadcast(false) {
+            let _ = link_status.handed_off().await;
+        }
 
         loop {
             if !self.rejoining.load(AtomicOrdering::Acquire) && !self.trust_center_answers().await {
