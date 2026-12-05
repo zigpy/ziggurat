@@ -416,9 +416,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Spec 3.6.1.11.1: leave the network on a validated request, once `reply` (the
-    /// answer to the request, if any) is on air. With `rejoin` we stay: the spec lets a
-    /// device that is asked to rejoin do so, but does not require it. Otherwise the
-    /// network is stopped and erased, as `leave_requested` tells the owner of the stack.
+    /// answer to the request, if any) is on air. With `rejoin` we keep the network and
+    /// rejoin it from BDB 10.1 step 1. Otherwise the network is stopped and erased, as
+    /// `leave_requested` tells the owner of the stack.
     pub(super) fn leave_on_request(
         &self,
         rejoin: bool,
@@ -439,7 +439,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
 
             if rejoin {
-                tracing::info!("Asked to rejoin, staying on the network");
+                tracing::info!("Asked to rejoin, keeping the network");
+                stack.start_rejoin(false);
             } else {
                 stack.leave_wake.notify_one();
             }

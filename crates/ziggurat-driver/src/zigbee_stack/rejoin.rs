@@ -3,8 +3,10 @@
 //! network key, and applies the identity it ends with.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering as AtomicOrdering;
+use core::time::Duration;
 
-use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
+use ziggurat_ieee_802154::types::{Nwk, PanId};
 use ziggurat_ieee_802154::{
     Ieee802154Address, Ieee802154AddressingMode, Ieee802154DataFrame, Ieee802154Frame,
     Ieee802154FrameControl, Ieee802154FrameHeader, Ieee802154FrameType, Ieee802154FrameVersion,
@@ -18,20 +20,26 @@ use ziggurat_zigbee::aps::frame::{
     parse_aps_frame,
 };
 use ziggurat_zigbee::aps::security::{AppliedKey, KeyAttributes};
+use ziggurat_zigbee::constants::{APS_SECURITY_TIMEOUT, NO_TRUST_CENTER};
 use ziggurat_zigbee::nwk::commands::{
     NwkCommand, NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
     NwkRejoinCapabilityInformationPowerSource, NwkRejoinRequestCommand, NwkRejoinResponseCommand,
 };
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId, OutgoingNwkFrame};
+use ziggurat_zigbee::zdp::{NodeDescReq, NodeDescRsp, ZdpCommand};
 
+use super::key_exchange::TRUST_CENTER_NWK;
 use super::{NwkSecurityMode, Persisted, StackError, ZigbeeCore, ZigbeeStack};
 use crate::runtime::Runtime;
 
 /// bdbcfScanDuration: the minimum for the 2.4 GHz band (BDB Table 6).
 const SCAN_DURATION: u8 = 3;
 
-/// `apsTrustCenterAddress` on a network without a trust center.
-const NO_TRUST_CENTER: Eui64 = Eui64([0xFF; 8]);
+/// BDB 7.3: how often a router checks that it reaches the trust center.
+const TRUST_CENTER_CONTACT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// BDB 7.3.3: contact is lost after this many unanswered node descriptor requests.
+const TRUST_CENTER_CONTACT_ATTEMPTS: u8 = 3;
 
 /// Spec Table 3-71: the capabilities of a router.
 const ROUTER_CAPABILITY: NwkRejoinCapabilityInformation = NwkRejoinCapabilityInformation {
@@ -55,50 +63,12 @@ pub struct ActiveRejoin {
 }
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
-    /// Start a rejoin of our network (BDB 10.1), unless one runs. `trust_center_lost`
-    /// says that contact with the trust center was lost (BDB 7.3).
-    #[allow(clippy::significant_drop_tightening)] // the rejoin is used under the core lock
+    /// Rejoin our network (BDB 10.1) until it works, unless a rejoin runs.
+    /// `trust_center_lost` says that contact with the trust center was lost (BDB 7.3).
     pub fn start_rejoin(&self, trust_center_lost: bool) {
-        let now = self.core_now();
-        {
-            let mut guard = self.core();
-            let core = &mut *guard;
-            if core.rejoin.is_some() {
-                tracing::debug!("Not starting a rejoin: one runs");
-                return;
-            }
-
-            let trust_center = core.aib.trust_center_address;
-            let centralized = trust_center != NO_TRUST_CENTER
-                && core
-                    .aib
-                    .aps_security
-                    .device_key(trust_center)
-                    .is_some_and(|key| key.attributes == KeyAttributes::Verified);
-            // `apsChannelMaskList` limits the channels the network may have moved to
-            let channel_mask = core.aib.channel_mask;
-
-            let config = RejoinConfig {
-                extended_pan_id: core.nib.extended_pan_id,
-                pan_id: core.nib.pan_id,
-                network_address: core.nib.network_address,
-                channel: core.nib.channel,
-                centralized,
-                trust_center_lost,
-                primary_channels: ChannelMask(ChannelMask::BDB_PRIMARY.0 & channel_mask),
-                secondary_channels: ChannelMask(ChannelMask::BDB_SECONDARY.0 & channel_mask),
-                scan_duration: SCAN_DURATION,
-            };
-            let radio = RadioSetup {
-                channel: core.nib.channel,
-                pan_id: core.nib.pan_id,
-                short_address: core.nib.network_address,
-                promiscuous: self.state.hack_disable_tx,
-            };
-            core.rejoin = Some(ActiveRejoin {
-                rejoin: Rejoin::new(config, now),
-                radio,
-            });
+        if self.rejoining.swap(true, AtomicOrdering::AcqRel) {
+            tracing::debug!("Not starting a rejoin: one runs");
+            return;
         }
 
         let arc_self = self
@@ -107,16 +77,39 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .expect("Unable to upgrade self reference");
 
         self.push_tasklet(async move {
-            match arc_self.run_rejoin().await {
-                Ok(Ok(())) => tracing::info!("Rejoined the network"),
-                Ok(Err(error)) => tracing::warn!("Rejoin failed: {error:?}"),
-                Err(error) => tracing::warn!("Rejoin stopped: {error}"),
-            }
+            arc_self.rejoin_until_rejoined(trust_center_lost).await;
+            arc_self.rejoining.store(false, AtomicOrdering::Release);
         });
     }
 
-    /// Run the rejoin to its end, then take its identity, or give the radio ours back.
-    async fn run_rejoin(&self) -> Result<Result<(), RejoinError>, StackError> {
+    /// Rejoin until a rejoin succeeds, waiting longer after each failure. We keep the
+    /// network throughout and never leave it on our own.
+    async fn rejoin_until_rejoined(&self, trust_center_lost: bool) {
+        let mut delay = self.tunables.rejoin_retry_initial_delay();
+        loop {
+            match self.run_rejoin(trust_center_lost).await {
+                Ok(Ok(())) => {
+                    tracing::info!("Rejoined the network");
+                    return;
+                }
+                Ok(Err(error)) => tracing::warn!("Rejoin failed: {error:?}, retrying in {delay:?}"),
+                Err(StackError::Radio(error)) => {
+                    tracing::warn!("Rejoin failed: {error}, retrying in {delay:?}");
+                }
+                Err(StackError::ShutDown(_)) => return,
+            }
+
+            R::sleep(delay).await;
+            delay = (delay * 2).min(self.tunables.rejoin_retry_max_delay());
+        }
+    }
+
+    /// Run one rejoin to its end, then take its identity, or give the radio ours back.
+    async fn run_rejoin(
+        &self,
+        trust_center_lost: bool,
+    ) -> Result<Result<(), RejoinError>, StackError> {
+        self.begin_rejoin(trust_center_lost);
         let outcome = self.drive_rejoin().await;
         self.core().rejoin = None;
 
@@ -133,6 +126,123 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 self.apply_radio_configuration().await?;
                 Err(error.into())
             }
+        }
+    }
+
+    #[allow(clippy::significant_drop_tightening)] // the rejoin is built under the core lock
+    fn begin_rejoin(&self, trust_center_lost: bool) {
+        let now = self.core_now();
+        let mut guard = self.core();
+        let core = &mut *guard;
+
+        let trust_center = core.aib.trust_center_address;
+        let centralized = trust_center != NO_TRUST_CENTER
+            && core
+                .aib
+                .aps_security
+                .device_key(trust_center)
+                .is_some_and(|key| key.attributes == KeyAttributes::Verified);
+        // `apsChannelMaskList` limits the channels the network may have moved to
+        let channel_mask = core.aib.channel_mask;
+
+        let config = RejoinConfig {
+            extended_pan_id: core.nib.extended_pan_id,
+            pan_id: core.nib.pan_id,
+            network_address: core.nib.network_address,
+            channel: core.nib.channel,
+            centralized,
+            trust_center_lost,
+            primary_channels: ChannelMask(ChannelMask::BDB_PRIMARY.0 & channel_mask),
+            secondary_channels: ChannelMask(ChannelMask::BDB_SECONDARY.0 & channel_mask),
+            scan_duration: SCAN_DURATION,
+        };
+        let radio = RadioSetup {
+            channel: core.nib.channel,
+            pan_id: core.nib.pan_id,
+            short_address: core.nib.network_address,
+            promiscuous: self.state.hack_disable_tx,
+        };
+        core.rejoin = Some(ActiveRejoin {
+            rejoin: Rejoin::new(config, now),
+            radio,
+        });
+    }
+
+    /// BDB 7.3: check that the trust center answers, a link status period after the
+    /// stack starts and then every 24 hours. Contact is lost when it does not answer
+    /// three node descriptor requests in a row (BDB 7.3.3).
+    pub(super) async fn trust_center_contact_task(&self) {
+        R::sleep(self.tunables.link_status_period()).await;
+
+        loop {
+            if !self.rejoining.load(AtomicOrdering::Acquire) && !self.trust_center_answers().await {
+                tracing::warn!("Lost contact with the trust center");
+                self.start_rejoin(true);
+            }
+
+            R::sleep(TRUST_CENTER_CONTACT_INTERVAL).await;
+        }
+    }
+
+    /// BDB 7.3: the requests are APS-secured. The responses need not be.
+    async fn trust_center_answers(&self) -> bool {
+        let trust_center = self.core().aib.trust_center_address;
+
+        for attempt in 1..=TRUST_CENTER_CONTACT_ATTEMPTS {
+            let tsn = self.next_aps_counter();
+            *self.trust_center_contact_tsn.lock() = Some(tsn);
+
+            let request = NodeDescReq {
+                nwk_addr_of_interest: TRUST_CENTER_NWK,
+            };
+            match self.send_zdp_unicast(TRUST_CENTER_NWK, tsn, request, Some(trust_center)) {
+                Ok(_) => {
+                    if self.trust_center_answered(tsn).await {
+                        return true;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Failed to ask the trust center for its node descriptor: {err}");
+                }
+            }
+
+            tracing::debug!(
+                "No node descriptor from the trust center, attempt \
+                 {attempt}/{TRUST_CENTER_CONTACT_ATTEMPTS}"
+            );
+        }
+
+        false
+    }
+
+    /// Wait up to apsSecurityTimeOutPeriod for the response to the request `tsn`.
+    async fn trust_center_answered(&self, tsn: u8) -> bool {
+        let deadline = self.core_now() + APS_SECURITY_TIMEOUT;
+        loop {
+            if *self.trust_center_contact_tsn.lock() != Some(tsn) {
+                return true;
+            }
+            if self
+                .timeout_at_core(deadline, self.trust_center_contact_wake.notified())
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
+    /// A Node_Desc_rsp from the trust center, for the contact check.
+    pub(super) fn handle_trust_center_contact_rsp(&self, asdu: &[u8]) {
+        let Ok((tsn, _)) = NodeDescRsp::deserialize(asdu) else {
+            return;
+        };
+
+        let mut awaited = self.trust_center_contact_tsn.lock();
+        if *awaited == Some(tsn) {
+            *awaited = None;
+            drop(awaited);
+            self.trust_center_contact_wake.notify_one();
         }
     }
 

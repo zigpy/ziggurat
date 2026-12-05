@@ -12,6 +12,7 @@ use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
 use ziggurat_zigbee::aps::key_exchange::TrustCenterKeyExchange;
 use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
+use ziggurat_zigbee::constants::NO_TRUST_CENTER;
 use ziggurat_zigbee::zcl::application::Application;
 use ziggurat_zigbee::zdp::descriptors::Descriptors;
 
@@ -921,6 +922,13 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     leave_wake: Notify,
     /// Wakes our rejoin when a rejoin response or the network key came
     rejoin_wake: Notify,
+    /// Set from the start of our rejoin until it succeeds, including the waits between
+    /// attempts
+    rejoining: AtomicBool,
+    /// The TSN of the node descriptor request the trust center contact check waits on
+    trust_center_contact_tsn: Mutex<Option<u8>>,
+    /// Wakes the trust center contact check when its response came
+    trust_center_contact_wake: Notify,
 
     /// Wakes the many-to-one route request task when its next advertisement moved
     /// earlier
@@ -1109,6 +1117,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             key_exchange_wake: Notify::new(),
             leave_wake: Notify::new(),
             rejoin_wake: Notify::new(),
+            rejoining: AtomicBool::new(false),
+            trust_center_contact_tsn: Mutex::new(None),
+            trust_center_contact_wake: Notify::new(),
             mtorr_wake: Notify::new(),
             concentrator_changed: Notify::new(),
             link_status_received: Notify::new(),
@@ -1493,6 +1504,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.spawn_tracked(|arc_self| async move {
             arc_self.address_conflict_task().await;
         })?;
+
+        // BDB 7.3: a router on a centralized network checks that it reaches the trust
+        // center, and rejoins when it does not
+        let checks_trust_center = {
+            let core = self.core();
+            core.nib.device_type == NwkDeviceType::Router
+                && core.aib.trust_center_address != NO_TRUST_CENTER
+                && core.trust_center.is_none()
+        };
+        if checks_trust_center {
+            self.spawn_tracked(|arc_self| async move {
+                arc_self.trust_center_contact_task().await;
+            })?;
+        }
 
         Ok(())
     }
