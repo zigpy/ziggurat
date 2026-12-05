@@ -97,9 +97,9 @@ pub struct Policy {
     pub max_source_route: u8,
     /// The highest outgoing cost to a source route's first hop we send over.
     pub source_route_max_first_hop_cost: u8,
-    /// How long after a router child associates or rejoins we send to it directly
-    /// when no route is known.
-    pub new_router_child_window: Duration,
+    /// How long after a router child attaches to us, or we to our parent, we send to it
+    /// directly when no route is known.
+    pub attachment_window: Duration,
     /// The highest link cost to a neighbor we send to directly, with no route.
     pub direct_max_link_cost: u8,
 }
@@ -116,7 +116,8 @@ pub fn is_direct_neighbor(neighbors: &Neighbors, destination: Nwk, max_link_cost
 }
 
 /// Whether we send to `destination` directly, with no route: our end device child, a
-/// neighbor over a good link, or a router child that just attached.
+/// neighbor over a good link, a router child that just attached, or our parent while
+/// we just attached.
 pub fn reaches_directly(
     neighbors: &Neighbors,
     destination: Nwk,
@@ -125,11 +126,8 @@ pub fn reaches_directly(
 ) -> bool {
     neighbors.end_device_child_eui64(destination).is_some()
         || is_direct_neighbor(neighbors, destination, policy.direct_max_link_cost)
-        || neighbors.is_recently_attached_router_child(
-            destination,
-            now,
-            policy.new_router_child_window,
-        )
+        || neighbors.is_recently_attached_router_child(destination, now, policy.attachment_window)
+        || neighbors.is_recently_attached_parent(destination, now, policy.attachment_window)
 }
 
 /// Resolve the MAC next hop for a unicast.
@@ -311,11 +309,15 @@ fn route(
     // A router child that just attached has sent no link status yet, send to it
     // directly for a short time
     if !policy.force_route_discovery
-        && neighbors.is_recently_attached_router_child(
-            destination,
-            now,
-            policy.new_router_child_window,
-        )
+        && neighbors.is_recently_attached_router_child(destination, now, policy.attachment_window)
+    {
+        return NextHop::Resolved(destination);
+    }
+
+    // Our parent, while we just attached, has not heard a link status from us yet: send
+    // to it directly for a short time
+    if !policy.force_route_discovery
+        && neighbors.is_recently_attached_parent(destination, now, policy.attachment_window)
     {
         return NextHop::Resolved(destination);
     }

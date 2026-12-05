@@ -72,6 +72,8 @@ pub struct Joined {
     pub update_id: u8,
     pub network_address: Nwk,
     pub parent: Nwk,
+    /// From the source of the parent's association response.
+    pub parent_ieee: Eui64,
     pub depth: u8,
     pub network_key: Key,
     pub network_key_seq_number: u8,

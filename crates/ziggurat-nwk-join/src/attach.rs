@@ -48,6 +48,7 @@ enum State {
     },
     AwaitingKey {
         address: Nwk,
+        parent_ieee: Eui64,
         deadline: Instant,
     },
 }
@@ -148,15 +149,20 @@ impl Attach {
         actions: &mut VecDeque<Action>,
     ) -> Option<Result<Joined, AttachError>> {
         match self.state {
-            State::AwaitingKey { address, .. } => {
-                let joined = self.network_key(frame, address, ieee_address, tc_link_key)?;
+            State::AwaitingKey {
+                address,
+                parent_ieee,
+                ..
+            } => {
+                let joined =
+                    self.network_key(frame, address, parent_ieee, ieee_address, tc_link_key)?;
                 Some(Ok(joined))
             }
             State::RequestSent
             | State::ResponseWait { .. }
             | State::PollSent
             | State::AwaitingResponse { .. } => {
-                let (address, status) = association_response(frame, ieee_address)?;
+                let (address, parent_ieee, status) = association_response(frame, ieee_address)?;
 
                 if status != Ieee802154AssociationStatus::AssociationSuccessful {
                     return Some(Err(AttachError::Denied(status)));
@@ -171,6 +177,7 @@ impl Attach {
                 }));
                 self.state = State::AwaitingKey {
                     address,
+                    parent_ieee,
                     deadline: now + APS_SECURITY_TIMEOUT,
                 };
                 None
@@ -185,6 +192,7 @@ impl Attach {
         &self,
         frame: &Ieee802154Frame<&[u8]>,
         address: Nwk,
+        parent_ieee: Eui64,
         ieee_address: Eui64,
         tc_link_key: &Key,
     ) -> Option<Joined> {
@@ -245,6 +253,7 @@ impl Attach {
             update_id: self.parent.update_id,
             network_address: address,
             parent: self.parent.address,
+            parent_ieee,
             depth: (self.parent.depth + 1).min(MAX_DEPTH),
             network_key: descriptor.key,
             network_key_seq_number: descriptor.sequence_number,
@@ -253,11 +262,13 @@ impl Attach {
     }
 }
 
-/// The address and status from an association response addressed to us.
+/// The address we are given, the parent's extended address and the status, from an
+/// association response addressed to us. 802.15.4 7.5.3 sends it from the parent's
+/// extended address.
 fn association_response(
     frame: &Ieee802154Frame<&[u8]>,
     ieee_address: Eui64,
-) -> Option<(Nwk, Ieee802154AssociationStatus)> {
+) -> Option<(Nwk, Eui64, Ieee802154AssociationStatus)> {
     let Ieee802154Frame::Command(command_frame) = frame else {
         return None;
     };
@@ -268,6 +279,13 @@ fn association_response(
     else {
         return None;
     };
+    let Some(Ieee802154Address::Eui64(parent_ieee)) = command_frame.header.src_address else {
+        return None;
+    };
 
-    Some((response.short_address, response.association_status))
+    Some((
+        response.short_address,
+        parent_ieee,
+        response.association_status,
+    ))
 }

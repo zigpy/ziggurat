@@ -121,8 +121,8 @@ pub struct TableEntry {
     // Spec-expected field: `pub router_age: u16`, we instead keep track of a timestamp
     pub router_added_timestamp: Instant,
 
-    /// When the device last associated or rejoined through us. `None` for neighbors that
-    /// never attached to us.
+    /// When the device last associated or rejoined through us, or when we joined
+    /// through it as our parent. `None` for neighbors with no attachment between us.
     pub attached_at: Option<Instant>,
 
     pub router_connectivity: u8,
@@ -133,10 +133,10 @@ pub struct TableEntry {
 }
 
 impl TableEntry {
-    /// Whether our link status lists this neighbor: a router we have heard from. A
-    /// neighbor without a sample has no cost to report.
+    /// Whether our link status lists this neighbor: a router or the coordinator we have
+    /// heard from. A neighbor without a sample has no cost to report.
     pub fn is_in_link_status(&self) -> bool {
-        self.device_type == NwkDeviceType::Router && !self.lqas.is_empty()
+        self.device_type != NwkDeviceType::EndDevice && !self.lqas.is_empty()
     }
 
     pub fn incoming_link_cost(&self) -> u8 {
@@ -166,7 +166,7 @@ pub enum Relationship {
 }
 
 /// The attachment-time identity of a joining or rejoining child, for
-/// [`Neighbors::upsert_child`].
+/// [`Neighbors::upsert_child`], or of the parent we joined through.
 #[derive(Debug)]
 pub struct ChildDescriptor {
     pub eui64: Eui64,
@@ -291,6 +291,17 @@ impl Neighbors {
             entry.network_address == nwk
                 && entry.device_type == NwkDeviceType::Router
                 && entry.is_child()
+                && entry
+                    .attached_at
+                    .is_some_and(|attached_at| now < attached_at + window)
+        })
+    }
+
+    /// Whether `nwk` is our parent and we joined through it within `window`.
+    pub fn is_recently_attached_parent(&self, nwk: Nwk, now: Instant, window: Duration) -> bool {
+        self.table.values().any(|entry| {
+            entry.network_address == nwk
+                && entry.relationship == Relationship::Parent
                 && entry
                     .attached_at
                     .is_some_and(|attached_at| now < attached_at + window)
@@ -597,6 +608,27 @@ impl Neighbors {
         self.upsert(child, now, Some(now), activity);
     }
 
+    /// Spec 3.6.1.6.1.1: keep the neighbor we just joined through as our parent. Unlike
+    /// a child, it is not stored.
+    pub fn add_parent(
+        &mut self,
+        eui64: Eui64,
+        network_address: Nwk,
+        device_type: NwkDeviceType,
+        now: Instant,
+        activity: ActivityParams,
+    ) {
+        let parent = ChildDescriptor {
+            eui64,
+            network_address,
+            device_type,
+            rx_on_when_idle: true,
+            device_timeout: None,
+            relationship: Relationship::Parent,
+        };
+        self.upsert(parent, now, Some(now), activity);
+    }
+
     /// Seed a child entry restored by the client on startup. Unlike a device that
     /// associates or rejoins, a restored child did not just attach to us.
     pub fn restore_child(
@@ -703,7 +735,7 @@ impl Neighbors {
     pub fn any_live_router_link(&self) -> bool {
         self.table
             .values()
-            .any(|entry| entry.device_type == NwkDeviceType::Router && entry.outgoing_cost > 0)
+            .any(|entry| entry.device_type != NwkDeviceType::EndDevice && entry.outgoing_cost > 0)
     }
 
     /// The earliest end device child keepalive deadline, for scheduling the eviction
@@ -734,7 +766,7 @@ impl Neighbors {
     }
 
     fn relays_broadcasts(entry: &TableEntry, max_link_cost: u8) -> bool {
-        entry.device_type == NwkDeviceType::Router
+        entry.device_type != NwkDeviceType::EndDevice
             && (1..=max_link_cost).contains(&entry.outgoing_cost)
             && (1..=max_link_cost).contains(&entry.incoming_link_cost())
     }
