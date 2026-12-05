@@ -4,8 +4,8 @@ use ziggurat_ieee_802154::{TooLong, write_frame};
 use ziggurat_zigbee::aps::asdu::AsduWriter;
 use ziggurat_zigbee::aps::frame::{
     ApsAckFrame, ApsAckFrameControl, ApsCommandFrame, ApsCommandFrameCommand, ApsDataFrame,
-    ApsDataHeader, ApsDeliveryMode, ApsFrameControl, ApsFrameType, Asdu, EncryptedApsAckFrame,
-    EncryptedApsCommandFrame, EncryptedApsDataFrame,
+    ApsDataHeader, ApsDeliveryMode, ApsFrameControl, ApsFrameType, ApsStandardKeyType, Asdu,
+    EncryptedApsAckFrame, EncryptedApsCommandFrame, EncryptedApsDataFrame,
 };
 use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::nwk::frame::{
@@ -558,6 +558,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let is_trust_center = self.is_trust_center(&self.core());
 
         match &command_frame.command {
+            ApsCommandFrameCommand::TransportKey(cmd)
+                if cmd.standard_key_type == ApsStandardKeyType::TrustCenterLinkKey
+                    && !is_trust_center =>
+            {
+                self.handle_trust_center_link_key(cmd, aps_source_ieee, applied_key);
+            }
             ApsCommandFrameCommand::TransportKey(cmd) => {
                 tracing::warn!("Ignoring transport key from {source:?}: {cmd:?}");
             }
@@ -588,7 +594,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 tracing::warn!("Ignoring switch key from {source:?}: {cmd:?}");
             }
             ApsCommandFrameCommand::Tunnel(cmd) => {
-                tracing::warn!("Tunnel command from {source:?} is not yet handled: {cmd:?}");
+                self.handle_tunnel(nwk_frame, cmd, command_frame.frame_control.security);
             }
             ApsCommandFrameCommand::VerifyKey(cmd) => {
                 if is_trust_center {
@@ -598,7 +604,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 }
             }
             ApsCommandFrameCommand::ConfirmKey(cmd) => {
-                tracing::warn!("Ignoring confirm key from {source:?}: {cmd:?}");
+                if is_trust_center {
+                    tracing::warn!("Ignoring confirm key from {source:?}: {cmd:?}");
+                } else {
+                    self.handle_confirm_key(cmd, aps_source_ieee, applied_key);
+                }
             }
         }
     }

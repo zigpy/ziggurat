@@ -43,13 +43,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) {
         // Not every radio filters by address. Without this check, a data poll sent to a
         // parent in another PAN looks like a poll from an unknown child of ours.
-        let (pan_id, network_address, device_type) = {
+        let (pan_id, network_address) = {
             let core = self.core();
-            (
-                core.nib.pan_id,
-                core.nib.network_address,
-                core.nib.device_type,
-            )
+            (core.nib.pan_id, core.nib.network_address)
         };
 
         match command_frame.header.dest_pan_id {
@@ -92,14 +88,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             ziggurat_ieee_802154::Ieee802154CommandPayload::AssociationRequest(
                 ieee802154_association_request_command,
             ) => {
-                if device_type == NwkDeviceType::Coordinator {
-                    self.process_802154_association_request(
-                        command_frame,
-                        ieee802154_association_request_command,
-                    );
-                } else {
-                    tracing::debug!("Ignoring association request: not the coordinator");
-                }
+                // Accepted only while we permit joining
+                self.process_802154_association_request(
+                    command_frame,
+                    ieee802154_association_request_command,
+                );
             }
             ziggurat_ieee_802154::Ieee802154CommandPayload::DataRequest(_) => {
                 self.handle_data_request(command_frame, acked_frame_pending);

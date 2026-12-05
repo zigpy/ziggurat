@@ -112,6 +112,8 @@ pub enum RequestCommand {
     SetNetworkManager = 0x50,
     SetChannelMask = 0x51,
     LoadChildren = 0x52,
+    // Joining a network as a router.
+    Steer = 0x53,
     SetTrustCenterAddress = 0x54,
 }
 
@@ -201,6 +203,9 @@ pub enum Status {
     RadioError = 0x30,
     NetworkStartFailed = 0x31,
     ScanFailed = 0x32,
+    /// Steering joined no network, or the joined network's trust center link key
+    /// exchange failed and the network was left again.
+    JoinFailed = 0x33,
     // Device-side failures.
     /// The device built a reply exceeding [`MAX_FRAME`].
     ResponseTooLarge = 0x40,
@@ -821,6 +826,27 @@ pub struct TrustCenterAddressPayload {
     pub ieee_address: Eui64,
 }
 
+/// Off-network steering (BDB 9.8): scan, join a network as a router, and start it.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct SteerPayload {
+    pub ieee_address: Eui64,
+    /// The trust center link key to join with: the well-known key, or one derived from
+    /// an install code
+    pub tc_link_key: Key,
+    /// Join only the network with `extended_pan_id`
+    pub has_extended_pan_id: bool,
+    pub reserved: u7,
+    pub extended_pan_id: Eui64,
+    /// `bdbcfPrimaryChannelList`, one bit per channel
+    pub primary_channels: u32,
+    /// `bdbcfSecondaryChannelList`, scanned when no network on the primary channels
+    /// could be joined
+    pub secondary_channels: u32,
+    /// `bdbcfScanDuration`: each channel is scanned for 15.36 ms * (2^n + 1)
+    pub scan_duration: u8,
+}
+
 /// Set the radio's transmit power in dBm. A running network takes it at once; otherwise
 /// it is stored for the next start.
 #[abstract_bits]
@@ -1139,6 +1165,7 @@ pub enum Request {
     SetNetworkManager(NetworkManagerPayload),
     SetChannelMask(ChannelMaskPayload),
     SetTrustCenterAddress(TrustCenterAddressPayload),
+    Steer(SteerPayload),
 }
 
 impl Request {
@@ -1199,6 +1226,7 @@ impl Request {
             RequestCommand::SetNetworkManager => Self::SetNetworkManager(require(payload)?),
             RequestCommand::SetChannelMask => Self::SetChannelMask(require(payload)?),
             RequestCommand::SetTrustCenterAddress => Self::SetTrustCenterAddress(require(payload)?),
+            RequestCommand::Steer => Self::Steer(require(payload)?),
         })
     }
 }

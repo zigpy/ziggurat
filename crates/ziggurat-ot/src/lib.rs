@@ -316,13 +316,13 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     let phy = Arc::new(OtLinkPhy::new(&LINK_OPS));
 
     // The client answers ZCL for the coordinator: the stack serves no endpoints
-    let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime, _>::new(
+    let ziggurat = Ziggurat::<_, EmbassyRuntime, _>::new(
         phy,
         EmbassySpawner::new(spawner),
         Application::default,
         // The client keeps the network's state and writes it in before each start
         VirtualNvram::new,
-    ));
+    );
     // The NVRAM starts empty: no network starts until a client writes one in
     match ziggurat.start().await {
         Ok(_) | Err(StartError::NoNetwork) => {}

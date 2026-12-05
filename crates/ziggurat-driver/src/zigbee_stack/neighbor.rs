@@ -4,14 +4,16 @@ use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 
+use ziggurat_zigbee::aps::frame::ApsUpdateDeviceStatus;
 use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand, NwkLinkStatusCommand};
 use ziggurat_zigbee::nwk::frame::{
-    BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame,
+    BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame, is_broadcast,
 };
 use ziggurat_zigbee::nwk::next_hop;
 
 use super::TrafficClass;
+use super::authorization::Authorization;
 
 use super::{
     Broadcast, DeliveryError, DeviceLeaveReason, EnqueueError, NwkSecurityMode, SendHandle,
@@ -325,14 +327,23 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         sent.handed_off().await
     }
 
-    /// Zigbee spec 3.6.1.10.3: a device announces that it is leaving the network, or
-    /// asks us to leave (which a coordinator ignores).
+    /// Spec 3.6.1.11.3: a device announces that it is leaving the network, or asks us
+    /// to leave.
     pub(super) fn handle_leave(&self, nwk_frame: &NwkFrame, leave_cmd: NwkLeaveCommand) {
         let source = nwk_frame.nwk_header.source;
 
         if leave_cmd.request {
-            // Spec 3.6.1.10.3.1: coordinators drop leave requests
-            tracing::warn!("Ignoring leave request from {source:?}: {leave_cmd:?}");
+            // Spec 3.6.1.11.3.1: only a router accepts a leave request, and only a
+            // unicast one
+            if self.core().nib.device_type == NwkDeviceType::Coordinator
+                || is_broadcast(nwk_frame.nwk_header.destination)
+            {
+                tracing::warn!("Ignoring leave request from {source:?}: {leave_cmd:?}");
+                return;
+            }
+
+            tracing::info!("Asked to leave by {source:?}: {leave_cmd:?}");
+            self.leave_on_request(leave_cmd.rejoin, leave_cmd.remove_children, None);
             return;
         }
 
@@ -347,7 +358,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .or_else(|| self.core().nib.address_map.eui64_for(source));
 
         if let Some(source_ieee) = source_ieee {
-            self.core().nib.neighbors.remove(source_ieee);
+            let was_child = self.core().nib.neighbors.remove(source_ieee);
+
+            // Spec 4.6.3.6.2: a child that leaves for good is reported to a remote
+            // trust center
+            if let Authorization::Remote(trust_center) = self.authorization()
+                && was_child
+                && !leave_cmd.rejoin
+            {
+                self.send_update_device(
+                    trust_center,
+                    source,
+                    source_ieee,
+                    ApsUpdateDeviceStatus::DeviceLeft,
+                );
+            }
         }
 
         // The address map entry and any negotiated link key are kept around so that the
@@ -362,5 +387,42 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 rejoin: leave_cmd.rejoin,
             },
         });
+    }
+
+    /// Spec 3.6.1.11.1: leave the network on a validated request, once `reply` (the
+    /// answer to the request, if any) is on air. With `rejoin` we stay: the spec lets a
+    /// device that is asked to rejoin do so, but does not require it. Otherwise the
+    /// network is stopped and erased, as `leave_requested` tells the owner of the stack.
+    pub(super) fn leave_on_request(
+        &self,
+        rejoin: bool,
+        remove_children: bool,
+        reply: Option<SendHandle>,
+    ) {
+        let stack = self
+            .self_weak
+            .upgrade()
+            .expect("Unable to upgrade self reference");
+
+        self.push_tasklet(async move {
+            if let Some(reply) = reply {
+                let _ = reply.handed_off().await;
+            }
+            if let Err(err) = stack.broadcast_leave(rejoin, remove_children).await {
+                tracing::warn!("Failed to announce the leave: {err}");
+            }
+
+            if rejoin {
+                tracing::info!("Asked to rejoin, staying on the network");
+            } else {
+                stack.leave_wake.notify_one();
+            }
+        });
+    }
+
+    /// Wait until a remote device made us leave the network for good. The owner of the
+    /// stack then stops it and erases the network.
+    pub async fn leave_requested(&self) {
+        self.leave_wake.notified().await;
     }
 }

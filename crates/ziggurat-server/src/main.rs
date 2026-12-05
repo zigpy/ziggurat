@@ -446,13 +446,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // The client answers ZCL for the coordinator: the stack serves no endpoints
-        let ziggurat = Arc::new(Ziggurat::new(
+        let ziggurat = Ziggurat::new(
             phy,
             TokioSpawner::default(),
             Application::default,
             // The client keeps the network's state and writes it in before each start
             VirtualNvram::new,
-        ));
+        );
         // The NVRAM starts empty: no network starts until a client writes one in
         match ziggurat.start().await {
             Ok(_) | Err(StartError::NoNetwork) => {}

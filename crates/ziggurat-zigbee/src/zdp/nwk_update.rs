@@ -7,6 +7,7 @@ use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 
 use super::{MgmtNwkUpdateNotify, MgmtNwkUpdateReq, ZdpStatus};
+use crate::constants::NO_TRUST_CENTER;
 
 /// Channel page 0 holds the 2.4 GHz channels 11 to 26, one mask bit each (spec Table
 /// 3-7). The five high bits of a mask hold the channel page.
@@ -17,9 +18,6 @@ const CHANNEL_BITS: u32 = !CHANNEL_PAGE_BITS;
 /// 802.15.4 `aBaseSuperframeDuration`, and the 2.4 GHz symbol period.
 const BASE_SUPERFRAME_DURATION_SYMBOLS: u64 = 960;
 const SYMBOL_PERIOD_MICROS: u64 = 16;
-
-/// `apsTrustCenterAddress` in a distributed security network, which has no trust center.
-const DISTRIBUTED_TRUST_CENTER_ADDRESS: Eui64 = Eui64([0xFF; 8]);
 
 /// The largest ScanCount a request may carry. R23.2 allows one (spec 2.4.3.3.9), but
 /// earlier revisions allow five.
@@ -97,9 +95,7 @@ impl NwkUpdate {
 
                 // Spec 2.4.3.3.9.2 step 4a: in a network with a trust center, the
                 // manager is the coordinator
-                if trust_center_address != DISTRIBUTED_TRUST_CENTER_ADDRESS
-                    && manager != Nwk(0x0000)
-                {
+                if trust_center_address != NO_TRUST_CENTER && manager != Nwk(0x0000) {
                     return None;
                 }
 
@@ -209,13 +205,7 @@ mod tests {
             None
         );
         assert_eq!(
-            NwkUpdate::from_request(
-                &manager_update,
-                true,
-                false,
-                0,
-                DISTRIBUTED_TRUST_CENTER_ADDRESS
-            ),
+            NwkUpdate::from_request(&manager_update, true, false, 0, NO_TRUST_CENTER),
             Some(NwkUpdate::UpdateManager {
                 channel_mask: 1 << 15,
                 manager: Nwk(0x1234),
