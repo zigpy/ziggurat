@@ -24,9 +24,9 @@ use ziggurat_zigbee::sends::{Unicast as UnicastRecord, UnroutedUnicast};
 
 use super::{
     AddrConflictSource, Broadcast, Confirm, CoreGuard, DeliveryError, EnqueueError,
-    FailedNwkUnicast, Frame, MAX_DEPTH, Nib, NwkSecurityMode, PROTOCOL_VERSION, RouteDirective,
-    Schedule, SendHandle, SendId, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore,
-    ZigbeeNotification, ZigbeeStack,
+    FailedNwkUnicast, Frame, MAX_DEPTH, Nib, NwkSecurityMode, PROTOCOL_VERSION, PersistedKey,
+    RouteDirective, Schedule, SendHandle, SendId, SendMode, TxPolicy, TxPriority, Unicast,
+    ZigbeeCore, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -60,7 +60,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     pub(super) fn forget_nwk_state_in(&self, mut core: CoreGuard<'_>, nwk: Nwk) {
         let network_address = core.nib.network_address;
-        core.nib.routing.forget(
+        let removed_record = core.nib.routing.forget(
             network_address,
             nwk,
             self.core_now(),
@@ -68,6 +68,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         );
         core.sends.fail_unrouted(nwk);
         self.commit_sends(core);
+
+        if removed_record {
+            self.mark_dirty(PersistedKey::SourceRoute(nwk));
+        }
     }
 
     /// Filter broadcast frames based on the NWK broadcast transaction table
@@ -276,11 +280,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         .routing
                         .store_route_record(source, cmd.relays.clone());
 
-                    if change.source {
-                        self.push_notification(ZigbeeNotification::RouteRecord {
-                            destination: source,
-                            relays: cmd.relays.clone(),
-                        });
+                    // The routes to the relays it implies are stored as their own
+                    // entries, so a restore needs no order
+                    if change.any {
+                        for destination in
+                            core::iter::once(source).chain(cmd.relays.iter().copied())
+                        {
+                            self.mark_dirty(PersistedKey::SourceRoute(destination));
+                        }
                     }
 
                     // Sends held for the device, or for a relay on its path, can now be
@@ -519,10 +526,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Give the frame the auxiliary header for this attempt and return the key to
     /// encrypt it with, or `None` for a frame sent unsecured.
-    fn secure_nwk_frame(&self, nwk_frame: &mut NwkFrame, security: NwkSecurityMode) -> Option<Key> {
+    async fn secure_nwk_frame(
+        &self,
+        nwk_frame: &mut NwkFrame,
+        security: NwkSecurityMode,
+    ) -> Option<Key> {
         if security == NwkSecurityMode::NetworkKey {
             // The encryption frame counter always increments
-            nwk_frame.aux_header = Some(self.outgoing_aux_header(self.next_nwk_frame_counter()));
+            let frame_counter = self.next_nwk_frame_counter().await;
+            nwk_frame.aux_header = Some(self.outgoing_aux_header(frame_counter));
 
             Some(self.core().nib.nwk_security.network_key())
         } else {
@@ -661,7 +673,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         security: NwkSecurityMode,
         frame_pending: bool,
     ) -> Result<(), DeliveryError> {
-        let key = self.secure_nwk_frame(nwk_frame, security);
+        let key = self.secure_nwk_frame(nwk_frame, security).await;
         let mut ieee802154_frame = self.build_unicast_802154_data_frame(
             next_hop_address,
             OutgoingNwkFrame {
@@ -747,6 +759,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         if self.core().nib.routing.remove_route_record(destination) {
             tracing::info!("Removed source route to {destination:?} after delivery failure");
+            self.mark_dirty(PersistedKey::SourceRoute(destination));
         }
 
         // Expired indirect transactions to our own sleepy children are not routing
@@ -902,7 +915,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         nwk_frame: &mut NwkFrame,
         security: NwkSecurityMode,
     ) -> Result<(), DeliveryError> {
-        let key = self.secure_nwk_frame(nwk_frame, security);
+        let key = self.secure_nwk_frame(nwk_frame, security).await;
 
         let (ieee802154_sequence_number, pan_id, network_address) = {
             let core = self.core();

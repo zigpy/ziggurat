@@ -18,7 +18,8 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
-use ziggurat_driver::ziggurat::Ziggurat;
+use ziggurat_driver::virtual_nvram::VirtualNvram;
+use ziggurat_driver::ziggurat::{StartError, Ziggurat};
 use ziggurat_phy::RadioPhy;
 use ziggurat_phy_spinel::SpinelPhy;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
@@ -31,7 +32,7 @@ type Phy = SpinelPhy<TokioRuntime>;
 /// How long to wait before asking a starting RCP again.
 const STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-type HostServer = Server<Phy, TokioRuntime>;
+type HostServer = Server<Phy, TokioRuntime, VirtualNvram>;
 
 async fn listen(listen_addr: &str, server: Arc<HostServer>) -> std::io::Result<()> {
     match listen_addr.strip_prefix("unix:") {
@@ -449,7 +450,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             phy,
             TokioSpawner::default(),
             Application::default,
+            // The client keeps the network's state and writes it in before each start
+            VirtualNvram::new,
         ));
+        // The NVRAM starts empty: no network starts until a client writes one in
+        match ziggurat.start().await {
+            Ok(_) | Err(StartError::NoNetwork) => {}
+            Err(e) => return Err(e.into()),
+        }
+
         // The host cannot reboot: a hard reset resets the RCP
         let server = Arc::new(Server::new(ziggurat, "POSIX", None));
 

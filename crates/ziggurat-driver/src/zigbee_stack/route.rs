@@ -13,8 +13,8 @@ use ziggurat_zigbee::nwk::commands::{
 use ziggurat_zigbee::nwk::frame::{BROADCAST_ALL_ROUTERS_AND_COORDINATOR, NwkFrame};
 use ziggurat_zigbee::nwk::next_hop::{self, RouteRecord};
 
-use super::TrafficClass;
 use super::routing::RouteReplyDisposition;
+use super::{Persisted, PersistedKey, TrafficClass};
 
 use super::{
     AddrConflictSource, Broadcast, Confirm, Frame, NwkSecurityMode, SendHandle, SendMode, TxPolicy,
@@ -434,10 +434,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Become a concentrator, or stop being one. It takes effect at once: the first
     /// advertisement goes out right away, and frames stop being source-routed when it
     /// is turned off. Route records keep being stored either way, since devices send
-    /// them for as long as their many-to-one routes last.
+    /// them for as long as their many-to-one routes last. The setting is stored.
     pub fn set_concentrator(&self, enabled: bool) {
         self.core().nib.is_concentrator = enabled;
         self.concentrator_changed.notify_one();
+        // Nothing waits for it: a lost setting is set again by the client
+        drop(self.persist(Persisted::Concentrator(enabled)));
     }
 
     fn is_concentrator(&self) -> bool {
@@ -535,6 +537,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         "Removed failed route record to {:?}",
                         network_status_cmd.network_address
                     );
+                    self.mark_dirty(PersistedKey::SourceRoute(
+                        network_status_cmd.network_address,
+                    ));
                 }
 
                 self.note_route_error();
