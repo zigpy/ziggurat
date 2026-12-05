@@ -108,9 +108,9 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
 
     NetworkInfoPayload {
         state: NetworkState {
-            channel: core.mac.channel,
+            channel: core.nib.channel,
             nwk_update_id: core.nib.update_id,
-            pan_id: core.mac.pan_id,
+            pan_id: core.nib.pan_id,
             extended_pan_id: core.nib.extended_pan_id,
             nwk_address: core.nib.network_address,
             ieee_address: stack_state.ieee_address,
@@ -121,7 +121,7 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
             has_tclk_seed,
             tclk_seed,
             tclk_flavor,
-            tx_power: core.mac.tx_power.unwrap_or(0),
+            tx_power: stack.tx_power(),
             aps_frame_counter: aps_security.outgoing_frame_counter(),
         },
         key_count: aps_security.device_key_count() as u16,
@@ -159,8 +159,14 @@ pub fn child_entries<P: RadioPhy, R: Runtime>(stack: &ZigbeeStack<P, R>) -> Vec<
                 rx_on_when_idle: entry.rx_on_when_idle,
                 device_type: ChildDeviceType::EndDevice,
             },
+            timeout: entry.device_timeout.map_or(0, timeout_secs),
         })
         .collect()
+}
+
+/// A keepalive timeout on the wire, in seconds.
+fn timeout_secs(timeout: Duration) -> u32 {
+    u32::try_from(timeout.as_secs()).expect("a keepalive timeout fits in u32 seconds")
 }
 
 pub fn address_entries<P: RadioPhy, R: Runtime>(stack: &ZigbeeStack<P, R>) -> Vec<AddressEntry> {
@@ -199,24 +205,40 @@ pub(crate) fn key_table_state(payload: LoadKeyTablePayload) -> Vec<Persisted> {
         .collect()
 }
 
-/// The persisted state a `load_children` payload carries: children whose keepalive
-/// timeouts are unknown.
+/// The persisted state a `load_children` payload carries.
 pub(crate) fn children_state(payload: LoadChildrenPayload) -> Vec<Persisted> {
+    payload.entries.into_iter().map(child_state).collect()
+}
+
+/// The persisted state a `deprecated_load_children` payload carries: children whose
+/// keepalive timeouts are unknown.
+pub(crate) fn deprecated_children_state(payload: DeprecatedLoadChildrenPayload) -> Vec<Persisted> {
     payload
         .entries
         .into_iter()
-        .map(|entry| Persisted::Child {
-            ieee: entry.ieee,
-            nwk: entry.nwk,
-            device_type: match entry.flags.device_type {
-                ChildDeviceType::Router => NwkDeviceType::Router,
-                // Unknown restores as an end device (the safe frame-pending default).
-                ChildDeviceType::Unknown | ChildDeviceType::EndDevice => NwkDeviceType::EndDevice,
-            },
-            rx_on_when_idle: entry.flags.rx_on_when_idle,
-            timeout: None,
+        .map(|entry| {
+            child_state(ChildEntry {
+                ieee: entry.ieee,
+                nwk: entry.nwk,
+                flags: entry.flags,
+                timeout: 0,
+            })
         })
         .collect()
+}
+
+fn child_state(entry: ChildEntry) -> Persisted {
+    Persisted::Child {
+        ieee: entry.ieee,
+        nwk: entry.nwk,
+        device_type: match entry.flags.device_type {
+            ChildDeviceType::Router => NwkDeviceType::Router,
+            // Unknown restores as an end device (the safe frame-pending default).
+            ChildDeviceType::Unknown | ChildDeviceType::EndDevice => NwkDeviceType::EndDevice,
+        },
+        rx_on_when_idle: entry.flags.rx_on_when_idle,
+        timeout: (entry.timeout != 0).then(|| Duration::from_secs(u64::from(entry.timeout))),
+    }
 }
 
 /// The persisted state a `load_address_cache` payload carries.
@@ -673,6 +695,12 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
         ZigbeeNotification::ChannelMaskChanged { channel_mask } => {
             Notification::ChannelMaskChanged(ChannelMaskPayload {
                 channel_mask: *channel_mask,
+            })
+        }
+        ZigbeeNotification::ChildTimeout { ieee, timeout } => {
+            Notification::ChildTimeout(ChildTimeoutPayload {
+                ieee: *ieee,
+                timeout: timeout_secs(*timeout),
             })
         }
         ZigbeeNotification::ApsDecryptionFailure {

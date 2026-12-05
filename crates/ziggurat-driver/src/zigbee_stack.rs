@@ -23,7 +23,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering as AtomicOrdering};
 use core::time::Duration;
 use ziggurat_zigbee::debouncer::Debouncer;
 use ziggurat_zigbee::flat_map::FlatMap;
@@ -349,7 +349,13 @@ pub struct Broadcast {
 #[derive(Debug)]
 pub struct Nib {
     pub sequence_number: u8,
+    /// `nwkLogicalChannel`
+    pub channel: u8,
+    /// `nwkUpdateId`: identifies the current network settings, so it changes with the
+    /// channel and with the PAN ID
     pub update_id: u8,
+    /// `nwkPanId`
+    pub pan_id: PanId,
 
     /// `nwkNetworkAddress`
     pub network_address: Nwk,
@@ -422,23 +428,11 @@ pub struct Aib {
     pub channel_mask: u32,
 }
 
-/// Host-side mirror of the MAC PIB attributes we drive on the RCP. The MAC sub-layer
-/// physically lives on the radio coprocessor; these are our authoritative copies.
-#[derive(Debug)]
-pub struct MacState {
-    pub channel: u8,
-    pub ieee802154_sequence_number: u8,
-    pub pan_id: PanId,
-    /// The transmit power in dBm. `None` leaves the radio at its own power.
-    pub tx_power: Option<i8>,
-}
-
 /// The driver's unified mutable protocol state, behind a single lock.
 #[derive(Debug)]
 pub struct ZigbeeCore {
     pub nib: Nib,
     pub aib: Aib,
-    pub mac: MacState,
 
     /// Every outgoing frame the stack holds, from admission to its verdict. It lives
     /// under the core lock because its decisions read the core's tables: a send is
@@ -501,19 +495,33 @@ impl ZigbeeCore {
 /// Guard over the protocol [`ZigbeeCore`], obtained from [`ZigbeeStack::core`]. It encodes
 /// the single-lock discipline: it is `!Send`, so holding it across an `.await` is a
 /// compile-time error.
-pub struct CoreGuard<'a>(MutexGuard<'a, ZigbeeCore>);
+///
+/// Releasing it marks the children that joined, changed or left under it dirty, so the
+/// NVRAM stores or erases them whichever path changed them.
+pub struct CoreGuard<'a> {
+    core: MutexGuard<'a, ZigbeeCore>,
+    outbox: &'a Outbox,
+}
 
 impl Deref for CoreGuard<'_> {
     type Target = ZigbeeCore;
 
     fn deref(&self) -> &ZigbeeCore {
-        &self.0
+        &self.core
     }
 }
 
 impl DerefMut for CoreGuard<'_> {
     fn deref_mut(&mut self) -> &mut ZigbeeCore {
-        &mut self.0
+        &mut self.core
+    }
+}
+
+impl Drop for CoreGuard<'_> {
+    fn drop(&mut self) {
+        for eui64 in self.core.nib.neighbors.take_changed_children() {
+            self.outbox.mark_dirty(PersistedKey::Child(eui64));
+        }
     }
 }
 
@@ -585,7 +593,9 @@ impl State {
                 nib: Nib {
                     sequence_number: 0,
                     // Restored before the network starts
+                    channel: 0,
                     update_id: 0,
+                    pan_id: config.pan_id,
                     network_address: config.network_address,
                     extended_pan_id: config.extended_pan_id,
                     depth: match config.device_type {
@@ -615,13 +625,6 @@ impl State {
                     aps_security: ApsSecurity::new(config.tc_link_key.clone(), config.ieee_address),
                     trust_center_address: config.trust_center_address,
                     channel_mask: ALL_2400_MHZ_CHANNELS,
-                },
-                mac: MacState {
-                    // Restored before the network starts
-                    channel: 0,
-                    ieee802154_sequence_number: 0,
-                    pan_id: config.pan_id,
-                    tx_power: None,
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
@@ -743,6 +746,9 @@ pub enum ZigbeeNotification {
     /// The channel mask is about to change; the client persists it before the stack
     /// applies it
     ChannelMaskChanged { channel_mask: u32 },
+    /// An end device child's negotiated keepalive timeout; the client persists it to
+    /// restore the child with it
+    ChildTimeout { ieee: Eui64, timeout: Duration },
     /// A device left the network. The EUI64 is unknown when the leaving device never
     /// made it into the address map. `reason` records how we learned of the departure.
     DeviceLeft {
@@ -861,9 +867,9 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     notifications: Arc<Notifications>,
     pub raw_frame_rx: AsyncMutex<P::RxStream>,
     pub reset_rx: AsyncMutex<P::ResetStream>,
-    /// Held while a radio setting changes on the radio and in [`MacState`], and while
-    /// recovery programs the radio from [`MacState`]. Recovery then never programs an
-    /// old value over a new one.
+    /// Held while a radio setting changes on the radio and in the core, and while
+    /// recovery programs the radio from the core. Recovery then never programs an old
+    /// value over a new one.
     radio_settings: AsyncMutex<()>,
     /// Whether a network scan is collecting. The receive loop only queues beacons while
     /// this is set, so stray beacons outside a scan are dropped.
@@ -925,6 +931,10 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// Held from storing a change of the channel or the network manager until it is
     /// applied.
     network_change: AsyncMutex<()>,
+    /// The radio's MAC sequence number, shared with whatever else sends on the radio.
+    pub(crate) mac_sequence_number: Arc<AtomicU8>,
+    /// The radio's transmit power in dBm, shared with `Ziggurat`.
+    tx_power: Arc<Mutex<i8>>,
 
     /// Spawns and owns the stack's background tasks, so that a replaced stack can be fully
     /// stopped: a leaked background task would keep the replaced stack processing frames
@@ -959,7 +969,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Briefly lock the protocol core. See [`CoreGuard`] for the locking discipline the
     /// returned guard encodes.
     fn core(&self) -> CoreGuard<'_> {
-        CoreGuard(self.state.core.lock())
+        CoreGuard {
+            core: self.state.core.lock(),
+            outbox: &self.outbox,
+        }
     }
 
     /// The sans-io core's clock reads as microseconds since this stack started. This
@@ -1036,6 +1049,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         application: Application,
         tunables: Tunables,
         spawner: R::Spawner,
+        mac_sequence_number: Arc<AtomicU8>,
+        tx_power: Arc<Mutex<i8>>,
     ) -> Arc<Self> {
         let raw_frame_rx = radio.subscribe_rx();
         let reset_rx = radio.subscribe_reset();
@@ -1075,6 +1090,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             outbox: Arc::new(Outbox::default()),
             frame_counter_reserved: Notify::new(),
             network_change: AsyncMutex::new(()),
+            mac_sequence_number,
+            tx_power,
             spawner,
             closed: AtomicBool::new(false),
             cancels: Mutex::new(FlatMap::new()),
@@ -1474,10 +1491,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let table = core.sends.poll_addresses(core.nib.address_map.map());
 
             let config = RadioConfig {
-                channel: core.mac.channel,
+                channel: core.nib.channel,
                 short_address: core.nib.network_address,
                 extended_address: self.state.ieee_address,
-                pan_id: core.mac.pan_id,
+                pan_id: core.nib.pan_id,
                 promiscuous: self.state.hack_disable_tx,
                 rx_on_when_idle: true,
                 frame_pending_short: table.short_addresses.iter().copied().collect(),
@@ -1493,17 +1510,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         *self.src_match_written.lock() = table;
 
-        let tx_power = self.core().mac.tx_power;
-        if let Some(dbm) = tx_power {
-            self.radio.set_tx_power(dbm).await?;
-        }
+        let tx_power = *self.tx_power.lock();
+        self.radio.set_tx_power(tx_power).await?;
 
         Ok(())
     }
 
-    /// The radio's transmit power in dBm, `None` while it runs at its own power.
-    pub fn tx_power(&self) -> Option<i8> {
-        self.core().mac.tx_power
+    /// The radio's transmit power in dBm.
+    pub fn tx_power(&self) -> i8 {
+        *self.tx_power.lock()
     }
 
     /// Set the transmit power in dBm, and store it once the radio took it. The radio is
@@ -1511,7 +1526,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
         self.radio.set_tx_power(dbm).await?;
-        self.core().mac.tx_power = Some(dbm);
+        *self.tx_power.lock() = dbm;
         // Nothing waits for it: a lost setting only changes the links until it is set again
         drop(self.persist(Persisted::TxPower(dbm)));
         Ok(())
@@ -1623,7 +1638,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         duration_per_channel: Duration,
     ) -> Result<(), RadioError> {
         let beacon_request = self.beacon_request_psdu();
-        let home_channel = self.core().mac.channel;
+        let home_channel = self.core().nib.channel;
 
         let result: Result<(), RadioError> = async {
             let radio = self.radio.lock().await;
@@ -1704,7 +1719,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// even if the radio fails to: the radio is given it again when it is programmed.
     async fn retune(&self, channel: u8) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
-        self.core().mac.channel = channel;
+        self.core().nib.channel = channel;
         self.radio.lock().await.set_channel(channel).await
     }
 

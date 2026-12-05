@@ -1,7 +1,8 @@
 use crate::runtime::Runtime;
-use crate::sync::AsyncMutexGuard;
+use crate::sync::{AsyncMutexGuard, Mutex};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU8;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_phy::RadioPhy;
@@ -156,6 +157,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         application: Application,
         tunables: Tunables,
         spawner: R::Spawner,
+        mac_sequence_number: Arc<AtomicU8>,
+        tx_power: Arc<Mutex<i8>>,
     ) -> Option<Arc<Self>> {
         if !Persisted::hold_network(&persisted) {
             return None;
@@ -216,7 +219,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             depth: depth?,
         };
 
-        let stack = Self::new(radio, network, application, tunables, spawner);
+        let stack = Self::new(
+            radio,
+            network,
+            application,
+            tunables,
+            spawner,
+            mac_sequence_number,
+            tx_power,
+        );
         for entry in rest {
             stack.restore(entry);
         }
@@ -242,9 +253,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             | Persisted::TcLinkKey(_)
             | Persisted::TclkSeed(_)
             | Persisted::TrustCenterAddress(_) => {}
-            Persisted::Channel(channel) => core.mac.channel = channel,
+            Persisted::Channel(channel) => core.nib.channel = channel,
             Persisted::UpdateId(update_id) => core.nib.update_id = update_id,
-            Persisted::TxPower(dbm) => core.mac.tx_power = Some(dbm),
+            // `Ziggurat` holds it, and took it from the same entries
+            Persisted::TxPower(_) => {}
             Persisted::Concentrator(enabled) => core.nib.is_concentrator = enabled,
             Persisted::NetworkManager(manager) => core.nib.manager_address = manager,
             Persisted::ChannelMask(channel_mask) => core.aib.channel_mask = channel_mask,
