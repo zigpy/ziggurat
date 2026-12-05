@@ -102,6 +102,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 // NWK-secured frame (4.3.1.2 step 8)
                 relationship: neighbors::Relationship::UnauthenticatedChild,
             },
+            None,
             self.core_now(),
             self.activity_params(),
         );
@@ -284,12 +285,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Process the rare NWK frames that arrive without encryption: a trust center rejoin
     /// request from a device that lost the network key, and during our own trust center
     /// rejoin, the rejoin response and the network key.
-    pub(super) fn handle_unsecured_nwk_frame(&self, nwk_frame: &NwkFrame) {
+    pub(super) fn handle_unsecured_nwk_frame(&self, nwk_frame: &NwkFrame, lqi: u8) {
         let rejoining = self.core().rejoin.is_some();
         match &nwk_frame.payload {
             // Off the network, we are no parent
             NwkPayload::Command(NwkCommand::RejoinRequest(cmd)) if self.on_network() => {
-                self.handle_rejoin_request(nwk_frame, cmd.clone(), false);
+                self.handle_rejoin_request(nwk_frame, cmd.clone(), false, lqi);
             }
             NwkPayload::Command(NwkCommand::RejoinResponse(cmd)) => {
                 self.handle_rejoin_response(nwk_frame, cmd, false);
@@ -322,6 +323,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         nwk_frame: &NwkFrame,
         rejoin_request: NwkRejoinRequestCommand,
         secured: bool,
+        lqi: u8,
     ) {
         tracing::info!("Rejoin request (secured: {secured}): {rejoin_request:#?}");
 
@@ -428,6 +430,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     neighbors::Relationship::UnauthenticatedChild
                 },
             },
+            Some(lqi),
             self.core_now(),
             self.activity_params(),
         );

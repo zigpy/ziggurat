@@ -301,7 +301,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     self.handle_route_request(nwk_frame, cmd.clone(), sender_nwk);
                 }
                 NwkCommand::RejoinRequest(cmd) => {
-                    self.handle_rejoin_request(nwk_frame, cmd.clone(), true);
+                    self.handle_rejoin_request(nwk_frame, cmd.clone(), true, lqi);
                 }
                 NwkCommand::RejoinResponse(cmd) => {
                     self.handle_rejoin_response(nwk_frame, cmd, true)

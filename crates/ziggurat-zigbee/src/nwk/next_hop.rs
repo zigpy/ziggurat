@@ -443,6 +443,7 @@ mod tests {
                 device_timeout: Some(Duration::from_secs(60)),
                 relationship: Relationship::Child,
             },
+            None,
             NOW,
             ACTIVITY,
         );
