@@ -1428,7 +1428,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.send_device_annce();
         }
 
-        // Start the background link status broadcaster task
+        // The period starts here, not in the task, so an early link status requested
+        // before the task first runs is kept
+        self.restart_link_status_period();
         self.spawn_tracked(|arc_self| async move {
             arc_self.periodic_link_status_broadcast_task().await;
         })?;

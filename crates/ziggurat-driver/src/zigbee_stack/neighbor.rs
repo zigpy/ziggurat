@@ -287,7 +287,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    fn restart_link_status_period(&self) {
+    pub(super) fn restart_link_status_period(&self) {
         let now = self.core_now();
         let jitter = self
             .tunables
@@ -298,10 +298,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core().nib.link_status_debouncer.fired(now, period);
     }
 
+    /// The network start sent the first link status and started the period.
     pub async fn periodic_link_status_broadcast_task(&self) {
-        // The network start has just sent one
-        self.restart_link_status_period();
-
         loop {
             self.wait_for_debouncer(|nib| &nib.link_status_debouncer, &self.link_status_wake)
                 .await;
