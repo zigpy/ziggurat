@@ -338,6 +338,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
     }
 
+    /// Wait until link status exchanges establish a link to a router neighbor, for at
+    /// most two link status periods in case the network is silent.
+    pub(super) async fn wait_for_router_link(&self) {
+        let deadline = self.core_now() + 2 * self.tunables.link_status_period();
+
+        while !self.core().nib.neighbors.any_live_router_link()
+            && self
+                .timeout_at_core(deadline, self.link_status_received.notified())
+                .await
+                .is_ok()
+        {}
+    }
+
     /// Advertise many-to-one routes while we are a concentrator, idling otherwise.
     pub async fn periodic_many_to_one_route_request_task(&self) {
         loop {
@@ -345,17 +358,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 self.concentrator_changed.notified().await;
             }
 
-            // Receivers drop route requests from senders with a zero outgoing cost, so
-            // the first advertisement waits until link status exchanges establish a
-            // neighbor link, bounded by a fixed ceiling in case the network is silent
-            let startup_deadline = self.core_now() + 2 * self.tunables.link_status_period();
-
-            while !self.core().nib.neighbors.any_live_router_link()
-                && self
-                    .timeout_at_core(startup_deadline, self.link_status_received.notified())
-                    .await
-                    .is_ok()
-            {}
+            // Receivers drop route requests from senders with a zero outgoing cost
+            self.wait_for_router_link().await;
 
             while self.is_concentrator() {
                 let now = self.core_now();
