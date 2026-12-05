@@ -9,6 +9,7 @@ use crate::aps::frame::{
 };
 use crate::crypto::{MIC_LENGTH, key_load_key, key_transport_key};
 use crate::nwk::frame::{NwkSecurityHeaderControlField, NwkSecurityHeaderKeyId, NwkSecurityLevel};
+use crate::nwk::security::{Exhausted, OutgoingFrameCounter};
 
 #[cfg(test)]
 mod tests;
@@ -87,24 +88,16 @@ pub struct ApsSecurity {
     devices: FlatMap<Eui64, DeviceState>,
     /// The outgoing security frame counter shared by all frames encrypted with keys
     /// derived from link keys
-    outgoing_frame_counter: u32,
-    /// The counter asks to be persisted once it is this far past the last value the
-    /// client was given
-    persist_interval: u32,
-    /// The last counter value the client was asked to persist. A rollback after a
-    /// restart would make every device silently reject our frames.
-    persisted_frame_counter: u32,
+    outgoing_frame_counter: OutgoingFrameCounter,
 }
 
 impl ApsSecurity {
-    pub const fn new(global_link_key: Key, local_eui64: Eui64, persist_interval: u32) -> Self {
+    pub const fn new(global_link_key: Key, local_eui64: Eui64) -> Self {
         Self {
             global_link_key,
             local_eui64,
             devices: FlatMap::new(),
-            outgoing_frame_counter: 0,
-            persist_interval,
-            persisted_frame_counter: 0,
+            outgoing_frame_counter: OutgoingFrameCounter::new(0),
         }
     }
 
@@ -172,17 +165,35 @@ impl ApsSecurity {
     /// The outgoing frame counter shared by all link-key-encrypted frames, for the
     /// client to persist.
     pub const fn outgoing_frame_counter(&self) -> u32 {
-        self.outgoing_frame_counter
+        self.outgoing_frame_counter.current()
     }
 
     /// Restore the shared outgoing frame counter persisted by the client. Never
     /// moves it backwards.
     pub fn restore_outgoing_frame_counter(&mut self, counter: u32) {
-        self.outgoing_frame_counter = self.outgoing_frame_counter.max(counter);
+        self.outgoing_frame_counter.restore(counter);
     }
 
     pub fn device_key_count(&self) -> usize {
         self.devices.values().filter(|e| e.key.is_some()).count()
+    }
+
+    /// The link key to store for a device: its verified key, or, with no key of its own,
+    /// the key `unkeyed` returns once the device has a replay floor, if that key is the
+    /// device's own (one a TCLK seed derives). A key not yet verified is not stored.
+    pub fn stored_link_key(
+        &self,
+        eui64: Eui64,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
+    ) -> Option<Key> {
+        match self.device_key(eui64) {
+            Some(entry) => (entry.attributes == KeyAttributes::Verified).then(|| entry.key.clone()),
+            None => {
+                self.incoming_frame_counter(eui64)?;
+                let (key, applied) = unkeyed(self);
+                (applied == AppliedKey::Device).then_some(key)
+            }
+        }
     }
 
     /// The unique trust center link keys on record, for the client to persist.
@@ -192,23 +203,24 @@ impl ApsSecurity {
             .filter_map(|(eui64, entry)| entry.key.as_ref().map(|key| (*eui64, key)))
     }
 
-    /// Security frame counters must never wrap: that would reuse a CCM* nonce.
+    /// The encryption paths run under the core lock and cannot wait for a reservation,
+    /// so an exhausted one is overrun.
     const fn next_outgoing_frame_counter(&mut self) -> u32 {
-        self.outgoing_frame_counter = self.outgoing_frame_counter.checked_add(1).unwrap();
-        self.outgoing_frame_counter
+        match self.outgoing_frame_counter.take() {
+            Ok(counter) => counter,
+            Err(Exhausted) => self.outgoing_frame_counter.take_unreserved(),
+        }
     }
 
-    /// The outgoing frame counter value the client should persist now, if it is far
-    /// enough past the last one. The distance is checked, not an exact value, so no
-    /// jump of the counter and no missed call can skip a persist: the next call owes it.
+    /// The next frame counter reservation to store, if one is due.
     #[must_use]
-    pub const fn take_counter_to_persist(&mut self) -> Option<u32> {
-        if self.outgoing_frame_counter - self.persisted_frame_counter < self.persist_interval {
-            return None;
-        }
+    pub const fn request_frame_counter_reservation(&mut self) -> Option<u32> {
+        self.outgoing_frame_counter.request_reservation()
+    }
 
-        self.persisted_frame_counter = self.outgoing_frame_counter;
-        Some(self.outgoing_frame_counter)
+    /// A frame counter reservation is stored.
+    pub fn frame_counter_reservation_stored(&mut self, reservation: u32) {
+        self.outgoing_frame_counter.stored(reservation);
     }
 
     /// The key a given key identifier selects, derived from a device link key.
@@ -432,11 +444,10 @@ impl ApsSecurity {
         frame: &EncryptedApsDataFrame<'_>,
         network_key: &Key,
         unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
-    ) -> Option<ApsDataFrame> {
+    ) -> Option<(ApsDataFrame, AppliedKey)> {
         self.decrypt_frame(source, &frame.aux_header, network_key, unkeyed, |key| {
             frame.decrypt(key, source).ok()
         })
-        .map(|(frame, _key)| frame)
     }
 
     pub fn decrypt_ack(
@@ -445,10 +456,9 @@ impl ApsSecurity {
         frame: &EncryptedApsAckFrame<'_>,
         network_key: &Key,
         unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
-    ) -> Option<ApsAckFrame> {
+    ) -> Option<(ApsAckFrame, AppliedKey)> {
         self.decrypt_frame(source, &frame.aux_header, network_key, unkeyed, |key| {
             frame.decrypt(key, source).ok()
         })
-        .map(|(frame, _key)| frame)
     }
 }

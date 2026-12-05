@@ -120,6 +120,10 @@ pub enum NotificationCommand {
     LinkKey = 0x32,
     ApsDecryptFailure = 0x33,
     RouteRecord = 0x34,
+    ChannelChanged = 0x35,
+    UpdateIdChanged = 0x36,
+    NetworkManagerChanged = 0x37,
+    ChannelMaskChanged = 0x38,
 }
 
 impl From<NotificationCommand> for u8 {
@@ -907,6 +911,37 @@ pub struct ApsFrameCounterPayload {
     pub frame_counter: u32,
 }
 
+/// The channel, sent before the stack changes it
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct ChannelChangedPayload {
+    pub channel: u8,
+}
+
+/// The update ID, sent before the stack changes it
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct UpdateIdChangedPayload {
+    pub nwk_update_id: u8,
+}
+
+/// `nwkManagerAddr`: the device that manages the network's channel. In a request it
+/// is stored for the next start; in a notification it is sent before the stack
+/// changes it.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct NetworkManagerPayload {
+    pub nwk_address: Nwk,
+}
+
+/// `apsChannelMaskList`: the channels the network may use. In a request it is stored
+/// for the next start; in a notification it is sent before the stack changes it.
+#[abstract_bits]
+#[derive(Debug, Clone)]
+pub struct ChannelMaskPayload {
+    pub channel_mask: u32,
+}
+
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct ApsDecryptFailPayload {
@@ -1125,6 +1160,10 @@ pub enum Notification {
     ApsDecryptFailure(ApsDecryptFailPayload),
     RouteRecord(RouteRecordPayload),
     ApsFrameCounter(ApsFrameCounterPayload),
+    ChannelChanged(ChannelChangedPayload),
+    UpdateIdChanged(UpdateIdChangedPayload),
+    NetworkManagerChanged(NetworkManagerPayload),
+    ChannelMaskChanged(ChannelMaskPayload),
 }
 
 impl Notification {
@@ -1146,6 +1185,10 @@ impl Notification {
             Self::ApsDecryptFailure(_) => (NotificationCommand::ApsDecryptFailure, 0),
             Self::RouteRecord(_) => (NotificationCommand::RouteRecord, 0),
             Self::ApsFrameCounter(_) => (NotificationCommand::ApsFrameCounter, 0),
+            Self::ChannelChanged(_) => (NotificationCommand::ChannelChanged, 0),
+            Self::UpdateIdChanged(_) => (NotificationCommand::UpdateIdChanged, 0),
+            Self::NetworkManagerChanged(_) => (NotificationCommand::NetworkManagerChanged, 0),
+            Self::ChannelMaskChanged(_) => (NotificationCommand::ChannelMaskChanged, 0),
         };
         let mut bytes = envelope(FrameType::Notification, command.into(), request_id);
         let fits = match self {
@@ -1163,6 +1206,10 @@ impl Notification {
             Self::ApsDecryptFailure(payload) => append(&mut bytes, payload),
             Self::RouteRecord(payload) => append(&mut bytes, payload),
             Self::ApsFrameCounter(payload) => append(&mut bytes, payload),
+            Self::ChannelChanged(payload) => append(&mut bytes, payload),
+            Self::UpdateIdChanged(payload) => append(&mut bytes, payload),
+            Self::NetworkManagerChanged(payload) => append(&mut bytes, payload),
+            Self::ChannelMaskChanged(payload) => append(&mut bytes, payload),
         };
         fits.then_some(bytes)
     }

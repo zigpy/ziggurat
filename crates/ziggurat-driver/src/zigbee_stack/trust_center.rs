@@ -3,18 +3,19 @@ use alloc::vec::Vec;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_trust_center::{Action, UpdateDeviceSender};
 use ziggurat_zigbee::aps::frame::{
-    ApsCommandFrame, ApsCommandFrameCommand, ApsConfirmKeyCommandFrame, ApsDeliveryMode,
-    ApsFrameControl, ApsFrameType, ApsNetworkKeyDescriptor, ApsRequestKeyCommandFrame,
-    ApsStandardKeyType, ApsTransportKeyCommandFrame, ApsTransportKeyDescriptor,
-    ApsTrustCenterLinkKeyDescriptor, ApsTunnelCommandFrame, ApsUpdateDeviceCommandFrame,
-    ApsUpdateDeviceStatus, ApsVerifyKeyCommandFrame,
+    APS_STATUS_SUCCESS, ApsCommandFrame, ApsCommandFrameCommand, ApsConfirmKeyCommandFrame,
+    ApsDeliveryMode, ApsFrameControl, ApsFrameType, ApsNetworkKeyDescriptor,
+    ApsRequestKeyCommandFrame, ApsStandardKeyType, ApsTransportKeyCommandFrame,
+    ApsTransportKeyDescriptor, ApsTrustCenterLinkKeyDescriptor, ApsTunnelCommandFrame,
+    ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus, ApsVerifyKeyCommandFrame,
 };
 use ziggurat_zigbee::aps::security::{AppliedKey, KeyAttributes};
 use ziggurat_zigbee::nwk::frame::{Nsdu, NwkFrame, NwkRouteDiscovery, NwkSecurityHeaderKeyId};
 
 use super::{
-    Confirm, DeviceLeaveReason, EnqueueError, NwkSecurityMode, RadioPhy, RouteDirective,
-    SendHandle, SendMode, TxPolicy, Unicast, ZigbeeCore, ZigbeeNotification, ZigbeeStack,
+    Confirm, DeviceLeaveReason, EnqueueError, NwkSecurityMode, Persisted, PersistedKey, RadioPhy,
+    RouteDirective, SendHandle, SendMode, TxPolicy, Unicast, ZigbeeCore, ZigbeeNotification,
+    ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -219,9 +220,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             Action::ForgetMovedChild { eui64, new_parent } => {
                 self.forget_moved_child(eui64, new_parent);
             }
-            Action::PersistLinkKey { ieee, key } => {
-                self.push_notification(ZigbeeNotification::LinkKeyUpdate { ieee, key });
-            }
+            Action::LinkKeyChanged { ieee } => self.mark_dirty(PersistedKey::LinkKey(ieee)),
+            Action::ConfirmLinkKey {
+                destination,
+                device,
+                key,
+            } => self.confirm_link_key(destination, device, key),
             Action::DeviceJoined { nwk, ieee, parent } => {
                 // Our own child's capability is in the neighbor table. A router's
                 // Update-Device carries none
@@ -369,7 +373,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             )
             .to_bytes();
 
-        self.persist_aps_frame_counter();
+        self.reserve_aps_frame_counters();
         encrypted
     }
 
@@ -413,7 +417,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
-        self.persist_aps_frame_counter();
+        self.reserve_aps_frame_counters();
         self.send_secured_aps_payload(destination, encrypted_command.to_bytes())
             .map_err(|err| tracing::warn!("Failed to send transport key to {device:?}: {err}"))
             .ok();
@@ -458,7 +462,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             );
             drop(guard);
 
-            self.persist_aps_frame_counter();
+            self.reserve_aps_frame_counters();
             encrypted.to_bytes()
         } else {
             confirm_key_command.to_bytes()
@@ -495,5 +499,43 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         };
 
         self.send_secured_aps_payload(router_nwk, tunnel_command.to_bytes()).map_err(|err| tracing::warn!("Failed to send tunneled network key to {device_eui64:?} via {router_nwk:?}: {err}")).ok();
+    }
+
+    /// Store a link key the device verified, then confirm it once it is stored. A join in
+    /// the meantime replaced it, and then nothing is confirmed.
+    fn confirm_link_key(&self, destination: Nwk, device: Eui64, key: Key) {
+        let rx_counter = self
+            .core()
+            .aib
+            .aps_security
+            .incoming_frame_counter(device)
+            .unwrap_or(0);
+        let stored = self.persist(Persisted::LinkKey {
+            ieee: device,
+            key: key.clone(),
+            rx_counter,
+        });
+
+        let stack = self
+            .self_weak
+            .upgrade()
+            .expect("Unable to upgrade self reference");
+        self.push_tasklet(async move {
+            if stored.stored().await.is_err() {
+                return;
+            }
+
+            let current = {
+                let core = stack.core();
+                let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), device);
+                core.aib.aps_security.stored_link_key(device, unkeyed)
+            };
+            if current.as_ref() != Some(&key) {
+                tracing::info!("Link key of {device:?} changed before it was stored");
+                return;
+            }
+
+            stack.send_confirm_key(destination, device, APS_STATUS_SUCCESS, true);
+        });
     }
 }

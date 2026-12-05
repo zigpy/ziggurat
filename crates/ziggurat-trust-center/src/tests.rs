@@ -13,10 +13,8 @@ use ziggurat_zigbee::nwk::frame::{
 
 use super::*;
 
-const PERSIST_INTERVAL: u32 = 100;
-
 fn security() -> ApsSecurity {
-    ApsSecurity::new(Key([0; 16]), Eui64::from_be_bytes([0; 8]), PERSIST_INTERVAL)
+    ApsSecurity::new(Key([0; 16]), Eui64::from_be_bytes([0; 8]))
 }
 
 const fn seeded(seed: Key) -> TrustCenter {
@@ -367,6 +365,7 @@ fn test_local_update_device_sends_the_network_key_directly() {
     assert_eq!(
         actions,
         vec![
+            Action::LinkKeyChanged { ieee: JOINER },
             Action::SendNetworkKey {
                 destination: CHILD,
                 device: JOINER,

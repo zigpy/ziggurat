@@ -35,8 +35,10 @@ mod aps;
 mod indirect;
 mod mac;
 mod neighbor;
+mod nvram;
 mod nwk;
 mod parent;
+mod persist;
 mod route;
 mod send_handle;
 mod sends;
@@ -45,6 +47,9 @@ mod trust_center;
 mod zcl;
 mod zdp;
 
+use nvram::Outbox;
+pub use nvram::{Nvram, PersistHandle, PersistedKey, ShutDown};
+pub use persist::Persisted;
 use send_handle::SendWatches;
 pub use send_handle::{SendHandle, SendProgress};
 
@@ -65,7 +70,7 @@ pub use ziggurat_zigbee::nwk::broadcasts::Broadcasts;
 pub use ziggurat_zigbee::nwk::neighbors::Neighbors;
 pub use ziggurat_zigbee::nwk::next_hop::{HostRoute, RouteDirective, SendMode};
 pub use ziggurat_zigbee::nwk::routing::Routing;
-pub use ziggurat_zigbee::nwk::security::NwkSecurity;
+pub use ziggurat_zigbee::nwk::security::{Exhausted, NwkSecurity};
 pub use ziggurat_zigbee::nwk::{neighbors, routing};
 pub use ziggurat_zigbee::sends::{
     ApsAckData, Confirm, GpdfTrigger, Schedule, SendFailure, SendFrame, SendId, Sends,
@@ -76,10 +81,6 @@ pub use ziggurat_zigbee::sends::{
 const RESET_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 const RESET_ATTEMPTS: u32 = 5;
 const RADIO_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
-/// How often (in frames) the client is notified of the outgoing NWK security frame
-/// counter, so that its persisted copy never lags far behind.
-const FRAME_COUNTER_NOTIFY_INTERVAL: u32 = 100;
 
 /// Upper bound on the unsent notification queue. The drainer stalls whenever the client
 /// stops reading the serial/WS link (e.g. a disconnected client), but the stack keeps
@@ -109,11 +110,6 @@ pub enum EnqueueError {
     #[error("network not started")]
     NotStarted,
 }
-
-/// The stack shut down before the work was done.
-#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
-#[error("the stack shut down")]
-pub struct ShutDown;
 
 /// A radio failure, or the stack shutting down before the work was done.
 #[derive(Error, Debug, Clone)]
@@ -256,13 +252,13 @@ pub struct NwkCapabilityInformation {
     pub allocate_address: bool, // = 1
 }
 
-/// The per-network parameters provided by the application through `configure`, in
-/// contrast to the spec-defaulted [`Tunables`].
+/// The network's identity and keys, in contrast to the spec-defaulted [`Tunables`].
+///
+/// The stack is built from them. Each is stored as its own [`Persisted`] entry, as are
+/// the channel, the network manager and the outgoing frame counters.
 #[derive(Debug)]
-pub struct NetworkConfig {
-    pub role: NwkDeviceType,
-    pub channel: u8,
-    pub update_id: u8,
+pub struct NetworkParams {
+    pub device_type: NwkDeviceType,
     pub pan_id: PanId,
     pub extended_pan_id: Eui64,
     pub network_address: Nwk,
@@ -271,22 +267,15 @@ pub struct NetworkConfig {
     pub trust_center_address: Eui64,
     pub network_key: Key,
     pub network_key_seq_number: u8,
-    pub network_key_tx_counter: u32,
     /// The trust center link key: [`WELL_KNOWN_LINK_KEY`] unless the network uses a
     /// custom one
     pub tc_link_key: Key,
-    /// The outgoing APS frame counter to continue from
-    pub aps_frame_counter: u32,
     /// The TCLK seed of the stack the network was taken over from, if any: unique
     /// link keys are derived from it instead of generated randomly
     pub tclk_seed: Option<TclkSeed>,
     /// A router's tree depth: one more than its parent's when it joined. The
     /// coordinator's is always 0, whatever this says.
     pub depth: u8,
-    /// Whether to start as a concentrator
-    pub concentrator: bool,
-    /// The transmit power in dBm. `None` leaves the radio at its own power.
-    pub tx_power: Option<i8>,
 }
 
 /// The frame a send holds, as enqueued.
@@ -579,7 +568,7 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(config: &NetworkConfig, application: Application, aps_counter: u8) -> Self {
+    pub fn new(config: &NetworkParams, application: Application, aps_counter: u8) -> Self {
         let mut descriptors = Descriptors::new(config.ieee_address);
         for descriptor in application.simple_descriptors() {
             descriptors.add_endpoint(descriptor);
@@ -591,25 +580,19 @@ impl State {
             config.depth
         );
 
-        let mut aps_security = ApsSecurity::new(
-            config.tc_link_key.clone(),
-            config.ieee_address,
-            FRAME_COUNTER_NOTIFY_INTERVAL,
-        );
-        aps_security.restore_outgoing_frame_counter(config.aps_frame_counter);
-
         Self {
             core: Mutex::new(ZigbeeCore {
                 nib: Nib {
                     sequence_number: 0,
-                    update_id: config.update_id,
+                    // Restored before the network starts
+                    update_id: 0,
                     network_address: config.network_address,
                     extended_pan_id: config.extended_pan_id,
-                    depth: match config.role {
+                    depth: match config.device_type {
                         NwkDeviceType::Coordinator => 0,
                         NwkDeviceType::Router | NwkDeviceType::EndDevice => config.depth,
                     },
-                    device_type: config.role,
+                    device_type: config.device_type,
                     tx_total: 0,
                     neighbors: Neighbors::default(),
                     link_status_debouncer: Debouncer::default(),
@@ -619,26 +602,26 @@ impl State {
                     nwk_security: NwkSecurity::new(
                         config.network_key.clone(),
                         config.network_key_seq_number,
-                        config.network_key_tx_counter,
-                        FRAME_COUNTER_NOTIFY_INTERVAL,
                     ),
                     address_map: AddressMap::new(config.network_address, config.ieee_address),
+                    // The coordinator, until a network manager is restored
                     manager_address: Nwk(0x0000),
                     channel_change_pending: false,
                     next_channel_change: 0,
-                    is_concentrator: config.concentrator,
+                    is_concentrator: false,
                 },
                 aib: Aib {
                     aps_counter,
-                    aps_security,
+                    aps_security: ApsSecurity::new(config.tc_link_key.clone(), config.ieee_address),
                     trust_center_address: config.trust_center_address,
                     channel_mask: ALL_2400_MHZ_CHANNELS,
                 },
                 mac: MacState {
-                    channel: config.channel,
+                    // Restored before the network starts
+                    channel: 0,
                     ieee802154_sequence_number: 0,
                     pan_id: config.pan_id,
-                    tx_power: config.tx_power,
+                    tx_power: None,
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
@@ -657,7 +640,7 @@ impl State {
 
             capability_information: NwkCapabilityInformation {
                 alternate_pan_coordinator: false,
-                device_type: match config.role {
+                device_type: match config.device_type {
                     NwkDeviceType::EndDevice => NwkCapabilityInformationDeviceType::EndDevice,
                     NwkDeviceType::Coordinator | NwkDeviceType::Router => {
                         NwkCapabilityInformationDeviceType::Router
@@ -727,8 +710,8 @@ pub enum ZigbeeNotification {
         rssi: i8,
         data: Vec<u8>,
     },
-    /// The outgoing NWK security frame counter has advanced; the client should persist
-    /// it to prevent a rollback on restart
+    /// A new outgoing NWK security frame counter reservation; the client persists it to
+    /// prevent a rollback on restart
     FrameCounterUpdate { frame_counter: u32 },
     /// A unique trust center link key was negotiated with a device; the client should
     /// persist it so the device survives a stack restart
@@ -745,9 +728,21 @@ pub enum ZigbeeNotification {
     },
     /// A source route (relay list) to a destination was learned or cleared
     RouteRecord { destination: Nwk, relays: Vec<Nwk> },
-    /// The outgoing APS security frame counter has advanced; the client persists it to
+    /// A new outgoing APS security frame counter reservation; the client persists it to
     /// prevent a rollback on restart
     ApsFrameCounterUpdate { frame_counter: u32 },
+    /// The channel is about to change; the client persists it before the stack applies
+    /// it
+    ChannelChanged { channel: u8 },
+    /// The update ID is about to change; the client persists it before the stack applies
+    /// it
+    UpdateIdChanged { update_id: u8 },
+    /// The network manager is about to change; the client persists it before the
+    /// stack applies it
+    NetworkManagerChanged { manager: Nwk },
+    /// The channel mask is about to change; the client persists it before the stack
+    /// applies it
+    ChannelMaskChanged { channel_mask: u32 },
     /// A device left the network. The EUI64 is unknown when the leaving device never
     /// made it into the address map. `reason` records how we learned of the departure.
     DeviceLeft {
@@ -923,6 +918,13 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     pub(crate) send_timer_wake: Notify,
     /// The verdicts of the sends someone holds a handle to.
     pub(crate) send_watches: Arc<SendWatches>,
+    /// Persisted state waiting for `run_nvram`.
+    outbox: Arc<Outbox>,
+    /// Wakes the sender when a frame counter reservation is stored.
+    frame_counter_reserved: Notify,
+    /// Held from storing a change of the channel or the network manager until it is
+    /// applied.
+    network_change: AsyncMutex<()>,
 
     /// Spawns and owns the stack's background tasks, so that a replaced stack can be fully
     /// stopped: a leaked background task would keep the replaced stack processing frames
@@ -1028,9 +1030,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// `application` holds the endpoints the stack serves itself, on a router. The
     /// coordinator passes an empty one: the client answers ZCL there.
-    pub fn new(
+    fn new(
         radio: Arc<P>,
-        config: NetworkConfig,
+        config: NetworkParams,
         application: Application,
         tunables: Tunables,
         spawner: R::Spawner,
@@ -1070,6 +1072,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             send_wake: Notify::new(),
             send_watches: Arc::new(SendWatches::default()),
             send_timer_wake: Notify::new(),
+            outbox: Arc::new(Outbox::default()),
+            frame_counter_reserved: Notify::new(),
+            network_change: AsyncMutex::new(()),
             spawner,
             closed: AtomicBool::new(false),
             cancels: Mutex::new(FlatMap::new()),
@@ -1100,18 +1105,46 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// Stream the outgoing APS frame counter when the key table asks for it, so a
-    /// restart can't roll it back. Called after each APS encryption.
-    fn persist_aps_frame_counter(&self) {
-        let counter = self.core().aib.aps_security.take_counter_to_persist();
+    /// Reserve more outgoing APS frame counters when the key table asks for it. Called
+    /// after each APS encryption.
+    fn reserve_aps_frame_counters(&self) {
+        let reservation = self
+            .core()
+            .aib
+            .aps_security
+            .request_frame_counter_reservation();
 
-        if let Some(frame_counter) = counter {
-            self.push_notification(ZigbeeNotification::ApsFrameCounterUpdate { frame_counter });
+        if let Some(reservation) = reservation {
+            self.reserve_frame_counters(Persisted::ApsFrameCounter(reservation), move |core| {
+                core.aib
+                    .aps_security
+                    .frame_counter_reservation_stored(reservation);
+            });
         }
     }
 
+    /// Store a frame counter reservation, then let `stored` raise the usable limit.
+    fn reserve_frame_counters(
+        &self,
+        reservation: Persisted,
+        stored: impl FnOnce(&mut ZigbeeCore) + Send + 'static,
+    ) {
+        let handle = self.persist(reservation);
+        let arc_self = self
+            .self_weak
+            .upgrade()
+            .expect("Unable to upgrade self reference");
+
+        self.push_tasklet(async move {
+            if handle.stored().await.is_ok() {
+                stored(&mut arc_self.core());
+                arc_self.frame_counter_reserved.notify_one();
+            }
+        });
+    }
+
     /// Spawn the task that hands each network event to `deliver`. `shutdown` stops it
-    /// once everything queued is delivered.
+    /// after the NVRAM, once everything queued is delivered.
     pub fn spawn_notifier(&self, deliver: impl FnMut(ZigbeeNotification) + Send + 'static) {
         self.notifications.state.lock().running = true;
 
@@ -1320,6 +1353,30 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             arc_self.send_timer_task().await;
         })?;
 
+        // Drive the in-flight tasklets (multi-step flows like the join) on one task. Frame
+        // counter reservations are stored by tasklets, so it must run before anything is
+        // transmitted.
+        self.spawn_tracked(|arc_self| async move {
+            arc_self.tasklet_task().await;
+        })?;
+
+        // APS encryption cannot wait for a reservation, so the first one is stored before
+        // anything is sent
+        let reservation = self
+            .core()
+            .aib
+            .aps_security
+            .request_frame_counter_reservation();
+        if let Some(reservation) = reservation {
+            self.persist(Persisted::ApsFrameCounter(reservation))
+                .stored()
+                .await?;
+            self.core()
+                .aib
+                .aps_security
+                .frame_counter_reservation_stored(reservation);
+        }
+
         // Sprays beacons while a beacon-spam window is open (the hack_beacon_spam_duration
         // hack). Idle unless beacon requests open the window.
         self.spawn_tracked(|arc_self| async move {
@@ -1365,11 +1422,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // Age out silent children
         self.spawn_tracked(|arc_self| async move {
             arc_self.child_timeout_task().await;
-        })?;
-
-        // Drive the in-flight tasklets (multi-step flows like the join) on one task
-        self.spawn_tracked(|arc_self| async move {
-            arc_self.tasklet_task().await;
         })?;
 
         // Announce our end device children to the other routers after boot. A finite
@@ -1449,12 +1501,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Ok(())
     }
 
-    /// Set the transmit power in dBm. The radio is given it again whenever it is
-    /// programmed.
+    /// The radio's transmit power in dBm, `None` while it runs at its own power.
+    pub fn tx_power(&self) -> Option<i8> {
+        self.core().mac.tx_power
+    }
+
+    /// Set the transmit power in dBm, and store it once the radio took it. The radio is
+    /// given it again whenever it is programmed.
     pub async fn set_tx_power(&self, dbm: i8) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
         self.radio.set_tx_power(dbm).await?;
         self.core().mac.tx_power = Some(dbm);
+        // Nothing waits for it: a lost setting only changes the links until it is set again
+        drop(self.persist(Persisted::TxPower(dbm)));
         Ok(())
     }
 
@@ -1632,18 +1691,32 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Retune the radio to a new channel, the coordinator's half of a network-wide
     /// channel migration. Mesh state is untouched; subsequent resets and energy scans
-    /// return to the new channel.
-    pub async fn set_channel(&self, channel: u8) -> Result<(), RadioError> {
-        let _settings = self.radio_settings.lock().await;
-        self.radio.lock().await.set_channel(channel).await?;
-        self.core().mac.channel = channel;
+    /// return to the new channel. The channel is stored first.
+    pub async fn set_channel(&self, channel: u8) -> Result<(), StackError> {
+        let _change = self
+            .store_network_change([Persisted::Channel(channel)])
+            .await?;
+        self.retune(channel).await?;
         Ok(())
     }
 
+    /// The other devices were already told to move, so the stack takes the new channel
+    /// even if the radio fails to: the radio is given it again when it is programmed.
+    async fn retune(&self, channel: u8) -> Result<(), RadioError> {
+        let _settings = self.radio_settings.lock().await;
+        self.core().mac.channel = channel;
+        self.radio.lock().await.set_channel(channel).await
+    }
+
     /// Update the `nwkUpdateId` advertised in our beacons, bumped alongside a channel
-    /// migration so devices comparing network instances pick the current one.
-    pub fn set_nwk_update_id(&self, update_id: u8) {
+    /// migration so devices comparing network instances pick the current one. The
+    /// update id is stored first.
+    pub async fn set_nwk_update_id(&self, update_id: u8) -> Result<(), ShutDown> {
+        let _change = self
+            .store_network_change([Persisted::UpdateId(update_id)])
+            .await?;
         self.core().nib.update_id = update_id;
+        Ok(())
     }
 
     /// Spawns a task tied to the stack's lifetime: it is stopped on `shutdown`. Once the
@@ -1710,7 +1783,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.tasks_drained.notified().await;
         }
 
-        // With the tasks that queue events stopped, deliver what they queued
+        // With the tasks that queue state stopped, store what they queued
+        self.outbox.close().await;
+
+        // With the NVRAM stored, deliver what it told the client
         self.notifications.close().await;
 
         // On executors that can abort (tokio), this also reaps the finished JoinSet
@@ -1729,16 +1805,30 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         core.aib.aps_counter
     }
 
-    pub fn next_nwk_frame_counter(&self) -> u32 {
-        let advance = self.core().nib.nwk_security.next_outgoing_frame_counter();
+    /// The next outgoing NWK frame counter, waiting while its reservation is exhausted.
+    pub async fn next_nwk_frame_counter(&self) -> u32 {
+        loop {
+            let (counter, reservation) = {
+                let mut core = self.core();
+                (
+                    core.nib.nwk_security.next_outgoing_frame_counter(),
+                    core.nib.nwk_security.request_frame_counter_reservation(),
+                )
+            };
 
-        if advance.should_persist {
-            self.push_notification(ZigbeeNotification::FrameCounterUpdate {
-                frame_counter: advance.value,
-            });
+            if let Some(reservation) = reservation {
+                self.reserve_frame_counters(Persisted::NwkFrameCounter(reservation), move |core| {
+                    core.nib
+                        .nwk_security
+                        .frame_counter_reservation_stored(reservation);
+                });
+            }
+
+            match counter {
+                Ok(counter) => return counter,
+                Err(Exhausted) => self.frame_counter_reserved.notified().await,
+            }
         }
-
-        advance.value
     }
 }
 

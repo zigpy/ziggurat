@@ -19,8 +19,8 @@ use ziggurat_zigbee::zdp::{
 };
 
 use super::{
-    ApsAck, EnqueueError, MAX_DEPTH, NwkDeviceType, RouteDirective, SendHandle, TxPriority,
-    ZigbeeCore, ZigbeeStack, neighbors, routing,
+    ApsAck, EnqueueError, MAX_DEPTH, NwkDeviceType, Persisted, RouteDirective, SendHandle,
+    TxPriority, ZigbeeCore, ZigbeeStack, neighbors, routing,
 };
 
 /// A ZDP response's cluster is its request's with the high bit set (spec 2.4.4.1).
@@ -263,9 +263,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 channel_mask,
                 manager,
             } => {
-                let mut core = self.core();
-                core.aib.channel_mask = channel_mask;
-                core.nib.manager_address = manager;
+                self.push_tasklet(async move {
+                    let Ok(_change) = arc_self
+                        .store_network_change([
+                            Persisted::NetworkManager(manager),
+                            Persisted::ChannelMask(channel_mask),
+                        ])
+                        .await
+                    else {
+                        return;
+                    };
+
+                    let mut core = arc_self.core();
+                    core.aib.channel_mask = channel_mask;
+                    core.nib.manager_address = manager;
+                });
             }
             NwkUpdate::EnergyScan {
                 channels,
@@ -289,15 +301,22 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Frequency agility annex: switch channel once the request had time to reach
-    /// every router, adopt its update id, and restart the transmission counts. The
-    /// update id goes first so no beacon on the new channel advertises the old one.
+    /// every router, adopt its update id, and restart the transmission counts. Both are
+    /// stored first, the update id last. It is applied first, so no beacon on the new
+    /// channel advertises the old one.
     async fn change_channel_on_request(&self, channel: u8, update_id: u8) {
         R::sleep(self.tunables.broadcast_delivery_time()).await;
 
         tracing::info!("Changing to channel {channel} as the network manager asked");
-        self.set_nwk_update_id(update_id);
+        let Ok(_change) = self
+            .store_network_change([Persisted::Channel(channel), Persisted::UpdateId(update_id)])
+            .await
+        else {
+            return;
+        };
 
-        let result = self.set_channel(channel).await;
+        self.core().nib.update_id = update_id;
+        let result = self.retune(channel).await;
 
         {
             let mut core = self.core();
