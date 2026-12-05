@@ -411,6 +411,11 @@ tunables! {
     rejoin_retry_initial_delay: Duration = Duration::from_secs(60),
     rejoin_retry_max_delay: Duration = Duration::from_secs(60 * 60),
 
+    /// How many join attempts one network gets during steering before the next network
+    /// is tried (BDB 9.8 step 7). The default is bdbcRecSameNetworkRetryAttempts. BDB
+    /// allows up to bdbcMaxSameNetworkRetryAttempts (10).
+    same_network_join_attempts: u8 = 3,
+
     /// How long to wait for an APS ack once the next hop has accepted the frame.
     aps_ack_timeout: Duration = Duration::from_millis(5000),
 

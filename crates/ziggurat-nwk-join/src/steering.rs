@@ -11,12 +11,6 @@ use crate::attach::{Attach, AttachError};
 use crate::discovery::{ChannelMask, DiscoveryTable, PotentialParent, Scan, ScanPurpose};
 use crate::{Action, Joined};
 
-/// How many parents of one network are tried before moving to the next network.
-/// BDB 9.8 step 7 allows retrying the same network, and bdbcRecSameNetworkRetryAttempts
-/// is 3. Each retry tries the next parent instead of the one that failed, as spec
-/// 3.6.1.5.2 allows.
-const SAME_NETWORK_ATTEMPTS: usize = 3;
-
 #[derive(Debug, Clone)]
 pub struct SteeringConfig {
     pub ieee_address: Eui64,
@@ -44,8 +38,10 @@ enum Phase {
     Joining {
         /// The networks still to try after this one
         networks: VecDeque<Eui64>,
-        /// The parents of this network still to try after this one
+        /// The parents of this network in the order they are tried, the next one first
         parents: VecDeque<PotentialParent>,
+        /// How many more attempts this network gets after this one
+        attempts_left: u8,
         attach: Attach,
     },
     Done,
@@ -58,6 +54,8 @@ pub struct Steering {
     config: SteeringConfig,
     /// The last scan's discovery table
     table: DiscoveryTable,
+    /// How many join attempts each network gets
+    same_network_join_attempts: u8,
     /// Whether the secondary channels were scanned (BDB vScansComplete)
     scans_complete: bool,
     phase: Phase,
@@ -65,10 +63,11 @@ pub struct Steering {
 }
 
 impl Steering {
-    pub fn new(config: SteeringConfig, now: Instant) -> Self {
+    pub fn new(config: SteeringConfig, same_network_join_attempts: u8, now: Instant) -> Self {
         let primary_channels = config.primary_channels;
         let mut steering = Self {
             config,
+            same_network_join_attempts,
             table: DiscoveryTable::default(),
             scans_complete: false,
             phase: Phase::Done,
@@ -161,19 +160,27 @@ impl Steering {
             return;
         };
 
-        let mut parents: VecDeque<PotentialParent> = self
-            .table
-            .parents(network)
-            .into_iter()
-            .take(SAME_NETWORK_ATTEMPTS)
-            .collect();
+        let parents = self.table.parents(network).into();
+        self.attempt_join(networks, parents, self.same_network_join_attempts);
+    }
+
+    /// Attach to the next parent of the network. Each attempt tries the next parent, as
+    /// spec 3.6.1.5.2 allows. Once every parent was tried, the best one is tried again.
+    fn attempt_join(
+        &mut self,
+        networks: VecDeque<Eui64>,
+        mut parents: VecDeque<PotentialParent>,
+        attempts: u8,
+    ) {
         let parent = parents
             .pop_front()
             .expect("a network in the table has a parent");
+        parents.push_back(parent.clone());
 
         self.phase = Phase::Joining {
             networks,
             parents,
+            attempts_left: attempts - 1,
             attach: Attach::start(parent, &mut self.actions),
         };
     }
@@ -193,7 +200,8 @@ impl Steering {
 
         let Phase::Joining {
             networks,
-            mut parents,
+            parents,
+            attempts_left,
             ..
         } = core::mem::replace(&mut self.phase, Phase::Done)
         else {
@@ -202,15 +210,10 @@ impl Steering {
 
         // BDB 9.8 step 9 resets the network parameters after a failed join. The next
         // attempt or scan programs the radio afresh, so nothing is left to reset.
-        match parents.pop_front() {
-            Some(parent) => {
-                self.phase = Phase::Joining {
-                    networks,
-                    parents,
-                    attach: Attach::start(parent, &mut self.actions),
-                };
-            }
-            None => self.join_next_network(now, networks),
+        if attempts_left > 0 {
+            self.attempt_join(networks, parents, attempts_left);
+        } else {
+            self.join_next_network(now, networks);
         }
     }
 

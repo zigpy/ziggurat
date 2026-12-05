@@ -43,7 +43,7 @@ pub(crate) async fn steer<P: RadioPhy, R: Runtime>(
 
     let ieee_address = config.ieee_address;
     let mut rx = radio.subscribe_rx();
-    let mut steering = Steering::new(config, now());
+    let mut steering = Steering::new(config, tunables.same_network_join_attempts(), now());
 
     loop {
         while let Some(action) = steering.poll_action() {
