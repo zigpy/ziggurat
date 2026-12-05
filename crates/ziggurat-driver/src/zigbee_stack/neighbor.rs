@@ -16,8 +16,8 @@ use super::TrafficClass;
 use super::authorization::Authorization;
 
 use super::{
-    Broadcast, DeliveryError, DeviceLeaveReason, EnqueueError, NwkSecurityMode, SendHandle,
-    TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
+    Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode,
+    SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -277,7 +277,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 },
             };
 
-            let sent = self.send_oneshot_broadcast(send);
+            let sent = self.send_oneshot_broadcast(send)?;
             if is_last {
                 return Ok(sent);
             }
@@ -316,7 +316,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Spec 3.6.1.11.1: tell the neighbors that we leave the network for good, with a
     /// one-hop broadcast leave (request 0, rejoin 0). Completes once it is on air.
-    pub async fn announce_leave(&self) -> Result<(), DeliveryError> {
+    pub async fn announce_leave(&self) -> Result<(), LeaveAnnouncementError> {
         self.broadcast_leave(false, false).await
     }
 
@@ -326,7 +326,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         &self,
         rejoin: bool,
         remove_children: bool,
-    ) -> Result<(), DeliveryError> {
+    ) -> Result<(), LeaveAnnouncementError> {
         // Spec 3.4.4.2: a leave that is not a request goes to every device with its
         // receiver on, and is not relayed
         let network_address = self.core().nib.network_address;
@@ -349,8 +349,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 priority: TxPriority::StackCritical,
                 class: TrafficClass::Critical,
             },
-        });
-        sent.handed_off().await
+        })?;
+        sent.handed_off().await?;
+        Ok(())
     }
 
     /// Spec 3.6.1.11.3: a device announces that it is leaving the network, or asks us

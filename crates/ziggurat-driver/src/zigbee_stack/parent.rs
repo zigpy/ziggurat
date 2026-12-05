@@ -287,7 +287,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) fn handle_unsecured_nwk_frame(&self, nwk_frame: &NwkFrame) {
         let rejoining = self.core().rejoin.is_some();
         match &nwk_frame.payload {
-            NwkPayload::Command(NwkCommand::RejoinRequest(cmd)) => {
+            // Off the network, we are no parent
+            NwkPayload::Command(NwkCommand::RejoinRequest(cmd)) if self.on_network() => {
                 self.handle_rejoin_request(nwk_frame, cmd.clone(), false);
             }
             NwkPayload::Command(NwkCommand::RejoinResponse(cmd)) => {

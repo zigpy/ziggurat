@@ -78,7 +78,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         self.push_tasklet(async move {
             arc_self.rejoin_until_rejoined(trust_center_lost).await;
-            arc_self.rejoining.store(false, AtomicOrdering::Release);
         });
     }
 
@@ -530,6 +529,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
         self.apply_radio_configuration().await?;
 
+        // Back on the network: we send again, starting with what follows
+        self.rejoining.store(false, AtomicOrdering::Release);
         self.add_parent(rejoined.parent_ieee, rejoined.parent, rejoined.parent_lqi);
         self.send_device_annce();
         Ok(())
