@@ -274,7 +274,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let (pan_id, network_address) = {
             let core = self.core();
             match &core.rejoin {
-                Some(rejoin) => (rejoin.pan_id, rejoin.short_address),
+                Some(rejoin) => (rejoin.radio.pan_id, rejoin.radio.short_address),
                 None => (core.nib.pan_id, core.nib.network_address),
             }
         };

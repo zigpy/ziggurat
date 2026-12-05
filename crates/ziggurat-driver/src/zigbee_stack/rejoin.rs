@@ -11,7 +11,7 @@ use ziggurat_ieee_802154::{
     Psdu,
 };
 use ziggurat_nwk_join::discovery::ChannelMask;
-use ziggurat_nwk_join::{Action, Rejoin, RejoinConfig, RejoinError, Rejoined};
+use ziggurat_nwk_join::{Action, RadioSetup, Rejoin, RejoinConfig, RejoinError, Rejoined};
 use ziggurat_phy::{RadioError, RadioPhy, TxFrame, TxResult};
 use ziggurat_zigbee::aps::frame::{
     ApsCommandFrameCommand, ApsFrame, ApsStandardKeyType, ApsTransportKeyDescriptor,
@@ -45,13 +45,13 @@ const ROUTER_CAPABILITY: NwkRejoinCapabilityInformation = NwkRejoinCapabilityInf
     allocate_address: true,
 };
 
-/// Our rejoin while it runs: the machine, and the PAN ID and short address it last gave
-/// the radio. Received frames are filtered by those instead of ours meanwhile.
+/// Our rejoin while it runs: the machine, and the radio setup it last asked for.
+// Meanwhile, received frames are filtered by that setup's PAN ID and short address
+// instead of ours, and radio recovery programs that setup.
 #[derive(Debug)]
 pub struct ActiveRejoin {
     pub rejoin: Rejoin,
-    pub pan_id: PanId,
-    pub short_address: Nwk,
+    pub radio: RadioSetup,
 }
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -89,10 +89,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 secondary_channels: ChannelMask(ChannelMask::BDB_SECONDARY.0 & channel_mask),
                 scan_duration: SCAN_DURATION,
             };
-            core.rejoin = Some(ActiveRejoin {
-                rejoin: Rejoin::new(config, now),
+            let radio = RadioSetup {
+                channel: core.nib.channel,
                 pan_id: core.nib.pan_id,
                 short_address: core.nib.network_address,
+                promiscuous: self.state.hack_disable_tx,
+            };
+            core.rejoin = Some(ActiveRejoin {
+                rejoin: Rejoin::new(config, now),
+                radio,
             });
         }
 
@@ -112,13 +117,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Run the rejoin to its end, then take its identity, or give the radio ours back.
     async fn run_rejoin(&self) -> Result<Result<(), RejoinError>, StackError> {
-        let outcome = {
-            // Nothing else programs the radio meanwhile
-            let _settings = self.radio_settings.lock().await;
-            let outcome = self.drive_rejoin().await;
-            self.core().rejoin = None;
-            outcome
-        };
+        let outcome = self.drive_rejoin().await;
+        self.core().rejoin = None;
 
         match outcome {
             Ok(Ok(rejoined)) => {
@@ -149,12 +149,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             match action {
                 Some(Action::Radio(setup)) => {
-                    {
-                        let mut core = self.core();
-                        let active = core.rejoin.as_mut().expect("the rejoin runs");
-                        active.pan_id = setup.pan_id;
-                        active.short_address = setup.short_address;
-                    }
+                    // Recovery reads the setup under the same lock, so it never programs
+                    // an older one over this
+                    let _settings = self.radio_settings.lock().await;
+                    self.core().rejoin.as_mut().expect("the rejoin runs").radio = setup.clone();
                     self.reconfigure_radio(&setup).await?;
                 }
                 Some(Action::SendBeaconRequest) => {

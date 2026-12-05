@@ -1508,17 +1508,22 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Err(RadioError::Timeout)
     }
 
-    /// Program the radio with our network parameters. A radio reset wipes all of this,
-    /// so it must be re-applied after every reset.
+    /// Program the radio with our network parameters, or while our rejoin runs, with
+    /// the setup it asked for. A radio reset wipes all of this, so it must be re-applied
+    /// after every reset.
     async fn apply_radio_configuration(&self) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
+        #[allow(clippy::option_if_let_else)]
         let setup = {
             let core = self.core();
-            RadioSetup {
-                channel: core.nib.channel,
-                pan_id: core.nib.pan_id,
-                short_address: core.nib.network_address,
-                promiscuous: self.state.hack_disable_tx,
+            match &core.rejoin {
+                Some(rejoin) => rejoin.radio.clone(),
+                None => RadioSetup {
+                    channel: core.nib.channel,
+                    pan_id: core.nib.pan_id,
+                    short_address: core.nib.network_address,
+                    promiscuous: self.state.hack_disable_tx,
+                },
             }
         };
         self.reconfigure_radio(&setup).await?;
