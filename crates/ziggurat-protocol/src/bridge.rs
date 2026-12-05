@@ -8,11 +8,10 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use ziggurat_driver::runtime::Runtime;
-use ziggurat_driver::zigbee_stack::aps_security::TclkFlavor;
 use ziggurat_driver::zigbee_stack::{
     ApsAck, DeliveryError, DeviceLeaveReason, EnqueueError, GpdId, GpdfTarget, HostRoute,
-    NetworkBeacon, NetworkConfig, NwkDeviceType, RouteDirective, SendHandle, TclkSeed, TxPriority,
-    ZigbeeNotification, ZigbeeStack,
+    NetworkBeacon, NetworkConfig, NwkDeviceType, RouteDirective, SendHandle, TclkFlavor, TclkSeed,
+    TrustCenter, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_phy::RadioPhy;
@@ -77,19 +76,21 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
     let nwk_security = &core.nib.nwk_security;
     let aps_security = &core.aib.aps_security;
 
-    let (has_tclk_seed, tclk_seed, tclk_flavor) =
-        aps_security
-            .tclk_seed()
-            .map_or((false, Key([0; 16]), TclkFlavorId::ZStack), |tclk| {
-                (
-                    true,
-                    tclk.seed.clone(),
-                    match tclk.flavor {
-                        TclkFlavor::ZStack => TclkFlavorId::ZStack,
-                        TclkFlavor::Ezsp => TclkFlavorId::Ezsp,
-                    },
-                )
-            });
+    // Only the trust center holds a TCLK seed
+    let (has_tclk_seed, tclk_seed, tclk_flavor) = core
+        .trust_center
+        .as_ref()
+        .and_then(TrustCenter::tclk_seed)
+        .map_or((false, Key([0; 16]), TclkFlavorId::ZStack), |tclk| {
+            (
+                true,
+                tclk.seed.clone(),
+                match tclk.flavor {
+                    TclkFlavor::ZStack => TclkFlavorId::ZStack,
+                    TclkFlavor::Ezsp => TclkFlavorId::Ezsp,
+                },
+            )
+        });
 
     NetworkInfoPayload {
         state: NetworkState {

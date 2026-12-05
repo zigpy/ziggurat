@@ -1766,6 +1766,7 @@ dependencies = [
  "ziggurat-ieee-802154",
  "ziggurat-phy",
  "ziggurat-runtime",
+ "ziggurat-trust-center",
  "ziggurat-zigbee",
 ]
 
@@ -1884,6 +1885,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ziggurat-trust-center"
+version = "0.1.0"
+dependencies = [
+ "subtle",
+ "ziggurat-ieee-802154",
+ "ziggurat-zigbee",
+]
+
+[[package]]
 name = "ziggurat-zigbee"
 version = "0.1.0"
 dependencies = [
@@ -1897,7 +1907,6 @@ dependencies = [
  "hex-literal",
  "num_enum",
  "once_cell",
- "subtle",
  "thiserror 2.0.21",
  "tracing",
  "ziggurat-ieee-802154",

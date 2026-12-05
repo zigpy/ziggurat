@@ -18,7 +18,7 @@ use ziggurat_zigbee::flat_map::Entry;
 use super::TrafficClass;
 use super::{
     ApsAck, ApsAckData, ApsCounter, Broadcast, Confirm, EnqueueError, NwkSecurityMode,
-    RouteDirective, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeStack,
+    RouteDirective, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -53,13 +53,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) -> Option<(ApsDataFrame, Eui64)> {
         let source = self.aps_frame_source(nwk_frame, frame.aux_header.extended_source)?;
 
-        let mut core = self.core();
+        let mut guard = self.core();
+        let core = &mut *guard;
         let network_key = core.nib.nwk_security.network_key();
+        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), source);
 
-        core.aib
+        let data = core
+            .aib
             .aps_security
-            .decrypt_data(source, frame, &network_key)
-            .map(|data| (data, source))
+            .decrypt_data(source, frame, &network_key, unkeyed);
+        drop(guard);
+
+        data.map(|data| (data, source))
     }
 
     /// Decrypt an inbound APS-secured acknowledgement.
@@ -70,12 +75,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) -> Option<ApsAckFrame> {
         let source = self.aps_frame_source(nwk_frame, frame.aux_header.extended_source)?;
 
-        let mut core = self.core();
+        let mut guard = self.core();
+        let core = &mut *guard;
         let network_key = core.nib.nwk_security.network_key();
+        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), source);
 
-        core.aib
+        let ack = core
+            .aib
             .aps_security
-            .decrypt_ack(source, frame, &network_key)
+            .decrypt_ack(source, frame, &network_key, unkeyed);
+        drop(guard);
+
+        ack
     }
 
     /// Resolve an inbound APS ACK against the send waiting for it.
@@ -144,11 +155,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 return;
             };
 
-            let encrypted = self
-                .core()
+            let mut guard = self.core();
+            let core = &mut *guard;
+            let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), source_eui64);
+            let encrypted = core
                 .aib
                 .aps_security
-                .encrypt_ack(source_eui64, &ack_frame);
+                .encrypt_ack(source_eui64, &ack_frame, unkeyed);
+            drop(guard);
 
             let Some(encrypted) = encrypted else {
                 tracing::warn!("No usable link key to secure an APS ACK for {source_eui64:?}");
@@ -300,11 +314,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         tracing::trace!("Prepared unicast APS frame: {aps_frame:?}");
 
         let aps_payload = if let Some(destination_eui64) = aps_security {
-            let encrypted = self
-                .core()
-                .aib
-                .aps_security
-                .encrypt_data(destination_eui64, &aps_frame);
+            let mut guard = self.core();
+            let core = &mut *guard;
+            let unkeyed =
+                ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), destination_eui64);
+            let encrypted =
+                core.aib
+                    .aps_security
+                    .encrypt_data(destination_eui64, &aps_frame, unkeyed);
+            drop(guard);
             match encrypted {
                 Some(encrypted) => {
                     self.persist_aps_frame_counter();

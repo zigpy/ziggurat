@@ -18,7 +18,7 @@ use ziggurat_zigbee::aps::frame::{
     ApsTunnelCommandFrame, ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus,
     ApsVerifyKeyCommandFrame, EncryptedApsCommandFrame,
 };
-use ziggurat_zigbee::aps::security::AppliedKey;
+use ziggurat_zigbee::aps::security::{AppliedKey, KeyAttributes};
 use ziggurat_zigbee::nwk::frame::{
     BROADCAST_RX_ON_WHEN_IDLE, Nsdu, NwkFrame, NwkPayload, NwkRouteDiscovery,
     NwkSecurityHeaderKeyId,
@@ -35,7 +35,7 @@ use ziggurat_zigbee::nwk::commands::{
 use super::{
     AddrConflictSource, Broadcast, Confirm, DeviceLeaveReason, EnqueueError, Frame, JoinKind,
     NwkDeviceType, NwkSecurityMode, RadioPhy, RouteDirective, SendHandle, SendMode, TxPolicy,
-    TxPriority, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
+    TxPriority, Unicast, ZigbeeCore, ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -416,13 +416,33 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub fn set_provisional_key(&self, ieee: Eui64, key: Key) {
         tracing::info!("Registered provisional link key for {ieee:?}");
 
-        self.core().aib.aps_security.set_provisional_key(ieee, key);
+        let mut guard = self.core();
+        let core = &mut *guard;
+        match &core.trust_center {
+            Some(trust_center) => {
+                trust_center.set_provisional_key(&mut core.aib.aps_security, ieee, key);
+            }
+            // Without a trust center the key is stored as it was before there was one
+            None => {
+                core.aib
+                    .aps_security
+                    .set_device_key(ieee, key, KeyAttributes::Provisional);
+            }
+        }
+        drop(guard);
     }
 
     /// Reset a joining device's link key state. The provisional key kept in effect,
     /// if any, is sent to the client so the device survives a stack restart.
     fn begin_join(&self, ieee: Eui64) {
-        let provisional_key = self.core().aib.aps_security.begin_join(ieee);
+        let mut guard = self.core();
+        let core = &mut *guard;
+        let provisional_key = core
+            .trust_center
+            .as_mut()
+            .expect("only the trust center admits joining devices")
+            .begin_join(&mut core.aib.aps_security, ieee);
+        drop(guard);
 
         if let Some(key) = provisional_key {
             tracing::info!("Device {ieee:?} is joining with its provisional link key");
@@ -473,10 +493,17 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let mut core = self.core();
 
-        let link_key = if join_kind == JoinKind::New {
-            core.aib.aps_security.join_link_key(destination_eui64)
-        } else {
-            core.aib.aps_security.device_link_key(destination_eui64)
+        let link_key = match (&core.trust_center, join_kind) {
+            (Some(trust_center), JoinKind::New) => {
+                trust_center.join_link_key(&core.aib.aps_security, destination_eui64)
+            }
+            // A rejoining device holds its current link key. Without a trust center, so
+            // does a joiner: its stored key, otherwise the well-known one
+            _ => {
+                let unkeyed =
+                    ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), destination_eui64);
+                core.aib.aps_security.link_key(destination_eui64, unkeyed).0
+            }
         };
 
         let encrypted = core
@@ -542,15 +569,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
-        let mut core = self.core();
+        let mut guard = self.core();
+        let core = &mut *guard;
         let network_key = core.nib.nwk_security.network_key();
+        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), extended_source);
 
         let decrypted = core.aib.aps_security.decrypt_command(
             extended_source,
             encrypted_command_frame,
             &network_key,
+            unkeyed,
         );
-        drop(core);
+        drop(guard);
 
         match decrypted {
             Some((command_frame, applied_key)) => {
@@ -727,11 +757,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         tracing::info!("Sending a new trust center link key to {source_ieee:?}");
 
-        let new_key = self.core().aib.aps_security.issue_device_key(
-            source_ieee,
-            Key(crate::rng::random_array::<R, 16>()),
-            applied_key,
-        );
+        let mut guard = self.core();
+        let core = &mut *guard;
+        let new_key = core
+            .trust_center
+            .as_mut()
+            .expect("Request-Key is handled only on the trust center")
+            .issue_device_key(
+                &core.aib.aps_security,
+                source_ieee,
+                Key(crate::rng::random_array::<R, 16>()),
+                applied_key,
+            );
+        drop(guard);
 
         // The key is persisted only once the device proves possession via Verify-Key
         // (see `handle_verify_key`); a device that never completes the exchange must not
@@ -759,17 +797,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }),
         };
 
-        let Some(encrypted_command) = self
-            .core()
-            .aib
-            .aps_security
-            .encrypt_command_with_applied_key(
-                source_ieee,
-                applied_key,
-                NwkSecurityHeaderKeyId::KeyLoadKey,
-                &transport_key_command,
-            )
-        else {
+        let mut guard = self.core();
+        let core = &mut *guard;
+        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), source_ieee);
+        let encrypted_command = core.aib.aps_security.encrypt_command_with_applied_key(
+            source_ieee,
+            applied_key,
+            NwkSecurityHeaderKeyId::KeyLoadKey,
+            &transport_key_command,
+            unkeyed,
+        );
+        drop(guard);
+        let Some(encrypted_command) = encrypted_command else {
             return;
         };
 
@@ -813,11 +852,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let source_ieee = verify.source_address;
 
-        let verified = self
-            .core()
-            .aib
-            .aps_security
-            .verify_device_key(source_ieee, &verify.initiator_verify_key_hash.0);
+        let mut guard = self.core();
+        let core = &mut *guard;
+        let verified = core
+            .trust_center
+            .as_mut()
+            .expect("Verify-Key is handled only on the trust center")
+            .verify_device_key(
+                &mut core.aib.aps_security,
+                source_ieee,
+                &verify.initiator_verify_key_hash.0,
+            );
+        drop(guard);
 
         let status = match verified {
             None => {
@@ -836,7 +882,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
                 // Persist only now that the device has proven possession (spec 4.7.3.3):
                 // the pending key has been promoted to the device's active key.
-                let key = self.core().aib.aps_security.device_link_key(source_ieee);
+                let key = {
+                    let core = self.core();
+                    core.trust_center
+                        .as_ref()
+                        .expect("Verify-Key is handled only on the trust center")
+                        .device_link_key(&core.aib.aps_security, source_ieee)
+                };
                 self.push_notification(ZigbeeNotification::LinkKeyUpdate {
                     ieee: source_ieee,
                     key,
@@ -880,11 +932,17 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let payload = if encrypted {
             // Confirm key commands are APS encrypted with the link key itself, i.e. the
             // "data key" (spec 4.4.1.3)
-            let encrypted = self.core().aib.aps_security.encrypt_command(
+            let mut guard = self.core();
+            let core = &mut *guard;
+            let unkeyed =
+                ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), destination_eui64);
+            let encrypted = core.aib.aps_security.encrypt_command(
                 destination_eui64,
                 NwkSecurityHeaderKeyId::DataKey,
                 &confirm_key_command,
+                unkeyed,
             );
+            drop(guard);
 
             self.persist_aps_frame_counter();
             encrypted.to_bytes()
@@ -919,11 +977,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 .source_ieee
                 .or_else(|| self.core().nib.address_map.eui64_for(router_nwk));
             if let Some(router_ieee) = router_ieee
-                && self
-                    .core()
-                    .aib
-                    .aps_security
-                    .has_unique_link_key(router_ieee)
+                && self.core().has_unique_link_key(router_ieee)
             {
                 tracing::warn!(
                     "Dropping unencrypted Update-Device from router {router_nwk:?} \
@@ -1080,8 +1134,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// exposed under the well-known key); the `allow_unsecured_rejoins` policy overrides
     /// this for migration scenarios.
     fn may_rejoin_unsecured(&self, eui64: Eui64) -> bool {
-        self.tunables.allow_unsecured_rejoins()
-            || self.core().aib.aps_security.has_unique_link_key(eui64)
+        self.tunables.allow_unsecured_rejoins() || self.core().has_unique_link_key(eui64)
     }
 
     pub(super) fn handle_rejoin_request(

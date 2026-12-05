@@ -1,6 +1,5 @@
 use crate::flat_map::FlatMap;
 
-use subtle::ConstantTimeEq;
 use ziggurat_ieee_802154::types::{Eui64, Key};
 use ziggurat_ieee_802154::{MAX_PHY_PACKET_SIZE, write_frame};
 
@@ -8,42 +7,11 @@ use crate::aps::frame::{
     ApsAckFrame, ApsAuxHeader, ApsCommandFrame, ApsDataFrame, EncryptedApsAckFrame,
     EncryptedApsCommandFrame, EncryptedApsDataFrame, SecuredApsFrame,
 };
-use crate::crypto::{
-    MIC_LENGTH, ezsp_tclk, key_load_key, key_transport_key, verify_key_hash, zstack_tclk,
-};
+use crate::crypto::{MIC_LENGTH, key_load_key, key_transport_key};
 use crate::nwk::frame::{NwkSecurityHeaderControlField, NwkSecurityHeaderKeyId, NwkSecurityLevel};
 
 #[cfg(test)]
 mod tests;
-
-/// Which stack's seed-to-key transformation a TCLK seed uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TclkFlavor {
-    ZStack,
-    Ezsp,
-}
-
-/// A trust center link key "seed" carried over from a microcontroller stack.
-///
-/// Both Z-Stack and EmberZNet derive unique link keys from a single seed plus the
-/// device's EUI64 instead of storing random per-device keys, each with its own
-/// transformation. Issuing keys from the same seed keeps the network migratable back
-/// to the original stack.
-#[derive(Debug, Clone)]
-pub struct TclkSeed {
-    pub seed: Key,
-    pub flavor: TclkFlavor,
-}
-
-impl TclkSeed {
-    /// The key this seed issues to a device.
-    pub fn derive(&self, eui64: Eui64) -> Key {
-        match self.flavor {
-            TclkFlavor::ZStack => zstack_tclk(&self.seed, eui64, 0),
-            TclkFlavor::Ezsp => ezsp_tclk(&self.seed, eui64),
-        }
-    }
-}
 
 /// The `KeyAttributes` of an `apsDeviceKeyPairSet` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +39,8 @@ pub struct DeviceLinkKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppliedKey {
     Network,
-    /// The device's key-pair entry (`device_link_key`).
+    /// The device's key-pair entry: its stored key, or the key a TCLK seed derives
+    /// for it.
     Device,
     /// The well-known global link key.
     Global,
@@ -86,26 +55,15 @@ impl AppliedKey {
     }
 }
 
-/// What we track per peer device. The two have independent lifetimes (a seed-derived
-/// device has a counter but no stored key, and reissuing a key
-/// (`issue_device_key`) must not reset the counter) so each field is independently
-/// optional. An entry with both fields empty is pruned. The counter restarts only
-/// with a different key (`verify_device_key`) or a fresh join (`begin_join`).
+/// What we track per peer device. The fields have independent lifetimes (a seed-derived
+/// device has a counter but no stored key, and reissuing a key must not reset the
+/// counter) so each is independently optional. The trust center restarts the counter
+/// only with a different key or a fresh join.
 #[derive(Debug, Default)]
 struct DeviceState {
     /// The unique trust center link key negotiated with this device, if any. Absent
     /// when the device still uses the well-known key or a seed-derived one.
     key: Option<DeviceLinkKey>,
-    /// A freshly issued unique key awaiting a Verify-Key exchange. The current `key`
-    /// (a previously verified key, or the well-known/seed fallback) stays usable until
-    /// this is promoted, so a device that never verifies is never stranded without a
-    /// usable key (spec 4.7.3.3 / 4.7.3.8).
-    pending_key: Option<Key>,
-    /// The key that secured the Transport-Key carrying `pending_key`; meaningless
-    /// while no key is pending. `AppliedKey::Device` names whatever `key` holds (the
-    /// seed-derived key while it holds none), so setting a different `key` drops the
-    /// pending key.
-    pending_key_sent_under: Option<AppliedKey>,
     /// Incoming security frame counter, spec 4.4.1.2 steps 4 and 9: a frame secured
     /// with a unique link key must carry a counter no smaller than this stored value,
     /// which is one past the last accepted counter. The client persists it along with
@@ -114,8 +72,12 @@ struct DeviceState {
     incoming_frame_counter: Option<u32>,
 }
 
-/// The APS security layer: the spec's `apsDeviceKeyPairSet`, link-key derivation, and
-/// APS frame encryption/decryption (commands, data, and ACKs).
+/// The APS security layer: the spec's `apsDeviceKeyPairSet` and APS frame
+/// encryption/decryption (commands, data, and ACKs).
+///
+/// The key a peer with no stored key shares with us is the caller's decision. Methods
+/// that may need it take `unkeyed`, which returns the key and the key-pair entry it
+/// counts as. It is called only for a peer with no stored key.
 #[derive(Debug)]
 pub struct ApsSecurity {
     /// The well-known key devices join with (usually "ZigBeeAlliance09")
@@ -123,9 +85,6 @@ pub struct ApsSecurity {
     local_eui64: Eui64,
     /// Per-device link keys and replay counters, keyed by peer EUI64
     devices: FlatMap<Eui64, DeviceState>,
-    /// When set, unique link keys are derived from this seed instead of generated
-    /// randomly, mirroring the stack the network was taken over from
-    tclk_seed: Option<TclkSeed>,
     /// The outgoing security frame counter shared by all frames encrypted with keys
     /// derived from link keys
     outgoing_frame_counter: u32,
@@ -138,17 +97,11 @@ pub struct ApsSecurity {
 }
 
 impl ApsSecurity {
-    pub const fn new(
-        global_link_key: Key,
-        local_eui64: Eui64,
-        tclk_seed: Option<TclkSeed>,
-        persist_interval: u32,
-    ) -> Self {
+    pub const fn new(global_link_key: Key, local_eui64: Eui64, persist_interval: u32) -> Self {
         Self {
             global_link_key,
             local_eui64,
             devices: FlatMap::new(),
-            tclk_seed,
             outgoing_frame_counter: 0,
             persist_interval,
             persisted_frame_counter: 0,
@@ -160,46 +113,40 @@ impl ApsSecurity {
         &self.global_link_key
     }
 
-    pub const fn tclk_seed(&self) -> Option<&TclkSeed> {
-        self.tclk_seed.as_ref()
-    }
-
     /// The unique link key on record for a device, if any.
-    fn device_key(&self, eui64: Eui64) -> Option<&DeviceLinkKey> {
+    pub fn device_key(&self, eui64: Eui64) -> Option<&DeviceLinkKey> {
         self.devices.get(&eui64).and_then(|e| e.key.as_ref())
     }
 
-    /// The key a device with no unique link key on record shares with us: the one a
-    /// configured TCLK seed issues to it, otherwise the well-known global key.
-    fn unkeyed_link_key(&self, eui64: Eui64) -> Key {
-        self.tclk_seed
-            .as_ref()
-            .map_or_else(|| self.global_link_key.clone(), |seed| seed.derive(eui64))
-    }
-
-    /// Drop an entry that no longer holds either a key or a replay counter.
-    fn prune_if_empty(&mut self, eui64: Eui64) {
-        if let Some(entry) = self.devices.get(&eui64)
-            && entry.key.is_none()
-            && entry.pending_key.is_none()
-            && entry.incoming_frame_counter.is_none()
-        {
-            self.devices.remove(&eui64);
+    /// The link key shared with a device, with the key-pair entry it belongs to: its
+    /// stored key, otherwise the one `unkeyed` returns.
+    #[allow(clippy::option_if_let_else)]
+    pub fn link_key(
+        &self,
+        eui64: Eui64,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
+    ) -> (Key, AppliedKey) {
+        match self.device_key(eui64) {
+            // A stored key equal to the global key would also count as the device's
+            // own. No device is ever issued the global key, so this never happens.
+            Some(entry) => (entry.key.clone(), AppliedKey::Device),
+            None => unkeyed(self),
         }
     }
 
     /// Restore a key negotiated in an earlier session and persisted by the client.
     pub fn restore_device_key(&mut self, eui64: Eui64, key: Key) {
-        let entry = self.devices.entry(eui64).or_default();
-        // A pending key went out under the key this replaces, so a request under this
-        // one must not get it back (with a TCLK seed the derived key is issued anyway)
-        if entry.key.as_ref().is_none_or(|old| old.key != key) {
-            entry.pending_key = None;
-        }
-        entry.key = Some(DeviceLinkKey {
-            key,
-            attributes: KeyAttributes::Verified,
-        });
+        self.set_device_key(eui64, key, KeyAttributes::Verified);
+    }
+
+    /// Store a device's link key.
+    pub fn set_device_key(&mut self, eui64: Eui64, key: Key, attributes: KeyAttributes) {
+        self.devices.entry(eui64).or_default().key = Some(DeviceLinkKey { key, attributes });
+    }
+
+    /// Forget everything on record for a device: its key and its incoming frame counter.
+    pub fn forget_device(&mut self, eui64: Eui64) {
+        self.devices.remove(&eui64);
     }
 
     /// Restore a device's incoming (replay) frame counter persisted by the client.
@@ -215,6 +162,13 @@ impl ApsSecurity {
         self.devices.get(&eui64)?.incoming_frame_counter
     }
 
+    /// Forget a device's incoming frame counter: its next frame starts a new count.
+    pub fn reset_incoming_frame_counter(&mut self, eui64: Eui64) {
+        if let Some(entry) = self.devices.get_mut(&eui64) {
+            entry.incoming_frame_counter = None;
+        }
+    }
+
     /// The outgoing frame counter shared by all link-key-encrypted frames, for the
     /// client to persist.
     pub const fn outgoing_frame_counter(&self) -> u32 {
@@ -227,59 +181,6 @@ impl ApsSecurity {
         self.outgoing_frame_counter = self.outgoing_frame_counter.max(counter);
     }
 
-    /// Register a link key provisioned out of band (derived from an install code)
-    /// for a device expected to join: an `apsDeviceKeyPairSet` entry with
-    /// `PROVISIONAL_KEY` attributes, replacing the well-known key for that device.
-    pub fn set_provisional_key(&mut self, eui64: Eui64, key: Key) {
-        let entry = self.devices.entry(eui64).or_default();
-        // A pending key went out under the key this replaces, so a request under this
-        // one must not get it back (with a TCLK seed the derived key is issued anyway)
-        if entry.key.as_ref().is_none_or(|old| old.key != key) {
-            entry.pending_key = None;
-        }
-        entry.key = Some(DeviceLinkKey {
-            key,
-            attributes: KeyAttributes::Provisional,
-        });
-    }
-
-    /// A device is joining fresh. A provisional (install-code) entry is its
-    /// pre-configured link key and survives the join, returned for the client to
-    /// persist; any other key on record is stale, since a factory-new device only
-    /// knows the well-known link key.
-    pub fn begin_join(&mut self, eui64: Eui64) -> Option<Key> {
-        let entry = self.devices.get_mut(&eui64)?;
-
-        // A key issued but not yet verified is stale once the device rejoins fresh.
-        entry.pending_key = None;
-        // So is its incoming frame counter: a factory-new device may count its frames
-        // from scratch, and the old value would reject them all as replays. This also
-        // holds when its key stays the same (a provisional key, or a TCLK seed): a
-        // spoofed join while joins are permitted can then reopen replays under that
-        // key, which needs the network key.
-        entry.incoming_frame_counter = None;
-
-        let provisional_key = match &entry.key {
-            Some(link_key) if link_key.attributes == KeyAttributes::Provisional => {
-                Some(link_key.key.clone())
-            }
-            Some(_) => {
-                entry.key = None;
-                None
-            }
-            None => None,
-        };
-
-        self.prune_if_empty(eui64);
-        provisional_key
-    }
-
-    /// Whether a device shares a key with us other than the well-known one. With a
-    /// TCLK seed configured every device implicitly does.
-    pub fn has_unique_link_key(&self, eui64: Eui64) -> bool {
-        self.device_key(eui64).is_some() || self.tclk_seed.is_some()
-    }
-
     pub fn device_key_count(&self) -> usize {
         self.devices.values().filter(|e| e.key.is_some()).count()
     }
@@ -289,114 +190,6 @@ impl ApsSecurity {
         self.devices
             .iter()
             .filter_map(|(eui64, entry)| entry.key.as_ref().map(|key| (*eui64, key)))
-    }
-
-    /// Issue a unique link key for a device, held as *pending* until the device proves
-    /// possession via a Verify-Key exchange. The device's current key (if any) stays
-    /// usable until then, so a device that never verifies is not stranded.
-    /// `fresh_key` is caller-generated randomness, used only when no TCLK seed is
-    /// configured.
-    ///
-    /// A key already pending is issued again if the request is secured with the key
-    /// that carried it (`sent_under`, the key the reply goes out under): a device
-    /// retrying its Request-Key, or one whose request crossed our Transport-Key, may
-    /// have installed that key and will verify it, not a newer one. A request under
-    /// any other key gets a fresh key, so a pending key never goes out under a key
-    /// other than the one that first carried it (such as the well-known key, after an
-    /// install-code key). A device whose Verify-Key was lost and that asks again
-    /// under the same key is offered the key it already holds, as it always is with a
-    /// TCLK seed. The key stays pending until it is verified, replaced by a request
-    /// under another key, dropped when the device joins fresh (`begin_join`) or its
-    /// `key` changes, or lost on a restart.
-    pub fn issue_device_key(
-        &mut self,
-        eui64: Eui64,
-        fresh_key: Key,
-        sent_under: AppliedKey,
-    ) -> Key {
-        let seed = self.tclk_seed.as_ref();
-        let entry = self.devices.entry(eui64).or_default();
-
-        if let Some(pending) = &entry.pending_key
-            && entry.pending_key_sent_under == Some(sent_under)
-        {
-            return pending.clone();
-        }
-
-        let key = seed.map_or(fresh_key, |seed| seed.derive(eui64));
-        entry.pending_key = Some(key.clone());
-        entry.pending_key_sent_under = Some(sent_under);
-
-        key
-    }
-
-    /// The link key currently shared with an on-network device: its negotiated unique
-    /// key, the key a configured TCLK seed issued to it (possibly before we took over
-    /// the network — devices keep using their seed-derived keys across a trust center
-    /// swap without ever rejoining), or the well-known global key.
-    ///
-    /// Only joining devices share the well-known key: fresh joins use
-    /// [`Self::join_link_key`] instead.
-    pub fn device_link_key(&self, eui64: Eui64) -> Key {
-        self.device_link_key_with_entry(eui64).0
-    }
-
-    /// [`Self::device_link_key`], with the key-pair entry it belongs to.
-    fn device_link_key_with_entry(&self, eui64: Eui64) -> (Key, AppliedKey) {
-        match (self.device_key(eui64), &self.tclk_seed) {
-            // A stored key equal to the global key would also count as the device's
-            // own. No device is ever issued the global key, so this never happens.
-            (Some(entry), _) => (entry.key.clone(), AppliedKey::Device),
-            (None, Some(seed)) => (seed.derive(eui64), AppliedKey::Device),
-            (None, None) => (self.global_link_key.clone(), AppliedKey::Global),
-        }
-    }
-
-    /// The key a factory-new joiner shares with us before any key exchange: its
-    /// provisional install-code key if one was registered, otherwise the well-known
-    /// key. A joiner never holds a seed-derived key yet.
-    pub fn join_link_key(&self, eui64: Eui64) -> Key {
-        self.device_key(eui64).map_or_else(
-            || self.global_link_key.clone(),
-            |link_key| link_key.key.clone(),
-        )
-    }
-
-    /// Zigbee spec 4.4.8.1: check a device's keyed hash proving possession of its link
-    /// key, marking the key verified on success. `None` means no key is on record.
-    pub fn verify_device_key(&mut self, eui64: Eui64, hash: &[u8; 16]) -> Option<bool> {
-        let current_key = self.device_link_key(eui64);
-        let entry = self.devices.get_mut(&eui64)?;
-
-        // A just-issued pending key is verified first and, on success, promoted to the
-        // device's active key; otherwise the device is re-verifying its current key.
-        if let Some(pending) = entry.pending_key.clone() {
-            if verify_key_hash(&pending).ct_eq(hash).into() {
-                // Spec 4.4.8.1.3 step 6: the counter restarts with the confirmed key, as
-                // the device may restart its own (BDB 9.2 step 3). Unlike step 6, not for
-                // a re-issued identical key (from a TCLK seed), mirroring the same-key
-                // exception of spec 4.6.3.5.3.1: Verify-Key is sent unencrypted, so a
-                // replayed one must not reset replay protection.
-                if pending != current_key {
-                    entry.incoming_frame_counter = None;
-                }
-                entry.key = Some(DeviceLinkKey {
-                    key: pending,
-                    attributes: KeyAttributes::Verified,
-                });
-                entry.pending_key = None;
-                return Some(true);
-            }
-            return Some(false);
-        }
-
-        let link_key = entry.key.as_mut()?;
-        if verify_key_hash(&link_key.key).ct_eq(hash).into() {
-            link_key.attributes = KeyAttributes::Verified;
-            Some(true)
-        } else {
-            Some(false)
-        }
     }
 
     /// Security frame counters must never wrap: that would reuse a CCM* nonce.
@@ -436,8 +229,9 @@ impl ApsSecurity {
         destination: Eui64,
         key_id: NwkSecurityHeaderKeyId,
         command: &'f ApsCommandFrame,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
     ) -> SecuredApsFrame<'f, ApsCommandFrame> {
-        let link_key = self.device_link_key(destination);
+        let (link_key, _) = self.link_key(destination, unkeyed);
         self.encrypt_command_with_link_key(&link_key, key_id, command)
     }
 
@@ -466,10 +260,11 @@ impl ApsSecurity {
         applied: AppliedKey,
         key_id: NwkSecurityHeaderKeyId,
         command: &'f ApsCommandFrame,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
     ) -> Option<SecuredApsFrame<'f, ApsCommandFrame>> {
         let link_key = match applied {
             AppliedKey::Network => return None,
-            AppliedKey::Device => self.device_link_key(source),
+            AppliedKey::Device => self.link_key(source, unkeyed).0,
             AppliedKey::Global => self.global_link_key.clone(),
         };
 
@@ -479,11 +274,15 @@ impl ApsSecurity {
     /// The key allowed to APS-encrypt outgoing data frames and ACKs for a device.
     /// Spec 4.4.1.1 step 1a: only provisional or verified `apsDeviceKeyPairSet`
     /// entries may encrypt; a key issued to a device but not yet verified may not.
-    fn data_link_key(&self, eui64: Eui64) -> Option<Key> {
+    fn data_link_key(
+        &self,
+        eui64: Eui64,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
+    ) -> Option<Key> {
         match self.device_key(eui64) {
             Some(entry) if entry.attributes == KeyAttributes::Unverified => None,
             Some(entry) => Some(entry.key.clone()),
-            None => Some(self.unkeyed_link_key(eui64)),
+            None => Some(unkeyed(self).0),
         }
     }
 
@@ -494,8 +293,9 @@ impl ApsSecurity {
         &mut self,
         destination: Eui64,
         frame: &'f ApsDataFrame,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
     ) -> Option<SecuredApsFrame<'f, ApsDataFrame>> {
-        let key = self.data_link_key(destination)?;
+        let key = self.data_link_key(destination, unkeyed)?;
         let aux_header = self.next_aux_header(NwkSecurityHeaderKeyId::DataKey);
 
         Some(SecuredApsFrame::new(frame, &key, &aux_header))
@@ -507,8 +307,9 @@ impl ApsSecurity {
         &mut self,
         destination: Eui64,
         ack: &'f ApsAckFrame,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
     ) -> Option<SecuredApsFrame<'f, ApsAckFrame>> {
-        let key = self.data_link_key(destination)?;
+        let key = self.data_link_key(destination, unkeyed)?;
         let aux_header = self.next_aux_header(NwkSecurityHeaderKeyId::DataKey);
 
         Some(SecuredApsFrame::new(ack, &key, &aux_header))
@@ -549,9 +350,9 @@ impl ApsSecurity {
 
     /// Try the keys an inbound APS frame from a device may be secured with: the network
     /// key when the auxiliary header says so, otherwise the `key_id` derivative of the
-    /// device's link key, falling back to the well-known key (devices encrypt with the
-    /// well-known key until their key exchange completes, so retried frames may still
-    /// use it even when a unique key is on record). Frames secured with a unique link
+    /// device's link key (`unkeyed` when none is stored), falling back to the well-known
+    /// key (devices encrypt with the well-known key until their key exchange completes,
+    /// so retried frames may still use it even when a unique key is on record). Frames secured with a unique link
     /// key are checked against the incoming frame counter to reject replays.
     ///
     /// Also returns which key it was secured under, so a reply can reuse the same
@@ -561,6 +362,7 @@ impl ApsSecurity {
         source: Eui64,
         aux_header: &ApsAuxHeader,
         network_key: &Key,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
         decrypt: impl Fn(&Key) -> Option<T>,
     ) -> Option<(T, AppliedKey)> {
         // Spec 4.4.1.2 step 1: the maximum frame counter value is never valid
@@ -578,7 +380,7 @@ impl ApsSecurity {
             decrypt(&Self::select_key(link_key, key_id).expect("NetworkKey is handled above"))
         };
 
-        let (link_key, entry) = self.device_link_key_with_entry(source);
+        let (link_key, entry) = self.link_key(source, unkeyed);
         let (frame, applied) = match decrypt_with(&link_key) {
             Some(frame) => (frame, entry),
             // Devices encrypt with the well-known key until their key exchange completes
@@ -617,8 +419,9 @@ impl ApsSecurity {
         source: Eui64,
         frame: &EncryptedApsCommandFrame<'_>,
         network_key: &Key,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
     ) -> Option<(ApsCommandFrame, AppliedKey)> {
-        self.decrypt_frame(source, &frame.aux_header, network_key, |key| {
+        self.decrypt_frame(source, &frame.aux_header, network_key, unkeyed, |key| {
             frame.decrypt(key).ok()
         })
     }
@@ -628,8 +431,9 @@ impl ApsSecurity {
         source: Eui64,
         frame: &EncryptedApsDataFrame<'_>,
         network_key: &Key,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
     ) -> Option<ApsDataFrame> {
-        self.decrypt_frame(source, &frame.aux_header, network_key, |key| {
+        self.decrypt_frame(source, &frame.aux_header, network_key, unkeyed, |key| {
             frame.decrypt(key, source).ok()
         })
         .map(|(frame, _key)| frame)
@@ -640,8 +444,9 @@ impl ApsSecurity {
         source: Eui64,
         frame: &EncryptedApsAckFrame<'_>,
         network_key: &Key,
+        unkeyed: impl FnOnce(&Self) -> (Key, AppliedKey),
     ) -> Option<ApsAckFrame> {
-        self.decrypt_frame(source, &frame.aux_header, network_key, |key| {
+        self.decrypt_frame(source, &frame.aux_header, network_key, unkeyed, |key| {
             frame.decrypt(key, source).ok()
         })
         .map(|(frame, _key)| frame)

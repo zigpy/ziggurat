@@ -9,6 +9,7 @@ use ziggurat_phy::{
 };
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
+use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::zcl::application::Application;
 use ziggurat_zigbee::zdp::descriptors::Descriptors;
@@ -45,8 +46,9 @@ mod zdp;
 use send_handle::SendWatches;
 pub use send_handle::{SendHandle, SendProgress};
 
+pub use ziggurat_trust_center::{TclkFlavor, TclkSeed, TrustCenter};
 pub use ziggurat_zigbee::aps::security as aps_security;
-pub use ziggurat_zigbee::aps::security::{ApsSecurity, TclkSeed};
+pub use ziggurat_zigbee::aps::security::ApsSecurity;
 pub use ziggurat_zigbee::constants::{
     MAX_DEPTH, PROTOCOL_VERSION, STACK_PROFILE, TunableError, Tunables, WELL_KNOWN_LINK_KEY,
 };
@@ -427,9 +429,8 @@ pub struct Aib {
     /// sends. Randomly seeded, since a restart must not reuse the counters a peer still
     /// holds in its duplicate-rejection table.
     pub aps_counter: u8,
-    /// APS-layer security material and operations (`apsDeviceKeyPairSet`, link-key
-    /// derivation, command encryption). Holds the non-spec TCLK seed used to derive
-    /// keys when the network was taken over from a microcontroller stack.
+    /// APS-layer security material and operations (`apsDeviceKeyPairSet`, frame
+    /// counters, command encryption)
     pub aps_security: ApsSecurity,
     /// `apsTrustCenterAddress`: our own EUI64 when we are the trust center
     pub trust_center_address: Eui64,
@@ -487,6 +488,37 @@ pub struct ZigbeeCore {
     /// While set and in the future, the beacon-spam reactor sends a beacon every 5 ms
     /// (the `hack_beacon_spam_duration` hack). Each beacon request extends it.
     pub beacon_spam_until: Option<CoreInstant>,
+
+    /// The trust center's key state and policy, present when `apsTrustCenterAddress`
+    /// is our own EUI64.
+    pub trust_center: Option<TrustCenter>,
+}
+
+impl ZigbeeCore {
+    /// The `unkeyed` argument of [`ApsSecurity`]'s methods: the link key a peer with no
+    /// stored key shares with us, with the key-pair entry it counts as. The trust center
+    /// decides it when we hold one; otherwise it is the well-known key. It borrows only
+    /// the trust center, so it can be passed while the key table is borrowed.
+    #[allow(clippy::option_if_let_else)]
+    pub fn unkeyed_link_key(
+        trust_center: Option<&TrustCenter>,
+        eui64: Eui64,
+    ) -> impl FnOnce(&ApsSecurity) -> (Key, AppliedKey) + '_ {
+        move |aps_security| match trust_center {
+            Some(trust_center) => trust_center.unkeyed_link_key(aps_security, eui64),
+            None => (aps_security.global_link_key().clone(), AppliedKey::Global),
+        }
+    }
+
+    /// Whether a device shares a key with us other than the well-known one.
+    #[allow(clippy::option_if_let_else)]
+    pub fn has_unique_link_key(&self, eui64: Eui64) -> bool {
+        let aps_security = &self.aib.aps_security;
+        match &self.trust_center {
+            Some(trust_center) => trust_center.has_unique_link_key(aps_security, eui64),
+            None => aps_security.device_key(eui64).is_some(),
+        }
+    }
 }
 
 /// Guard over the protocol [`ZigbeeCore`], obtained from [`ZigbeeStack::core`]. It encodes
@@ -574,7 +606,6 @@ impl State {
         let mut aps_security = ApsSecurity::new(
             config.tc_link_key.clone(),
             config.ieee_address,
-            config.tclk_seed.clone(),
             FRAME_COUNTER_NOTIFY_INTERVAL,
         );
         aps_security.restore_outgoing_frame_counter(config.aps_frame_counter);
@@ -627,6 +658,8 @@ impl State {
                 permitting_joins_until: None,
                 trust_center_joins_until: None,
                 beacon_spam_until: None,
+                trust_center: (config.trust_center_address == config.ieee_address)
+                    .then(|| TrustCenter::new(config.tclk_seed.clone())),
             }),
             aps_duplicates: Mutex::new(FlatMap::new()),
 
@@ -950,8 +983,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Whether we are the trust center. Takes the core so that it can be read under a
     /// guard the caller already holds.
-    pub(crate) fn is_trust_center(&self, core: &ZigbeeCore) -> bool {
-        core.aib.trust_center_address == self.state.ieee_address
+    pub(crate) const fn is_trust_center(&self, core: &ZigbeeCore) -> bool {
+        core.trust_center.is_some()
     }
 
     pub fn core_now(&self) -> CoreInstant {
