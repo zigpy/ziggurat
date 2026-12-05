@@ -2,6 +2,7 @@
 //! network key (spec 3.6.1.6.1.1).
 
 use alloc::collections::VecDeque;
+use core::time::Duration;
 
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_ieee_802154::{
@@ -17,9 +18,7 @@ use ziggurat_zigbee::crypto::key_transport_key;
 use ziggurat_zigbee::nwk::frame::{EncryptedNwkFrame, NwkFrameType, NwkSecurityHeaderKeyId};
 
 use crate::discovery::PotentialParent;
-use crate::{
-    APS_SECURITY_TIMEOUT, Action, Joined, MAC_RESPONSE_WAIT_TIME, NO_SHORT_ADDRESS, RadioSetup,
-};
+use crate::{APS_SECURITY_TIMEOUT, Action, Joined, NO_SHORT_ADDRESS, RadioSetup};
 
 /// Why an attempt failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,12 +55,18 @@ enum State {
 #[derive(Debug)]
 pub struct Attach {
     parent: PotentialParent,
+    /// macResponseWaitTime
+    response_wait_time: Duration,
     state: State,
 }
 
 impl Attach {
     /// Program the radio for the parent's network and send the association request.
-    pub fn start(parent: PotentialParent, actions: &mut VecDeque<Action>) -> Self {
+    pub fn start(
+        parent: PotentialParent,
+        response_wait_time: Duration,
+        actions: &mut VecDeque<Action>,
+    ) -> Self {
         tracing::debug!("Associating with {parent:?}");
 
         actions.push_back(Action::Radio(RadioSetup {
@@ -77,6 +82,7 @@ impl Attach {
 
         Self {
             parent,
+            response_wait_time,
             state: State::RequestSent,
         }
     }
@@ -100,7 +106,7 @@ impl Attach {
             State::RequestSent | State::PollSent if !acked => Some(Err(AttachError::NoAck)),
             State::RequestSent => {
                 self.state = State::ResponseWait {
-                    poll_at: now + MAC_RESPONSE_WAIT_TIME,
+                    poll_at: now + self.response_wait_time,
                 };
                 None
             }
@@ -108,7 +114,7 @@ impl Attach {
             // bound. Our own bound: another macResponseWaitTime.
             State::PollSent => {
                 self.state = State::AwaitingResponse {
-                    deadline: now + MAC_RESPONSE_WAIT_TIME,
+                    deadline: now + self.response_wait_time,
                 };
                 None
             }

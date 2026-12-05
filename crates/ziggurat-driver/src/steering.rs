@@ -45,6 +45,7 @@ pub(crate) async fn steer<P: RadioPhy, R: Runtime>(
     let mut rx = radio.subscribe_rx();
     let retries = SteeringRetries {
         same_network_join_attempts: tunables.same_network_join_attempts(),
+        mac_response_wait_time: tunables.mac_response_wait_time(),
         retries: tunables.steering_retries(),
         max_wait: tunables.steering_retry_max_wait(),
     };

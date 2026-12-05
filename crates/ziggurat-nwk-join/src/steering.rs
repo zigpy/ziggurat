@@ -27,11 +27,13 @@ pub struct SteeringConfig {
     pub scan_duration: u8,
 }
 
-/// How steering retries.
+/// How steering retries and waits.
 #[derive(Debug, Clone, Copy)]
 pub struct SteeringRetries {
     /// How many join attempts each network gets (BDB 9.8 step 7)
     pub same_network_join_attempts: u8,
+    /// macResponseWaitTime: the wait for an association response
+    pub mac_response_wait_time: Duration,
     /// How many more times steering runs after it ends without joining a network
     pub retries: u8,
     /// The longest random wait before each retry
@@ -213,7 +215,11 @@ impl Steering {
             networks,
             parents,
             attempts_left: attempts - 1,
-            attach: Attach::start(parent, &mut self.actions),
+            attach: Attach::start(
+                parent,
+                self.retries.mac_response_wait_time,
+                &mut self.actions,
+            ),
         };
     }
 

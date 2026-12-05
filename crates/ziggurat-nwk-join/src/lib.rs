@@ -24,10 +24,6 @@ pub use steering::{Steering, SteeringConfig, SteeringError, SteeringRetries};
 /// 802.15.4 aBaseSuperframeDuration on the 2.4 GHz PHY: 960 symbols of 16 us.
 pub const BASE_SUPERFRAME_DURATION: Duration = Duration::from_micros(960 * 16);
 
-/// 802.15.4 macResponseWaitTime: how long a parent may take to have the response to a
-/// request ready.
-pub const MAC_RESPONSE_WAIT_TIME: Duration = Duration::from_micros(32 * 960 * 16);
-
 pub use ziggurat_zigbee::constants::APS_SECURITY_TIMEOUT;
 
 /// The short address of a device that is not on a network (nwkNetworkAddress default).

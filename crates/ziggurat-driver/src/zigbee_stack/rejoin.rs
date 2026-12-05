@@ -148,6 +148,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             primary_channels: ChannelMask(ChannelMask::BDB_PRIMARY.0 & channel_mask),
             secondary_channels: ChannelMask(ChannelMask::BDB_SECONDARY.0 & channel_mask),
             scan_duration: SCAN_DURATION,
+            mac_response_wait_time: self.tunables.mac_response_wait_time(),
         };
         let radio = RadioSetup {
             channel: core.nib.channel,

@@ -456,6 +456,12 @@ tunables! {
     /// unacknowledged before declaring it failed.
     mac_max_frame_retries: u8 = 5,
 
+    /// `macResponseWaitTime`, the 802.15.4 PIB attribute: how long a device waits for
+    /// the response to a request, such as an association or rejoin response. 802.15.4
+    /// allows 2 to 64 aBaseSuperframeDuration and says it "may be set to match the
+    /// specific requirements of the network". The default is 32 aBaseSuperframeDuration.
+    mac_response_wait_time: Duration = Duration::from_micros(32 * 960 * 16),
+
     /// Broadcast admission budget: a token bucket shared across traffic classes,
     /// bounding broadcast *rate*.
     broadcast_budget_tokens: u8 = 40,
