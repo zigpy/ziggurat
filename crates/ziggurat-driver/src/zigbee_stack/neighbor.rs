@@ -6,14 +6,16 @@ use ziggurat_phy::RadioPhy;
 
 use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand, NwkLinkStatusCommand};
-use ziggurat_zigbee::nwk::frame::{BROADCAST_ALL_ROUTERS_AND_COORDINATOR, NwkFrame};
+use ziggurat_zigbee::nwk::frame::{
+    BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame,
+};
 use ziggurat_zigbee::nwk::next_hop;
 
 use super::TrafficClass;
 
 use super::{
-    Broadcast, DeviceLeaveReason, EnqueueError, NwkSecurityMode, SendHandle, TxPolicy, TxPriority,
-    ZigbeeNotification, ZigbeeStack,
+    Broadcast, DeliveryError, DeviceLeaveReason, EnqueueError, NwkSecurityMode, SendHandle,
+    TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -282,6 +284,45 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 let _ = link_status.delivered().await;
             }
         }
+    }
+
+    /// Spec 3.6.1.11.1: tell the neighbors that we leave the network for good, with a
+    /// one-hop broadcast leave (request 0, rejoin 0). Completes once it is on air.
+    pub async fn announce_leave(&self) -> Result<(), DeliveryError> {
+        self.broadcast_leave(false, false).await
+    }
+
+    /// Spec 3.6.1.11.1: tell the neighbors that we leave the network, with a one-hop
+    /// broadcast leave. Completes once it is on air.
+    async fn broadcast_leave(
+        &self,
+        rejoin: bool,
+        remove_children: bool,
+    ) -> Result<(), DeliveryError> {
+        // Spec 3.4.4.2: a leave that is not a request goes to every device with its
+        // receiver on, and is not relayed
+        let network_address = self.core().nib.network_address;
+        let frame = self
+            .nwk_command_frame(
+                network_address,
+                BROADCAST_RX_ON_WHEN_IDLE,
+                NwkCommand::Leave(NwkLeaveCommand {
+                    rejoin,
+                    request: false,
+                    remove_children,
+                }),
+            )
+            .with_radius(1);
+
+        let sent = self.send_oneshot_broadcast(Broadcast {
+            frame,
+            security: NwkSecurityMode::NetworkKey,
+            policy: TxPolicy {
+                priority: TxPriority::StackCritical,
+                class: TrafficClass::Critical,
+            },
+        });
+        sent.handed_off().await
     }
 
     /// Zigbee spec 3.6.1.10.3: a device announces that it is leaving the network, or

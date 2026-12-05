@@ -5,10 +5,9 @@ use crate::aps::frame::{
     ApsRequestKeyCommandFrame, ApsRequestKeyType,
 };
 use crate::nwk::frame::Nsdu;
+use crate::nwk::security::{LOW_WATER_MARK, RESERVATION_SIZE};
 
 use super::*;
-
-const PERSIST_INTERVAL: u32 = 100;
 
 /// The key a peer with no stored key shares with us, without a trust center.
 fn well_known(_: &ApsSecurity) -> (Key, AppliedKey) {
@@ -16,7 +15,7 @@ fn well_known(_: &ApsSecurity) -> (Key, AppliedKey) {
 }
 
 fn security() -> ApsSecurity {
-    ApsSecurity::new(Key([0; 16]), Eui64::from_be_bytes([0; 8]), PERSIST_INTERVAL)
+    ApsSecurity::new(Key([0; 16]), Eui64::from_be_bytes([0; 8]))
 }
 
 /// Encrypt `frames` frames, as far as the counter is concerned.
@@ -90,43 +89,81 @@ fn test_request_key_under_the_network_key_is_not_link_key_secured() {
     assert!(AppliedKey::Device.is_link_key());
 }
 
+// Nothing is reserved at first: the first frame overruns and asks for a reservation.
 #[test]
-fn test_counter_is_persisted_once_per_interval() {
+fn test_first_frame_requests_a_reservation() {
     let mut security = security();
-
-    advance(&mut security, PERSIST_INTERVAL - 1);
-    assert_eq!(security.take_counter_to_persist(), None);
 
     advance(&mut security, 1);
-    assert_eq!(security.take_counter_to_persist(), Some(PERSIST_INTERVAL));
-    assert_eq!(security.take_counter_to_persist(), None);
+    assert_eq!(
+        security.request_frame_counter_reservation(),
+        Some(1 + RESERVATION_SIZE)
+    );
+    assert_eq!(security.request_frame_counter_reservation(), None);
 }
 
-// A caller that did not ask in time still gets the value, and the next one is a full
-// interval after it.
 #[test]
-fn test_missed_call_persists_the_counter_at_the_next_one() {
+fn test_reservation_is_requested_once_at_the_low_water_mark() {
     let mut security = security();
+    advance(&mut security, 1);
+    let reservation = security.request_frame_counter_reservation().unwrap();
+    security.frame_counter_reservation_stored(reservation);
 
-    advance(&mut security, PERSIST_INTERVAL + 30);
+    advance(&mut security, RESERVATION_SIZE - LOW_WATER_MARK - 1);
+    assert_eq!(security.request_frame_counter_reservation(), None);
+
+    advance(&mut security, 1);
     assert_eq!(
-        security.take_counter_to_persist(),
-        Some(PERSIST_INTERVAL + 30)
+        security.request_frame_counter_reservation(),
+        Some(RESERVATION_SIZE - LOW_WATER_MARK + 1 + RESERVATION_SIZE)
     );
+    assert_eq!(security.request_frame_counter_reservation(), None);
+}
 
-    advance(&mut security, PERSIST_INTERVAL - 1);
-    assert_eq!(security.take_counter_to_persist(), None);
+// The encryption paths cannot wait, so an exhausted reservation is overrun.
+#[test]
+fn test_exhausted_reservation_is_overrun() {
+    let mut security = security();
+    advance(&mut security, 1);
+    let reservation = security.request_frame_counter_reservation().unwrap();
+
+    advance(&mut security, RESERVATION_SIZE + 10);
+    assert_eq!(security.outgoing_frame_counter(), RESERVATION_SIZE + 11);
+
+    security.frame_counter_reservation_stored(reservation);
+    assert_eq!(
+        security.request_frame_counter_reservation(),
+        Some(RESERVATION_SIZE + 11 + RESERVATION_SIZE)
+    );
+}
+
+#[test]
+fn test_stored_reservation_raises_the_limit() {
+    let mut security = security();
+    advance(&mut security, 1);
+    let first = security.request_frame_counter_reservation().unwrap();
+    security.frame_counter_reservation_stored(first);
+
+    advance(&mut security, RESERVATION_SIZE - LOW_WATER_MARK);
+    let second = security.request_frame_counter_reservation().unwrap();
+    security.frame_counter_reservation_stored(second);
+
+    advance(&mut security, RESERVATION_SIZE - LOW_WATER_MARK - 1);
+    assert_eq!(security.request_frame_counter_reservation(), None);
 }
 
 // The restored value may be one the client never stored, such as its own margin on top
-// of what it had. The first frame after it tells the client where the counter is.
+// of what it had. Nothing past it is reserved.
 #[test]
-fn test_restored_counter_is_persisted_at_the_first_frame() {
+fn test_restored_counter_requests_a_reservation_at_the_first_frame() {
     let mut security = security();
     security.restore_outgoing_frame_counter(12_345);
 
     advance(&mut security, 1);
-    assert_eq!(security.take_counter_to_persist(), Some(12_346));
+    assert_eq!(
+        security.request_frame_counter_reservation(),
+        Some(12_346 + RESERVATION_SIZE)
+    );
 }
 
 const OLD_KEY: Key = Key([0x11; 16]);

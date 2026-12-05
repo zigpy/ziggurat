@@ -1,7 +1,7 @@
 //! The runtime-agnostic bridge between the wire payloads and a live `ZigbeeStack`.
 //!
-//! Reads (network info, table scans), writes (load appliers), and the mappings for
-//! `configure`, `send_aps`, beacons, and notifications. Shared verbatim by the
+//! Reads (network info, table scans), the persisted state that `configure` and the
+//! loads carry, and the mappings for `send_aps`, beacons, and notifications. Shared verbatim by the
 //! embedded firmware and the host server so the two cannot drift.
 
 use alloc::vec::Vec;
@@ -10,13 +10,12 @@ use core::time::Duration;
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::zigbee_stack::{
     ApsAck, DeliveryError, DeviceLeaveReason, EnqueueError, GpdId, GpdfTarget, HostRoute,
-    NetworkBeacon, NetworkConfig, NwkDeviceType, RouteDirective, SendHandle, TclkFlavor, TclkSeed,
+    NetworkBeacon, NwkDeviceType, Persisted, RouteDirective, SendHandle, TclkFlavor, TclkSeed,
     TrustCenter, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::nwk::frame::NwkSecurityHeaderKeyId;
-use ziggurat_zigbee::nwk::neighbors::{ChildDescriptor, Relationship};
 use ziggurat_zigbee::nwk::routing;
 use ziggurat_zigbee::zdp::descriptors::ManufacturerCode;
 use ziggurat_zigbee::zdp::{SimpleDescriptor, MAX_DESCRIPTOR_SIZE};
@@ -25,46 +24,61 @@ use crate::send_tracker::{ConfirmKind, SendTracker};
 
 use crate::wire::*;
 
-/// Child entries restored from a backup re-negotiate their real timeout at the
-/// first keepalive; until then they age out after a conservative day.
-const RESTORED_CHILD_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Map a `configure` payload to the driver's `NetworkConfig`. The caller restores
-/// the APS frame counter from `payload.state.aps_frame_counter` after construction.
-pub fn network_config(payload: &ConfigurePayload) -> NetworkConfig {
-    let state = &payload.state;
-    NetworkConfig {
-        role: match payload.role {
-            NodeRole::Router => NwkDeviceType::Router,
-            NodeRole::Coordinator => NwkDeviceType::Coordinator,
-        },
-        channel: state.channel,
-        update_id: state.nwk_update_id,
-        pan_id: state.pan_id,
-        extended_pan_id: state.extended_pan_id,
-        network_address: state.nwk_address,
-        ieee_address: state.ieee_address,
-        trust_center_address: match payload.role {
-            // `Configure` carries no trust center address for a router
-            NodeRole::Router => Eui64([0; 8]),
-            NodeRole::Coordinator => state.ieee_address,
-        },
-        network_key: state.network_key.clone(),
-        network_key_seq_number: state.network_key_seq,
-        network_key_tx_counter: state.network_key_tx_counter,
-        tc_link_key: state.tc_link_key.clone(),
-        aps_frame_counter: state.aps_frame_counter,
-        tclk_seed: state.has_tclk_seed.then(|| TclkSeed {
-            seed: state.tclk_seed.clone(),
-            flavor: match state.tclk_flavor {
-                TclkFlavorId::Ezsp => TclkFlavor::Ezsp,
-                TclkFlavorId::ZStack => TclkFlavor::ZStack,
-            },
-        }),
-        depth: payload.depth,
-        concentrator: payload.source_routing,
-        tx_power: Some(state.tx_power),
+pub(crate) const fn node_role(role: NodeRole) -> NwkDeviceType {
+    match role {
+        NodeRole::Router => NwkDeviceType::Router,
+        NodeRole::Coordinator => NwkDeviceType::Coordinator,
     }
+}
+
+pub(crate) const fn tclk_seed(seed: Key, flavor: TclkFlavorId) -> TclkSeed {
+    TclkSeed {
+        seed,
+        flavor: match flavor {
+            TclkFlavorId::Ezsp => TclkFlavor::Ezsp,
+            TclkFlavorId::ZStack => TclkFlavor::ZStack,
+        },
+    }
+}
+
+/// The persisted state a `configure` payload carries: what `SetRole` through
+/// `SetApsFrameCounter`, `SetTrustCenterAddress`, `SetChannel`, `SetNwkUpdateId`,
+/// `SetTxPower` and `SetConcentrator` store. The optional TCLK seed comes first: a
+/// network is complete once every required entry is stored, so an interrupted write must
+/// not lose the seed.
+pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
+    let state = &payload.state;
+    let seed = state
+        .has_tclk_seed
+        .then(|| Persisted::TclkSeed(tclk_seed(state.tclk_seed.clone(), state.tclk_flavor)));
+    let trust_center_address = match payload.role {
+        // `Configure` carries no trust center address for a router
+        NodeRole::Router => Eui64([0; 8]),
+        NodeRole::Coordinator => state.ieee_address,
+    };
+
+    seed.into_iter()
+        .chain([
+            Persisted::DeviceType(node_role(payload.role)),
+            Persisted::Depth(payload.depth),
+            Persisted::PanId(state.pan_id),
+            Persisted::ExtendedPanId(state.extended_pan_id),
+            Persisted::NwkAddress(state.nwk_address),
+            Persisted::IeeeAddress(state.ieee_address),
+            Persisted::NetworkKey {
+                key: state.network_key.clone(),
+                seq: state.network_key_seq,
+            },
+            Persisted::TcLinkKey(state.tc_link_key.clone()),
+            Persisted::TrustCenterAddress(trust_center_address),
+            Persisted::Channel(state.channel),
+            Persisted::UpdateId(state.nwk_update_id),
+            Persisted::TxPower(state.tx_power),
+            Persisted::Concentrator(payload.source_routing),
+            Persisted::NwkFrameCounter(state.network_key_tx_counter),
+            Persisted::ApsFrameCounter(state.aps_frame_counter),
+        ])
+        .collect()
 }
 
 pub fn network_info_payload<P: RadioPhy, R: Runtime>(
@@ -94,9 +108,9 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
 
     NetworkInfoPayload {
         state: NetworkState {
-            channel: core.mac.channel,
+            channel: core.nib.channel,
             nwk_update_id: core.nib.update_id,
-            pan_id: core.mac.pan_id,
+            pan_id: core.nib.pan_id,
             extended_pan_id: core.nib.extended_pan_id,
             nwk_address: core.nib.network_address,
             ieee_address: stack_state.ieee_address,
@@ -107,7 +121,7 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
             has_tclk_seed,
             tclk_seed,
             tclk_flavor,
-            tx_power: core.mac.tx_power.unwrap_or(0),
+            tx_power: stack.tx_power(),
             aps_frame_counter: aps_security.outgoing_frame_counter(),
         },
         key_count: aps_security.device_key_count() as u16,
@@ -145,8 +159,14 @@ pub fn child_entries<P: RadioPhy, R: Runtime>(stack: &ZigbeeStack<P, R>) -> Vec<
                 rx_on_when_idle: entry.rx_on_when_idle,
                 device_type: ChildDeviceType::EndDevice,
             },
+            timeout: entry.device_timeout.map_or(0, timeout_secs),
         })
         .collect()
+}
+
+/// A keepalive timeout on the wire, in seconds.
+fn timeout_secs(timeout: Duration) -> u32 {
+    u32::try_from(timeout.as_secs()).expect("a keepalive timeout fits in u32 seconds")
 }
 
 pub fn address_entries<P: RadioPhy, R: Runtime>(stack: &ZigbeeStack<P, R>) -> Vec<AddressEntry> {
@@ -172,94 +192,90 @@ pub fn route_entries<P: RadioPhy, R: Runtime>(stack: &ZigbeeStack<P, R>) -> Vec<
         .collect()
 }
 
-pub fn apply_key_table<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadKeyTablePayload,
-) {
-    let mut core = stack.state.core.lock();
-    for entry in payload.entries {
-        core.aib
-            .aps_security
-            .restore_device_key(entry.partner_ieee, entry.key);
-        if entry.rx_counter != 0 {
-            core.aib
-                .aps_security
-                .restore_incoming_frame_counter(entry.partner_ieee, entry.rx_counter);
-        }
-    }
+/// The persisted state a `load_key_table` payload carries.
+pub(crate) fn key_table_state(payload: LoadKeyTablePayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::LinkKey {
+            ieee: entry.partner_ieee,
+            key: entry.key,
+            rx_counter: entry.rx_counter,
+        })
+        .collect()
 }
 
-pub fn apply_children<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadChildrenPayload,
-) {
-    let now = stack.core_now();
-    let mut core = stack.state.core.lock();
-    for entry in payload.entries {
-        let device_type = match entry.flags.device_type {
+/// The persisted state a `load_children` payload carries.
+pub(crate) fn children_state(payload: LoadChildrenPayload) -> Vec<Persisted> {
+    payload.entries.into_iter().map(child_state).collect()
+}
+
+/// The persisted state a `deprecated_load_children` payload carries: children whose
+/// keepalive timeouts are unknown.
+pub(crate) fn deprecated_children_state(payload: DeprecatedLoadChildrenPayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| {
+            child_state(ChildEntry {
+                ieee: entry.ieee,
+                nwk: entry.nwk,
+                flags: entry.flags,
+                timeout: 0,
+            })
+        })
+        .collect()
+}
+
+fn child_state(entry: ChildEntry) -> Persisted {
+    Persisted::Child {
+        ieee: entry.ieee,
+        nwk: entry.nwk,
+        device_type: match entry.flags.device_type {
             ChildDeviceType::Router => NwkDeviceType::Router,
             // Unknown restores as an end device (the safe frame-pending default).
             ChildDeviceType::Unknown | ChildDeviceType::EndDevice => NwkDeviceType::EndDevice,
-        };
-        core.nib.neighbors.restore_child(
-            ChildDescriptor {
-                eui64: entry.ieee,
-                network_address: entry.nwk,
-                device_type,
-                rx_on_when_idle: entry.flags.rx_on_when_idle,
-                device_timeout: (device_type == NwkDeviceType::EndDevice)
-                    .then_some(RESTORED_CHILD_TIMEOUT),
-                relationship: Relationship::Child,
-            },
-            now,
-            stack.activity_params(),
-        );
-        let network_address = core.nib.network_address;
-        core.nib
-            .address_map
-            .update_mapping(network_address, entry.ieee, entry.nwk);
+        },
+        rx_on_when_idle: entry.flags.rx_on_when_idle,
+        timeout: (entry.timeout != 0).then(|| Duration::from_secs(u64::from(entry.timeout))),
     }
 }
 
-pub fn apply_address_cache<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadAddressCachePayload,
-) {
-    let mut core = stack.state.core.lock();
-    for entry in payload.entries {
-        let network_address = core.nib.network_address;
-        core.nib
-            .address_map
-            .update_mapping(network_address, entry.ieee, entry.nwk);
-    }
+/// The persisted state a `load_address_cache` payload carries.
+pub(crate) fn address_cache_state(payload: LoadAddressCachePayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::Address {
+            ieee: entry.ieee,
+            nwk: entry.nwk,
+        })
+        .collect()
 }
 
-pub fn apply_route_table<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadRouteTablePayload,
-) {
-    let mut core = stack.state.core.lock();
-    for entry in payload.entries {
-        core.nib.routing.restore_route(
-            entry.destination,
-            entry.next_hop,
-            entry.path_cost,
-            stack.core_now(),
-            stack.activity_params(),
-        );
-    }
+/// The persisted state a `load_route_table` payload carries.
+pub(crate) fn route_table_state(payload: LoadRouteTablePayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::Route {
+            destination: entry.destination,
+            next_hop: entry.next_hop,
+            path_cost: entry.path_cost,
+        })
+        .collect()
 }
 
-pub fn apply_source_routes<P: RadioPhy, R: Runtime>(
-    stack: &ZigbeeStack<P, R>,
-    payload: LoadSourceRoutesPayload,
-) {
-    let mut core = stack.state.core.lock();
-    for entry in payload.entries {
-        core.nib
-            .routing
-            .store_route_record(entry.destination, entry.relays);
-    }
+/// The persisted state a `load_source_routes` payload carries.
+pub(crate) fn source_routes_state(payload: LoadSourceRoutesPayload) -> Vec<Persisted> {
+    payload
+        .entries
+        .into_iter()
+        .map(|entry| Persisted::SourceRoute {
+            destination: entry.destination,
+            relays: entry.relays,
+        })
+        .collect()
 }
 
 pub fn add_endpoint<P: RadioPhy, R: Runtime>(
@@ -661,6 +677,30 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
         ZigbeeNotification::ApsFrameCounterUpdate { frame_counter } => {
             Notification::ApsFrameCounter(ApsFrameCounterPayload {
                 frame_counter: *frame_counter,
+            })
+        }
+        ZigbeeNotification::ChannelChanged { channel } => {
+            Notification::ChannelChanged(ChannelChangedPayload { channel: *channel })
+        }
+        ZigbeeNotification::UpdateIdChanged { update_id } => {
+            Notification::UpdateIdChanged(UpdateIdChangedPayload {
+                nwk_update_id: *update_id,
+            })
+        }
+        ZigbeeNotification::NetworkManagerChanged { manager } => {
+            Notification::NetworkManagerChanged(NetworkManagerPayload {
+                nwk_address: *manager,
+            })
+        }
+        ZigbeeNotification::ChannelMaskChanged { channel_mask } => {
+            Notification::ChannelMaskChanged(ChannelMaskPayload {
+                channel_mask: *channel_mask,
+            })
+        }
+        ZigbeeNotification::ChildTimeout { ieee, timeout } => {
+            Notification::ChildTimeout(ChildTimeoutPayload {
+                ieee: *ieee,
+                timeout: timeout_secs(*timeout),
             })
         }
         ZigbeeNotification::ApsDecryptionFailure {
