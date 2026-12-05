@@ -19,7 +19,7 @@ use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 
 pub use discovery::{ChannelMask, Scan, ScanPurpose};
 pub use rejoin::{Rejoin, RejoinConfig, RejoinError, Rejoined};
-pub use steering::{Steering, SteeringConfig, SteeringError};
+pub use steering::{Steering, SteeringConfig, SteeringError, SteeringRetries};
 
 /// 802.15.4 aBaseSuperframeDuration on the 2.4 GHz PHY: 960 symbols of 16 us.
 pub const BASE_SUPERFRAME_DURATION: Duration = Duration::from_micros(960 * 16);
@@ -69,6 +69,11 @@ pub enum Action {
         pan_id: PanId,
         parent: Nwk,
         secured: bool,
+    },
+    /// Steering runs again after a wait. Choose a random wait of up to `max_wait` and
+    /// pass it to `Steering::retry_after`.
+    WaitBeforeRetry {
+        max_wait: Duration,
     },
     /// Steering is over. No actions follow.
     Done(Result<Joined, SteeringError>),

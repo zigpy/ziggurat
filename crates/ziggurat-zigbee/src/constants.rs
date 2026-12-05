@@ -416,6 +416,14 @@ tunables! {
     /// allows up to bdbcMaxSameNetworkRetryAttempts (10).
     same_network_join_attempts: u8 = 3,
 
+    /// How many more times steering runs after it ends without joining a network. BDB
+    /// 9.8 allows up to 3.
+    steering_retries: u8 = 3,
+
+    /// The longest random wait before steering runs again. BDB 9.8 lets a joiner wait
+    /// a random time of up to 5 s before steering.
+    steering_retry_max_wait: Duration = Duration::from_secs(5),
+
     /// How long to wait for an APS ack once the next hop has accepted the frame.
     aps_ack_timeout: Duration = Duration::from_millis(5000),
 
