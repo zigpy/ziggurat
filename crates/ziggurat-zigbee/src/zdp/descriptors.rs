@@ -143,9 +143,10 @@ impl Descriptors {
 
     /// Spec 2.3.2.3: our node descriptor. The buffer sizes describe no APS
     /// fragmentation.
-    pub fn node_descriptor(
+    pub const fn node_descriptor(
         &self,
         device_type: NwkDeviceType,
+        trust_center: bool,
         manufacturer_code: u16,
     ) -> NodeDescriptor {
         NodeDescriptor {
@@ -163,7 +164,7 @@ impl Descriptors {
             maximum_buffer_size: 82,
             maximum_incoming_transfer_size: 128,
             server_mask: ServerMask {
-                primary_trust_center: device_type == NwkDeviceType::Coordinator,
+                primary_trust_center: trust_center,
                 backup_trust_center: false,
                 network_manager: false,
                 stack_compliance_revision: STACK_COMPLIANCE_REVISION,
@@ -282,10 +283,12 @@ impl Descriptors {
     /// Spec 2.4.4.2.3. The manufacturer code depends on the requester (`requester` is
     /// its EUI64, if known): some devices finish joining only if they see their own
     /// vendor's.
+    #[allow(clippy::too_many_arguments)]
     pub fn node_desc_rsp(
         &self,
         own_address: Nwk,
         device_type: NwkDeviceType,
+        trust_center: bool,
         request: &NodeDescReq,
         neighbors: &Neighbors,
         broadcast: bool,
@@ -297,9 +300,11 @@ impl Descriptors {
             return Some(NodeDescRsp {
                 status: ZdpStatus::Success,
                 nwk_addr_of_interest: nwk,
-                node_descriptor: Some(
-                    self.node_descriptor(device_type, self.manufacturer_code(requester)),
-                ),
+                node_descriptor: Some(self.node_descriptor(
+                    device_type,
+                    trust_center,
+                    self.manufacturer_code(requester),
+                )),
             });
         }
 

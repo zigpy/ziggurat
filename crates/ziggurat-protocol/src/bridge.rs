@@ -45,6 +45,11 @@ pub fn network_config(payload: &ConfigurePayload) -> NetworkConfig {
         extended_pan_id: state.extended_pan_id,
         network_address: state.nwk_address,
         ieee_address: state.ieee_address,
+        trust_center_address: match payload.role {
+            // `Configure` carries no trust center address for a router
+            NodeRole::Router => Eui64([0; 8]),
+            NodeRole::Coordinator => state.ieee_address,
+        },
         network_key: state.network_key.clone(),
         network_key_seq_number: state.network_key_seq,
         network_key_tx_counter: state.network_key_tx_counter,

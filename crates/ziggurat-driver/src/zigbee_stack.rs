@@ -274,6 +274,8 @@ pub struct NetworkConfig {
     pub extended_pan_id: Eui64,
     pub network_address: Nwk,
     pub ieee_address: Eui64,
+    /// `apsTrustCenterAddress`: ours when we are the trust center
+    pub trust_center_address: Eui64,
     pub network_key: Key,
     pub network_key_seq_number: u8,
     pub network_key_tx_counter: u32,
@@ -429,6 +431,8 @@ pub struct Aib {
     /// derivation, command encryption). Holds the non-spec TCLK seed used to derive
     /// keys when the network was taken over from a microcontroller stack.
     pub aps_security: ApsSecurity,
+    /// `apsTrustCenterAddress`: our own EUI64 when we are the trust center
+    pub trust_center_address: Eui64,
     /// `apsChannelMaskList`: the channels the network may use, for a router that has
     /// to find it again after missing a channel change
     pub channel_mask: u32,
@@ -607,6 +611,7 @@ impl State {
                 aib: Aib {
                     aps_counter,
                     aps_security,
+                    trust_center_address: config.trust_center_address,
                     channel_mask: ALL_2400_MHZ_CHANNELS,
                 },
                 mac: MacState {
@@ -941,6 +946,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     fn to_core_instant(&self, t: R::Instant) -> CoreInstant {
         let micros = t.saturating_duration_since(self.start_time).as_micros();
         CoreInstant::from_micros(micros as u64)
+    }
+
+    /// Whether we are the trust center. Takes the core so that it can be read under a
+    /// guard the caller already holds.
+    pub(crate) fn is_trust_center(&self, core: &ZigbeeCore) -> bool {
+        core.aib.trust_center_address == self.state.ieee_address
     }
 
     pub fn core_now(&self) -> CoreInstant {

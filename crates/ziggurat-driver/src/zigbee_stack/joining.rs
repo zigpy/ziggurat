@@ -587,14 +587,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         applied_key: Option<AppliedKey>,
     ) {
         let source = nwk_frame.nwk_header.source;
-        let device_type = self.core().nib.device_type;
+        let is_trust_center = self.is_trust_center(&self.core());
 
         match &command_frame.command {
             ApsCommandFrameCommand::TransportKey(cmd) => {
                 tracing::warn!("Ignoring transport key from {source:?}: {cmd:?}");
             }
             ApsCommandFrameCommand::UpdateDevice(cmd) => {
-                if device_type == NwkDeviceType::Coordinator {
+                if is_trust_center {
                     self.handle_update_device(nwk_frame, cmd, aps_source_ieee.is_some());
                 } else {
                     tracing::debug!("Ignoring update-device from {source:?}: not the trust center");
@@ -604,7 +604,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 tracing::warn!("Remove device from {source:?} is not yet handled: {cmd:?}");
             }
             ApsCommandFrameCommand::RequestKey(cmd) => {
-                if device_type == NwkDeviceType::Coordinator {
+                if is_trust_center {
                     self.handle_request_key(
                         nwk_frame,
                         command_frame,
@@ -623,7 +623,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 tracing::warn!("Tunnel command from {source:?} is not yet handled: {cmd:?}");
             }
             ApsCommandFrameCommand::VerifyKey(cmd) => {
-                if device_type == NwkDeviceType::Coordinator {
+                if is_trust_center {
                     self.handle_verify_key(nwk_frame, cmd);
                 } else {
                     tracing::debug!("Ignoring verify-key from {source:?}: not the trust center");

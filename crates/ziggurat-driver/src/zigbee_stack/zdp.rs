@@ -118,6 +118,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         core.descriptors.node_desc_rsp(
                             core.nib.network_address,
                             core.nib.device_type,
+                            self.is_trust_center(core),
                             request,
                             &core.nib.neighbors,
                             broadcast,
@@ -184,13 +185,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         },
                     );
                 }
-                Ok(ZdpClusterId::MgmtNwkUpdateReq)
-                    if self.core().nib.device_type == NwkDeviceType::Router =>
-                {
+                Ok(ZdpClusterId::MgmtNwkUpdateReq) if !self.is_network_manager() => {
                     self.handle_mgmt_nwk_update_req(nwk_frame, aps_frame, aps_security);
                 }
-                // The client manages the coordinator's channel. The stack does not tell the
-                // client when it changes channel, so it leaves these requests to the client
+                // When we are the network manager, the client manages our channel. The
+                // stack does not tell the client when it changes channel, so it leaves
+                // these requests to the client
                 Ok(ZdpClusterId::MgmtNwkUpdateReq) => {}
                 // Everything else is unhandled
                 Err(_) if aps_frame.cluster_id & ZDP_RESPONSE_BIT == 0 => {
@@ -199,6 +199,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 Err(_) => {}
             }
         }
+    }
+
+    /// Whether `nwkManagerAddr` is our own network address.
+    fn is_network_manager(&self) -> bool {
+        let core = self.core();
+        core.nib.manager_address == core.nib.network_address
     }
 
     /// Spec 2.4.3.3.9.2: change channel, store a new manager, or scan for energy, as
