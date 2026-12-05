@@ -134,13 +134,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let mut guard = self.core();
         let core = &mut *guard;
 
-        let trust_center = core.aib.trust_center_address;
-        let centralized = trust_center != NO_TRUST_CENTER
-            && core
-                .aib
-                .aps_security
-                .device_key(trust_center)
-                .is_some_and(|key| key.attributes == KeyAttributes::Verified);
+        let centralized = has_verified_trust_center_key(core);
         // `apsChannelMaskList` limits the channels the network may have moved to
         let channel_mask = core.aib.channel_mask;
 
@@ -180,7 +174,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         loop {
-            if !self.rejoining.load(AtomicOrdering::Acquire) && !self.trust_center_answers().await {
+            // A router still exchanging its link key cannot secure the request. A join
+            // that completes its key exchange has just shown contact anyway.
+            let checkable = has_verified_trust_center_key(&self.core());
+            if checkable
+                && !self.rejoining.load(AtomicOrdering::Acquire)
+                && !self.trust_center_answers().await
+            {
                 tracing::warn!("Lost contact with the trust center");
                 self.start_rejoin(true);
             }
@@ -575,4 +575,15 @@ const fn rejoin_request_mac_frame<'a>(
         payload,
         fcs: 0x0000,
     })
+}
+
+/// BDB 10.1: a centralized network, whose trust center link key we have verified.
+fn has_verified_trust_center_key(core: &ZigbeeCore) -> bool {
+    let trust_center = core.aib.trust_center_address;
+    trust_center != NO_TRUST_CENTER
+        && core
+            .aib
+            .aps_security
+            .device_key(trust_center)
+            .is_some_and(|key| key.attributes == KeyAttributes::Verified)
 }
