@@ -459,7 +459,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         }
 
         let stack = self.start_stack().await?;
-        stack.add_parent(joined.parent_ieee, joined.parent);
+        stack.add_parent(joined.parent_ieee, joined.parent, joined.parent_lqi);
 
         // BDB 9.8 step 9: a node whose key exchange failed leaves the network again
         if let Err(e) = stack
