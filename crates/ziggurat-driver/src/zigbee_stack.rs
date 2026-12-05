@@ -401,6 +401,9 @@ pub struct Nib {
     pub link_status_debouncer: Debouncer,
     /// How many more link status periods last `fast_link_status_period`
     pub fast_link_statuses: u8,
+    /// When the requested gratuitous link status is due. It is sent on top of the
+    /// periodic ones and does not move them.
+    pub gratuitous_link_status_at: Option<CoreInstant>,
     /// When the next many-to-one route request is due
     pub mtorr_debouncer: Debouncer,
     /// NWK routing state and decision logic (route/discovery/record tables)
@@ -634,6 +637,7 @@ impl State {
                     neighbors: Neighbors::default(),
                     link_status_debouncer: Debouncer::default(),
                     fast_link_statuses: 0,
+                    gratuitous_link_status_at: None,
                     mtorr_debouncer: Debouncer::default(),
                     routing: Routing::default(),
                     broadcasts: Broadcasts::default(),
@@ -967,8 +971,8 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// Signaled whenever a link status command is digested; the MTORR startup wait
     /// uses it to advertise as soon as a neighbor link is established
     pub(crate) link_status_received: Notify,
-    /// Wakes the link status task when the next link status broadcast moved earlier
-    pub(crate) link_status_wake: Notify,
+    /// Wakes the gratuitous link status task when a gratuitous link status is requested
+    pub(crate) gratuitous_link_status_wake: Notify,
     pub(crate) address_conflict_wake: Notify,
     /// Wakes the beacon-spam reactor when a beacon request opens its spray window.
     pub(crate) beacon_spam_wake: Notify,
@@ -1150,7 +1154,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             mtorr_wake: Notify::new(),
             concentrator_changed: Notify::new(),
             link_status_received: Notify::new(),
-            link_status_wake: Notify::new(),
+            gratuitous_link_status_wake: Notify::new(),
             address_conflict_wake: Notify::new(),
             beacon_spam_wake: Notify::new(),
             maintenance_wake: Notify::new(),
@@ -1488,12 +1492,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.send_device_annce();
         }
 
-        // The period starts here, not in the task, so an early link status requested
-        // before the task first runs is kept
         self.core().nib.fast_link_statuses = self.tunables.fast_link_status_count();
         self.restart_link_status_period();
         self.spawn_tracked(|arc_self| async move {
             arc_self.periodic_link_status_broadcast_task().await;
+        })?;
+        self.spawn_tracked(|arc_self| async move {
+            arc_self.gratuitous_link_status_task().await;
         })?;
 
         // Advertise many-to-one routes to ourselves so that devices can route inbound
