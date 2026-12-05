@@ -2,6 +2,7 @@
 //! channels, and try to join each network found.
 
 use alloc::collections::VecDeque;
+use core::time::Duration;
 
 use ziggurat_ieee_802154::Ieee802154Frame;
 use ziggurat_ieee_802154::types::{Eui64, Key};
@@ -26,6 +27,17 @@ pub struct SteeringConfig {
     pub scan_duration: u8,
 }
 
+/// How steering retries.
+#[derive(Debug, Clone, Copy)]
+pub struct SteeringRetries {
+    /// How many join attempts each network gets (BDB 9.8 step 7)
+    pub same_network_join_attempts: u8,
+    /// How many more times steering runs after it ends without joining a network
+    pub retries: u8,
+    /// The longest random wait before each retry
+    pub max_wait: Duration,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteeringError {
     /// No network could be joined on either channel list.
@@ -44,6 +56,12 @@ enum Phase {
         attempts_left: u8,
         attach: Attach,
     },
+    /// Waiting for the caller to choose the wait before steering runs again
+    AwaitingRetryWait,
+    /// Waiting to run steering again
+    Waiting {
+        until: Instant,
+    },
     Done,
 }
 
@@ -54,8 +72,7 @@ pub struct Steering {
     config: SteeringConfig,
     /// The last scan's discovery table
     table: DiscoveryTable,
-    /// How many join attempts each network gets
-    same_network_join_attempts: u8,
+    retries: SteeringRetries,
     /// Whether the secondary channels were scanned (BDB vScansComplete)
     scans_complete: bool,
     phase: Phase,
@@ -63,11 +80,11 @@ pub struct Steering {
 }
 
 impl Steering {
-    pub fn new(config: SteeringConfig, same_network_join_attempts: u8, now: Instant) -> Self {
+    pub fn new(config: SteeringConfig, retries: SteeringRetries, now: Instant) -> Self {
         let primary_channels = config.primary_channels;
         let mut steering = Self {
             config,
-            same_network_join_attempts,
+            retries,
             table: DiscoveryTable::default(),
             scans_complete: false,
             phase: Phase::Done,
@@ -86,7 +103,8 @@ impl Steering {
         match &self.phase {
             Phase::Scanning(scan) => Some(scan.next_timeout()),
             Phase::Joining { attach, .. } => attach.next_timeout(),
-            Phase::Done => None,
+            Phase::Waiting { until } => Some(*until),
+            Phase::AwaitingRetryWait | Phase::Done => None,
         }
     }
 
@@ -104,8 +122,22 @@ impl Steering {
                     self.handle_attach_result(now, result);
                 }
             }
-            Phase::Done => {}
+            Phase::Waiting { until } if now >= *until => {
+                let primary_channels = self.config.primary_channels;
+                self.start_scan(now, primary_channels);
+            }
+            Phase::AwaitingRetryWait | Phase::Waiting { .. } | Phase::Done => {}
         }
+    }
+
+    /// Run steering again once `wait` has passed, after `Action::WaitBeforeRetry`.
+    pub fn retry_after(&mut self, now: Instant, wait: Duration) {
+        let Phase::AwaitingRetryWait = self.phase else {
+            unreachable!("a retry wait comes only after Action::WaitBeforeRetry");
+        };
+
+        tracing::debug!("No network joined, steering again in {wait:?}");
+        self.phase = Phase::Waiting { until: now + wait };
     }
 
     pub fn handle_transmitted(&mut self, now: Instant, acked: bool) {
@@ -137,7 +169,7 @@ impl Steering {
                     self.handle_attach_result(now, result);
                 }
             }
-            Phase::Done => {}
+            Phase::AwaitingRetryWait | Phase::Waiting { .. } | Phase::Done => {}
         }
     }
 
@@ -161,7 +193,7 @@ impl Steering {
         };
 
         let parents = self.table.parents(network).into();
-        self.attempt_join(networks, parents, self.same_network_join_attempts);
+        self.attempt_join(networks, parents, self.retries.same_network_join_attempts);
     }
 
     /// Attach to the next parent of the network. Each attempt tries the next parent, as
@@ -219,15 +251,28 @@ impl Steering {
 
     /// BDB 9.8 steps 10 and 11: after the primary channels, scan the secondary ones.
     fn no_network_joined(&mut self, now: Instant) {
-        if self.scans_complete {
+        if !self.scans_complete {
+            self.scans_complete = true;
+            let secondary_channels = self.config.secondary_channels;
+            self.start_scan(now, secondary_channels);
+            return;
+        }
+
+        if self.retries.retries == 0 {
             self.phase = Phase::Done;
             self.actions
                 .push_back(Action::Done(Err(SteeringError::NoNetworks)));
             return;
         }
 
-        self.scans_complete = true;
-        let secondary_channels = self.config.secondary_channels;
-        self.start_scan(now, secondary_channels);
+        // BDB 9.8: "If the procedure fails, the joining node MAY retry the procedure up
+        // to 3 further times". A random wait first keeps the retry clear of whatever
+        // the last scan collided with, such as another joiner that retries too.
+        self.retries.retries -= 1;
+        self.scans_complete = false;
+        self.phase = Phase::AwaitingRetryWait;
+        self.actions.push_back(Action::WaitBeforeRetry {
+            max_wait: self.retries.max_wait,
+        });
     }
 }

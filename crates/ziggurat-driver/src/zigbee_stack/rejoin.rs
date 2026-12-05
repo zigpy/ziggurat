@@ -291,8 +291,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 Some(
                     action @ (Action::SendAssociationRequest { .. }
                     | Action::SendDataRequest { .. }
+                    | Action::WaitBeforeRetry { .. }
                     | Action::Done(_)),
-                ) => unreachable!("a rejoin does not associate: {action:?}"),
+                ) => unreachable!("a rejoin does not associate or retry steering: {action:?}"),
                 None => {
                     let deadline = deadline.expect("an unfinished rejoin has a deadline");
                     let _ = self

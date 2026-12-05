@@ -17,7 +17,7 @@ use ziggurat_ieee_802154::{
     Ieee802154Frame, Ieee802154FrameControl, Ieee802154FrameHeader, Ieee802154FrameType,
     Ieee802154FrameVersion,
 };
-use ziggurat_nwk_join::{Action, Joined, Steering, SteeringConfig, SteeringError};
+use ziggurat_nwk_join::{Action, Joined, Steering, SteeringConfig, SteeringError, SteeringRetries};
 use ziggurat_phy::{RadioConfig, RadioError, RadioPhy, Receiver, TxFrame, TxResult};
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::constants::Tunables;
@@ -43,7 +43,12 @@ pub(crate) async fn steer<P: RadioPhy, R: Runtime>(
 
     let ieee_address = config.ieee_address;
     let mut rx = radio.subscribe_rx();
-    let mut steering = Steering::new(config, tunables.same_network_join_attempts(), now());
+    let retries = SteeringRetries {
+        same_network_join_attempts: tunables.same_network_join_attempts(),
+        retries: tunables.steering_retries(),
+        max_wait: tunables.steering_retry_max_wait(),
+    };
+    let mut steering = Steering::new(config, retries, now());
 
     loop {
         while let Some(action) = steering.poll_action() {
@@ -72,6 +77,11 @@ pub(crate) async fn steer<P: RadioPhy, R: Runtime>(
                 }
                 Action::SendDataRequest { pan_id, parent } => {
                     data_request(sequence_number, ieee_address, pan_id, parent)
+                }
+                Action::WaitBeforeRetry { max_wait } => {
+                    let wait = max_wait.mul_f32(crate::rng::random_f32::<R>());
+                    steering.retry_after(now(), wait);
+                    continue;
                 }
                 Action::Done(result) => return Ok(result),
                 Action::SendRejoinRequest { .. } | Action::RejoinDone(_) => {
