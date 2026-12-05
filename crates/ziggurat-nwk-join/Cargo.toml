@@ -1,7 +1,7 @@
 [package]
 name = "ziggurat-nwk-join"
 version.workspace = true
-description = "sans-io Zigbee network discovery, joining, and network steering for the Ziggurat router role"
+description = "sans-io Zigbee NWK join and rejoin procedures for the Ziggurat router role"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true

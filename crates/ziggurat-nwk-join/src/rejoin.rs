@@ -1,0 +1,566 @@
+//! The rejoin procedure (BDB 10.1): find our network again, on the current channel and
+//! then on the other channels, and rejoin it through a NWK rejoin request (spec
+//! 3.6.1.6.1).
+
+use alloc::collections::VecDeque;
+
+use ziggurat_ieee_802154::Ieee802154Frame;
+use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
+use ziggurat_zigbee::Instant;
+use ziggurat_zigbee::constants::MAX_DEPTH;
+use ziggurat_zigbee::nwk::commands::Nwk802154AssociationStatus;
+
+use crate::discovery::{ChannelMask, PotentialParent, Scan, ScanPurpose};
+use crate::{APS_SECURITY_TIMEOUT, Action, MAC_RESPONSE_WAIT_TIME, RadioSetup};
+
+/// nwkMaxRejoinParentAttempts default: how many parents each kind of rejoin tries after
+/// a scan.
+const MAX_REJOIN_PARENT_ATTEMPTS: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct RejoinConfig {
+    pub extended_pan_id: Eui64,
+    pub pan_id: PanId,
+    pub network_address: Nwk,
+    /// The channel we were last on.
+    pub channel: u8,
+    /// The network has a trust center, and our link key with it is verified.
+    pub centralized: bool,
+    /// Contact with the trust center was lost (BDB 7.3).
+    pub trust_center_lost: bool,
+    pub primary_channels: ChannelMask,
+    pub secondary_channels: ChannelMask,
+    /// bdbcfScanDuration: each channel is scanned for
+    /// aBaseSuperframeDuration * (2^n + 1).
+    pub scan_duration: u8,
+}
+
+impl RejoinConfig {
+    /// BDB 10.1 step 1: a centralized network that lost its trust center skips secure
+    /// rejoins.
+    const fn secure_rejoins(&self) -> bool {
+        !(self.centralized && self.trust_center_lost)
+    }
+
+    const fn includes(&self, step: Step) -> bool {
+        match step {
+            Step::CurrentChannelSecured => self.secure_rejoins(),
+            Step::CurrentChannelTrustCenter => self.centralized,
+            Step::PrimaryChannels | Step::SecondaryChannels => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejoinError {
+    /// No parent took us back, on any channel.
+    NoParent,
+}
+
+/// Our identity on the network after a rejoin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejoined {
+    pub channel: u8,
+    pub pan_id: PanId,
+    pub update_id: u8,
+    pub network_address: Nwk,
+    pub parent: Nwk,
+    /// From the source of the parent's rejoin response.
+    pub parent_ieee: Eui64,
+    /// The LQI of the parent's beacon.
+    pub parent_lqi: u8,
+    pub depth: u8,
+    /// The network key and its sequence number, sent by the trust center after a trust
+    /// center rejoin.
+    pub network_key: Option<(Key, u8)>,
+}
+
+/// The steps of BDB 10.1, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    /// Step 1: a secure rejoin on the current channel.
+    CurrentChannelSecured,
+    /// Step 2: a trust center rejoin on the current channel.
+    CurrentChannelTrustCenter,
+    /// Step 3: a rejoin on the primary channels.
+    PrimaryChannels,
+    /// Step 4: a rejoin on the secondary channels.
+    SecondaryChannels,
+}
+
+const STEPS: [Step; 4] = [
+    Step::CurrentChannelSecured,
+    Step::CurrentChannelTrustCenter,
+    Step::PrimaryChannels,
+    Step::SecondaryChannels,
+];
+
+/// One rejoin request to one parent. A trust center rejoin is not secured.
+#[derive(Debug, Clone)]
+struct Attempt {
+    parent: PotentialParent,
+    secured: bool,
+}
+
+/// What an attempt waits for.
+#[derive(Debug)]
+enum Awaiting {
+    /// The ack of the rejoin request.
+    Ack,
+    Response {
+        deadline: Instant,
+    },
+    /// The network key from the trust center, after a trust center rejoin.
+    NetworkKey {
+        network_address: Nwk,
+        parent_ieee: Eui64,
+        deadline: Instant,
+    },
+}
+
+#[derive(Debug)]
+enum Phase {
+    Scanning(Scan),
+    Requesting {
+        attempt: Attempt,
+        awaiting: Awaiting,
+        /// The attempts still to make after this one
+        next_attempts: VecDeque<Attempt>,
+    },
+    Done,
+}
+
+/// The rejoin procedure of BDB 10.1, steps 1 to 4.
+// Each step scans for our network and tries the best parents it found. NWK security is
+// the driver's: it secures the requests, and passes in rejoin responses and the network
+// key decrypted.
+#[derive(Debug)]
+pub struct Rejoin {
+    config: RejoinConfig,
+    step: Step,
+    phase: Phase,
+    actions: VecDeque<Action>,
+}
+
+impl Rejoin {
+    pub fn new(config: RejoinConfig, now: Instant) -> Self {
+        let step = STEPS
+            .into_iter()
+            .find(|step| config.includes(*step))
+            .expect("every rejoin includes the primary channels");
+        let mut rejoin = Self {
+            config,
+            step,
+            phase: Phase::Done,
+            actions: VecDeque::new(),
+        };
+
+        rejoin.start_step(now, step);
+        rejoin
+    }
+
+    pub fn poll_action(&mut self) -> Option<Action> {
+        self.actions.pop_front()
+    }
+
+    pub const fn next_timeout(&self) -> Option<Instant> {
+        match &self.phase {
+            Phase::Scanning(scan) => Some(scan.next_timeout()),
+            Phase::Requesting {
+                awaiting: Awaiting::Response { deadline } | Awaiting::NetworkKey { deadline, .. },
+                ..
+            } => Some(*deadline),
+            Phase::Requesting {
+                awaiting: Awaiting::Ack,
+                ..
+            }
+            | Phase::Done => None,
+        }
+    }
+
+    pub fn handle_timeout(&mut self, now: Instant) {
+        match &mut self.phase {
+            Phase::Scanning(scan) => {
+                if let Some(mut table) = scan.handle_timeout(now, &mut self.actions) {
+                    let parents = table.parents(self.config.extended_pan_id);
+                    let attempts = self.attempts(&parents);
+                    self.start_next_attempt(now, attempts);
+                }
+            }
+            Phase::Requesting {
+                awaiting: Awaiting::Response { deadline } | Awaiting::NetworkKey { deadline, .. },
+                ..
+            } if now >= *deadline => {
+                tracing::debug!("Rejoin attempt timed out");
+                self.fail_attempt(now);
+            }
+            Phase::Requesting { .. } | Phase::Done => {}
+        }
+    }
+
+    pub fn handle_transmitted(&mut self, now: Instant, acked: bool) {
+        let Phase::Requesting {
+            awaiting: awaiting @ Awaiting::Ack,
+            ..
+        } = &mut self.phase
+        else {
+            return;
+        };
+
+        if !acked {
+            tracing::debug!("Rejoin request was not acked");
+            self.fail_attempt(now);
+            return;
+        }
+
+        // Spec 3.6.1.6.1.2. We keep the receiver on, so no poll is needed.
+        *awaiting = Awaiting::Response {
+            deadline: now + MAC_RESPONSE_WAIT_TIME,
+        };
+    }
+
+    /// A received frame, with the channel and LQI it was received with. Only beacons
+    /// matter, while scanning.
+    pub fn handle_frame(&mut self, frame: &Ieee802154Frame<&[u8]>, channel: u8, lqi: u8) {
+        if let Phase::Scanning(scan) = &mut self.phase {
+            scan.handle_frame(frame, channel, lqi);
+        }
+    }
+
+    /// A rejoin response addressed to our extended address, from `source`.
+    pub fn handle_rejoin_response(
+        &mut self,
+        now: Instant,
+        source: Nwk,
+        source_ieee: Eui64,
+        network_address: Nwk,
+        status: Nwk802154AssociationStatus,
+    ) {
+        let Phase::Requesting {
+            attempt,
+            awaiting: awaiting @ (Awaiting::Ack | Awaiting::Response { .. }),
+            ..
+        } = &mut self.phase
+        else {
+            return;
+        };
+        if source != attempt.parent.address {
+            return;
+        }
+
+        if status != Nwk802154AssociationStatus::AssociationSuccessful {
+            tracing::debug!("Rejoin denied by {source:?}: {status:?}");
+            self.fail_attempt(now);
+            return;
+        }
+
+        if attempt.secured {
+            let rejoined = rejoined(&attempt.parent, network_address, source_ieee, None);
+            self.finish(Ok(rejoined));
+            return;
+        }
+
+        // Spec 3.6.1.6.1.1: after an unsecured rejoin, wait for the network key
+        tracing::debug!("Rejoined {source:?} as {network_address:?}, waiting for the key");
+        self.actions.push_back(Action::Radio(RadioSetup {
+            channel: attempt.parent.channel,
+            pan_id: attempt.parent.pan_id,
+            short_address: network_address,
+            promiscuous: false,
+        }));
+        *awaiting = Awaiting::NetworkKey {
+            network_address,
+            parent_ieee: source_ieee,
+            deadline: now + APS_SECURITY_TIMEOUT,
+        };
+    }
+
+    /// The network key, sent to us by our trust center.
+    pub fn handle_network_key(&mut self, key: Key, sequence_number: u8) {
+        let Phase::Requesting {
+            attempt,
+            awaiting:
+                Awaiting::NetworkKey {
+                    network_address,
+                    parent_ieee,
+                    ..
+                },
+            ..
+        } = &self.phase
+        else {
+            return;
+        };
+
+        let rejoined = rejoined(
+            &attempt.parent,
+            *network_address,
+            *parent_ieee,
+            Some((key, sequence_number)),
+        );
+        self.finish(Ok(rejoined));
+    }
+
+    fn start_step(&mut self, now: Instant, step: Step) {
+        tracing::debug!("Rejoin step {step:?}");
+
+        let channels = match step {
+            Step::CurrentChannelSecured | Step::CurrentChannelTrustCenter => {
+                ChannelMask(1 << self.config.channel)
+            }
+            Step::PrimaryChannels => self.config.primary_channels,
+            Step::SecondaryChannels => self.config.secondary_channels,
+        };
+
+        self.step = step;
+        self.phase = Phase::Scanning(Scan::new(
+            now,
+            channels,
+            self.config.scan_duration,
+            ScanPurpose::Rejoin {
+                extended_pan_id: self.config.extended_pan_id,
+                pan_id: self.config.pan_id,
+                network_address: self.config.network_address,
+            },
+        ));
+        self.handle_timeout(now);
+    }
+
+    /// The attempts of this step, with the parents its scan found, best first. Steps 3
+    /// and 4 may combine both kinds of rejoin: secure rejoins first, then trust center
+    /// rejoins.
+    fn attempts(&self, parents: &[PotentialParent]) -> VecDeque<Attempt> {
+        let (secure, trust_center) = match self.step {
+            Step::CurrentChannelSecured => (true, false),
+            Step::CurrentChannelTrustCenter => (false, true),
+            Step::PrimaryChannels | Step::SecondaryChannels => {
+                (self.config.secure_rejoins(), self.config.centralized)
+            }
+        };
+
+        let mut attempts = VecDeque::new();
+        for (wanted, secured) in [(secure, true), (trust_center, false)] {
+            if wanted {
+                attempts.extend(
+                    parents
+                        .iter()
+                        .take(MAX_REJOIN_PARENT_ATTEMPTS)
+                        .map(|parent| Attempt {
+                            parent: parent.clone(),
+                            secured,
+                        }),
+                );
+            }
+        }
+        attempts
+    }
+
+    /// Spec 3.4.6.1: the request goes from our network address, on the parent's PAN.
+    fn start_next_attempt(&mut self, now: Instant, mut attempts: VecDeque<Attempt>) {
+        let Some(attempt) = attempts.pop_front() else {
+            self.start_next_step(now);
+            return;
+        };
+
+        tracing::debug!(
+            "Rejoining through {:?} (secured: {})",
+            attempt.parent,
+            attempt.secured
+        );
+        self.actions.push_back(Action::Radio(RadioSetup {
+            channel: attempt.parent.channel,
+            pan_id: attempt.parent.pan_id,
+            short_address: self.config.network_address,
+            promiscuous: false,
+        }));
+        self.actions.push_back(Action::SendRejoinRequest {
+            pan_id: attempt.parent.pan_id,
+            parent: attempt.parent.address,
+            secured: attempt.secured,
+        });
+        self.phase = Phase::Requesting {
+            attempt,
+            awaiting: Awaiting::Ack,
+            next_attempts: attempts,
+        };
+    }
+
+    fn fail_attempt(&mut self, now: Instant) {
+        let Phase::Requesting { next_attempts, .. } =
+            core::mem::replace(&mut self.phase, Phase::Done)
+        else {
+            unreachable!("only an attempt fails");
+        };
+        self.start_next_attempt(now, next_attempts);
+    }
+
+    fn start_next_step(&mut self, now: Instant) {
+        let next_step = STEPS
+            .into_iter()
+            .find(|step| *step > self.step && self.config.includes(*step));
+
+        match next_step {
+            Some(step) => self.start_step(now, step),
+            None => self.finish(Err(RejoinError::NoParent)),
+        }
+    }
+
+    fn finish(&mut self, result: Result<Rejoined, RejoinError>) {
+        tracing::info!("Rejoin finished: {result:?}");
+        self.phase = Phase::Done;
+        self.actions.push_back(Action::RejoinDone(result));
+    }
+}
+
+fn rejoined(
+    parent: &PotentialParent,
+    network_address: Nwk,
+    parent_ieee: Eui64,
+    network_key: Option<(Key, u8)>,
+) -> Rejoined {
+    Rejoined {
+        channel: parent.channel,
+        pan_id: parent.pan_id,
+        update_id: parent.update_id,
+        network_address,
+        parent: parent.address,
+        parent_ieee,
+        parent_lqi: parent.lqi,
+        depth: (parent.depth + 1).min(MAX_DEPTH),
+        network_key,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    const EXTENDED_PAN_ID: Eui64 = Eui64([0x93, 0xcb, 0x3c, 0x0b, 0x01, 0x44, 0x9f, 0x3a]);
+    const OUR_PAN_ID: PanId = PanId(0x1111);
+    const OUR_ADDRESS: Nwk = Nwk(0x2222);
+
+    /// A beacon of our network from router 0xABCD on PAN 0x1234, which does not permit
+    /// joining.
+    const BEACON: [u8; 26] = [
+        0x00, 0x80, 0x01, 0x34, 0x12, 0xcd, 0xab, 0xff, 0x0f, 0x00, 0x00, 0x00, 0x22, 0x84, 0x93,
+        0xcb, 0x3c, 0x0b, 0x01, 0x44, 0x9f, 0x3a, 0xff, 0xff, 0xff, 0x00,
+    ];
+
+    fn config(trust_center_lost: bool) -> RejoinConfig {
+        RejoinConfig {
+            extended_pan_id: EXTENDED_PAN_ID,
+            pan_id: OUR_PAN_ID,
+            network_address: OUR_ADDRESS,
+            channel: 15,
+            centralized: true,
+            trust_center_lost,
+            primary_channels: ChannelMask(1 << 11),
+            secondary_channels: ChannelMask(0),
+            scan_duration: 3,
+        }
+    }
+
+    fn drain(rejoin: &mut Rejoin) -> Vec<Action> {
+        core::iter::from_fn(|| rejoin.poll_action()).collect()
+    }
+
+    const fn scan_radio(channel: u8) -> Action {
+        Action::Radio(RadioSetup {
+            channel,
+            pan_id: OUR_PAN_ID,
+            short_address: OUR_ADDRESS,
+            promiscuous: true,
+        })
+    }
+
+    const PARENT_RADIO: Action = Action::Radio(RadioSetup {
+        channel: 11,
+        pan_id: PanId(0x1234),
+        short_address: OUR_ADDRESS,
+        promiscuous: false,
+    });
+
+    const fn rejoin_request(secured: bool) -> Action {
+        Action::SendRejoinRequest {
+            pan_id: PanId(0x1234),
+            parent: Nwk(0xABCD),
+            secured,
+        }
+    }
+
+    /// Scan the current channel, then the primary channel, where the beacon is heard.
+    fn scan_to_primary_channel(rejoin: &mut Rejoin, current_channel_scans: usize) {
+        for _ in 0..current_channel_scans {
+            assert_eq!(drain(rejoin), [scan_radio(15), Action::SendBeaconRequest]);
+            rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+        }
+        assert_eq!(drain(rejoin), [scan_radio(11), Action::SendBeaconRequest]);
+
+        let beacon = Ieee802154Frame::from_bytes_without_fcs(&BEACON).unwrap();
+        rejoin.handle_frame(&beacon, 11, 200);
+        rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+    }
+
+    #[test]
+    fn lost_trust_center_skips_secure_rejoins() {
+        let now = Instant::from_micros(0);
+        let mut rejoin = Rejoin::new(config(true), now);
+
+        // Step 1 is skipped: only step 2 scans the current channel
+        scan_to_primary_channel(&mut rejoin, 1);
+        assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(false)]);
+
+        rejoin.handle_transmitted(now, true);
+        rejoin.handle_rejoin_response(
+            now,
+            Nwk(0xABCD),
+            Eui64([1; 8]),
+            Nwk(0x3333),
+            Nwk802154AssociationStatus::AssociationSuccessful,
+        );
+        rejoin.handle_network_key(Key([7; 16]), 4);
+
+        assert_eq!(
+            drain(&mut rejoin),
+            [
+                Action::Radio(RadioSetup {
+                    channel: 11,
+                    pan_id: PanId(0x1234),
+                    short_address: Nwk(0x3333),
+                    promiscuous: false,
+                }),
+                Action::RejoinDone(Ok(Rejoined {
+                    channel: 11,
+                    pan_id: PanId(0x1234),
+                    update_id: 0,
+                    network_address: Nwk(0x3333),
+                    parent: Nwk(0xABCD),
+                    parent_ieee: Eui64([1; 8]),
+                    parent_lqi: 200,
+                    depth: 1,
+                    network_key: Some((Key([7; 16]), 4)),
+                })),
+            ]
+        );
+    }
+
+    #[test]
+    fn other_channels_try_secure_then_trust_center_rejoins() {
+        let now = Instant::from_micros(0);
+        let mut rejoin = Rejoin::new(config(false), now);
+
+        // Steps 1 and 2 both scan the current channel
+        scan_to_primary_channel(&mut rejoin, 2);
+        assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(true)]);
+
+        rejoin.handle_transmitted(now, false);
+        assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(false)]);
+
+        rejoin.handle_transmitted(now, false);
+        assert_eq!(
+            drain(&mut rejoin),
+            [Action::RejoinDone(Err(RejoinError::NoParent))]
+        );
+    }
+}
