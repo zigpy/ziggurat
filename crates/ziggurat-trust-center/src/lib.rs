@@ -18,7 +18,7 @@ mod handlers;
 #[cfg(test)]
 mod tests;
 
-pub use handlers::Action;
+pub use handlers::{Action, UpdateDeviceSender};
 
 /// Whether a device is attaching fresh or rejoining.
 ///

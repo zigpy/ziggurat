@@ -1,4 +1,3 @@
-use super::TrafficClass;
 use crate::runtime::Runtime;
 use crate::ziggurat_ieee_802154::commands::{
     AssociationRequestDeviceType, Ieee802154AssociationRequestCommand,
@@ -9,29 +8,20 @@ use crate::ziggurat_ieee_802154::{
     Ieee802154CommandFrame, Ieee802154CommandPayload, Ieee802154Frame, Ieee802154FrameControl,
     Ieee802154FrameHeader, Ieee802154FrameType, Ieee802154FrameVersion,
 };
-use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
-use ziggurat_zigbee::aps::frame::{
-    ApsCommandFrame, ApsCommandFrameCommand, ApsDeliveryMode, ApsFrameControl, ApsFrameType,
-    ApsNetworkKeyDescriptor, ApsStandardKeyType, ApsTransportKeyCommandFrame,
-    ApsTransportKeyDescriptor, EncryptedApsCommandFrame,
-};
-use ziggurat_zigbee::aps::security::AppliedKey;
-use ziggurat_zigbee::nwk::frame::{
-    BROADCAST_RX_ON_WHEN_IDLE, Nsdu, NwkFrame, NwkPayload, NwkSecurityHeaderKeyId,
-};
+use ziggurat_ieee_802154::types::{Eui64, Nwk};
+use ziggurat_zigbee::aps::frame::ApsUpdateDeviceStatus;
+use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkPayload};
 
 use core::time::Duration;
 use ziggurat_zigbee::nwk::commands::{
     Nwk802154AssociationStatus, NwkCommand, NwkEndDeviceTimeoutRequestCommand,
-    NwkEndDeviceTimeoutResponseCommand, NwkEndDeviceTimeoutResponseStatus, NwkLeaveCommand,
-    NwkNetworkStatus, NwkNetworkStatusCommand, NwkRejoinCapabilityInformationDeviceType,
-    NwkRejoinRequestCommand, NwkRejoinResponseCommand,
+    NwkEndDeviceTimeoutResponseCommand, NwkEndDeviceTimeoutResponseStatus,
+    NwkRejoinCapabilityInformationDeviceType, NwkRejoinRequestCommand, NwkRejoinResponseCommand,
 };
 
 use super::{
-    AddrConflictSource, Broadcast, Confirm, DeviceLeaveReason, Frame, JoinKind, NwkDeviceType,
-    NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore,
-    ZigbeeNotification, ZigbeeStack, neighbors,
+    Confirm, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy,
+    Unicast, ZigbeeCore, ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -89,8 +79,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let short_address = self.allocate_network_address(source_eui64);
         tracing::info!("Device {source_eui64:?} is joining as {short_address:?}");
 
-        self.begin_join(source_eui64);
-
         // Joiners retry association requests if they miss our response, so the address
         // and table entries must be stable across retries
         self.update_nwk_eui64_mapping(short_address, source_eui64);
@@ -133,8 +121,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// The join follow-up flow (spec 4.6.3.2), one tasklet per joiner: the joiner polls
     /// the association response out of the indirect queue, confirming its short
-    /// address; the network key follows; the join is announced once the key transport
-    /// lands.
+    /// address; the join is then reported to the trust center, which sends the network
+    /// key; the join is announced once the key transport lands.
     async fn run_join(&self, eui64: Eui64, short_address: Nwk) {
         let Some(response) = self.queue_association_response(
             eui64,
@@ -151,14 +139,27 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         }
 
-        self.deliver_key_and_announce(short_address, eui64, JoinKind::New)
-            .await;
+        let actions = self.report_child_join(
+            short_address,
+            eui64,
+            ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+        );
+        match actions {
+            Some(actions) => self.carry_out_child_join(actions).await,
+            None => self.deliver_key_and_announce(short_address, eui64).await,
+        }
     }
 
-    /// Deliver the network key and, once the transport lands, announce the join. The
-    /// shared tail of the association and unsecured-rejoin flows.
-    async fn deliver_key_and_announce(&self, nwk: Nwk, eui64: Eui64, join_kind: JoinKind) {
-        let Some(key_transport) = self.send_network_key(nwk, eui64, join_kind) else {
+    /// Without a trust center: deliver the network key under the device's stored link
+    /// key, otherwise the well-known one, and announce the join once the transport lands.
+    async fn deliver_key_and_announce(&self, nwk: Nwk, eui64: Eui64) {
+        let link_key = {
+            let core = self.core();
+            let unkeyed = ZigbeeCore::unkeyed_link_key(None, eui64);
+            core.aib.aps_security.link_key(eui64, unkeyed).0
+        };
+
+        let Some(key_transport) = self.send_network_key(nwk, eui64, &link_key) else {
             return;
         };
 
@@ -232,138 +233,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         )
     }
 
-    fn generate_unused_network_address(&self) -> Nwk {
-        let core = self.core();
-
-        core.nib.address_map.generate_unused(
-            core.nib.network_address,
-            &core.nib.neighbors,
-            core::iter::repeat_with(|| Nwk(crate::rng::random_u16::<R>())),
-        )
-    }
-
-    /// Spec 3.6.1.10.5: two devices use the same network address. The network is
-    /// notified unless we learned of the conflict from such a notification; end
-    /// device children are moved to a fresh address; routers resolve on their own.
-    pub(super) fn handle_address_conflict(&self, address: Nwk, source: AddrConflictSource) {
-        // Spec 3.6.1.10.5: a locally detected conflict is reported to the network with
-        // a jittered Network Status broadcast
-        let now = self.core_now();
-        let window = self.tunables.broadcast_delivery_time();
-        let report_jitter = self.broadcast_jitter();
-
-        let is_new =
-            self.core()
-                .address_conflicts
-                .detect(address, source, now, window, report_jitter);
-
-        if !is_new {
-            return;
-        }
-
-        tracing::warn!("Address conflict detected on {address:?}");
-
-        if source == AddrConflictSource::Local {
-            self.address_conflict_wake.notify_one();
-        }
-
-        let network_address = self.core().nib.network_address;
-        if address == network_address {
-            // A coordinator never changes its address (spec 3.6.1.10.5); the
-            // notification tells the conflicting device to move
-            tracing::error!("Another device is using our own network address");
-            return;
-        }
-
-        if let Some(child_eui64) = self.end_device_child_eui64(address) {
-            self.reassign_child_address(child_eui64, address);
-            return;
-        }
-
-        // Routers resolve their own conflicts after hearing the notification. Until
-        // one announces itself we cannot tell which device a frame to the address
-        // would reach, so sends held for it fail
-        let mut core = self.core();
-        core.nib.address_map.forget_address(address);
-        self.forget_nwk_state_in(core, address);
-    }
-
-    /// The address-conflict report reactor: a single long-lived task owning the
-    /// jittered Network Status broadcasts (spec 3.6.1.10.5). Sleeps to the earliest
-    /// owed report, then sends every due report another device hasn't already made.
-    pub(super) async fn address_conflict_task(&self) {
-        loop {
-            let next_report = self.core().address_conflicts.next_report();
-
-            match next_report {
-                Some(deadline) => {
-                    let _ = self
-                        .timeout_at_core(deadline, self.address_conflict_wake.notified())
-                        .await;
-                }
-                None => self.address_conflict_wake.notified().await,
-            }
-
-            self.drive_conflict_reports();
-        }
-    }
-
-    /// One reactor pass: broadcast every due report, unless another device's report
-    /// arrived during the jitter window.
-    fn drive_conflict_reports(&self) {
-        let now = self.core_now();
-        let (network_address, due) = {
-            let mut core = self.core();
-            let due = core.address_conflicts.take_due_reports(now);
-            (core.nib.network_address, due)
-        };
-
-        for address in due {
-            let conflict_frame = self.nwk_command_frame(
-                network_address,
-                BROADCAST_RX_ON_WHEN_IDLE,
-                NwkCommand::NetworkStatus(NwkNetworkStatusCommand {
-                    status_code: NwkNetworkStatus::AddressConflict,
-                    network_address: address,
-                }),
-            );
-
-            // The retransmit reactor owns the rebroadcasts; the jitter was applied by
-            // the report deadline, and the cancel-if-already-reported check above.
-            if let Err(err) = self.send_broadcast(Broadcast {
-                frame: conflict_frame,
-                security: NwkSecurityMode::NetworkKey,
-                policy: TxPolicy {
-                    priority: TxPriority::UserNormal,
-                    class: TrafficClass::Critical,
-                },
-            }) {
-                tracing::warn!("Failed to broadcast address conflict report: {err}");
-            }
-        }
-    }
-
-    /// Spec 3.6.1.10.5: pick a new address for an end device child caught in an
-    /// address conflict, delivered with an unsolicited, encrypted rejoin response
-    /// (indirectly for a sleepy child, so it arrives on its next keepalive poll).
-    /// All local state keeps the old address until the child confirms the change
-    /// with a device announcement.
-    fn reassign_child_address(&self, eui64: Eui64, old_address: Nwk) {
-        let new_address = self.generate_unused_network_address();
-
-        tracing::warn!(
-            "Moving end device child {eui64:?} away from conflicted {old_address:?} to {new_address:?}"
-        );
-
-        self.send_rejoin_response(
-            old_address,
-            eui64,
-            new_address,
-            Nwk802154AssociationStatus::AssociationSuccessful,
-            true,
-        );
-    }
-
     fn build_802154_association_response<Payload>(
         &self,
         destination_eui64: Eui64,
@@ -404,233 +273,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             ),
             fcs: 0x0000,
         })
-    }
-
-    /// Reset a joining device's link key state, through the trust center.
-    fn begin_join(&self, ieee: Eui64) {
-        let mut guard = self.core();
-        let core = &mut *guard;
-        let action = core
-            .trust_center
-            .as_mut()
-            .expect("only the trust center admits joining devices")
-            .begin_join(&mut core.aib.aps_security, ieee);
-        drop(guard);
-
-        self.run_trust_center_actions(action);
-    }
-
-    /// The link key the network key goes out under: the trust center's choice. Without
-    /// one, a device's stored key, otherwise the well-known one.
-    #[allow(clippy::option_if_let_else)]
-    fn link_key_for_network_key(&self, eui64: Eui64, join_kind: JoinKind) -> Key {
-        let core = self.core();
-        match &core.trust_center {
-            Some(trust_center) => {
-                trust_center.link_key_for_network_key(&core.aib.aps_security, eui64, join_kind)
-            }
-            None => {
-                let unkeyed = ZigbeeCore::unkeyed_link_key(None, eui64);
-                core.aib.aps_security.link_key(eui64, unkeyed).0
-            }
-        }
-    }
-
-    /// Build the APS Transport Key command that delivers the network key to a device,
-    /// encrypted with the key-transport key derived from `link_key`.
-    pub(super) fn build_encrypted_network_key_transport(
-        &self,
-        destination_eui64: Eui64,
-        link_key: &Key,
-    ) -> Nsdu {
-        let (network_key, key_seq_number) = {
-            let core = self.core();
-
-            (
-                core.nib.nwk_security.network_key(),
-                core.nib.nwk_security.key_seq_number(),
-            )
-        };
-
-        let transport_key_command = ApsCommandFrame {
-            frame_control: ApsFrameControl {
-                frame_type: ApsFrameType::Command,
-                delivery_mode: ApsDeliveryMode::Unicast,
-                reserved1: 0b0,
-                security: true,
-                ack_request: false,
-                extended_header: false,
-            },
-            counter: self.next_aps_counter(),
-            command: ApsCommandFrameCommand::TransportKey(ApsTransportKeyCommandFrame {
-                standard_key_type: ApsStandardKeyType::StandardNetworkKey,
-                key_descriptor: ApsTransportKeyDescriptor::NetworkKey(ApsNetworkKeyDescriptor {
-                    key: network_key,
-                    sequence_number: key_seq_number,
-                    destination_address: destination_eui64,
-                    source_address: self.state.ieee_address,
-                }),
-            }),
-        };
-
-        let encrypted = self
-            .core()
-            .aib
-            .aps_security
-            .encrypt_command_with_link_key(
-                link_key,
-                NwkSecurityHeaderKeyId::KeyTransportKey,
-                &transport_key_command,
-            )
-            .to_bytes();
-
-        self.persist_aps_frame_counter();
-        encrypted
-    }
-
-    /// Zigbee spec 4.6.3.2: deliver the network key to a joining device. The NWK frame
-    /// is unsecured; the APS command is encrypted with the key-transport key derived
-    /// from the joiner's link key. `None` when the send is rejected at enqueue.
-    fn send_network_key(
-        &self,
-        destination: Nwk,
-        destination_eui64: Eui64,
-        join_kind: JoinKind,
-    ) -> Option<SendHandle> {
-        let link_key = self.link_key_for_network_key(destination_eui64, join_kind);
-        let encrypted_command =
-            self.build_encrypted_network_key_transport(destination_eui64, &link_key);
-
-        let network_address = self.core().nib.network_address;
-        let nwk_frame = self
-            .nwk_data_frame(network_address, destination, encrypted_command)
-            .unsecured();
-
-        // A direct one-hop unicast without an APS ack: next-hop acceptance is the
-        // delivery verdict.
-        let sent = self.send_unicast(Unicast {
-            frame: nwk_frame,
-            security: NwkSecurityMode::Unsecured,
-            mode: SendMode::Direct,
-            policy: TxPolicy::STACK_CRITICAL,
-            confirm: Confirm::OnHandoff,
-        });
-
-        match sent {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                tracing::warn!(
-                    "Failed to send network key transport to {destination_eui64:?}: {err}"
-                );
-                None
-            }
-        }
-    }
-
-    pub fn handle_encrypted_aps_command_frame(
-        &self,
-        nwk_frame: &NwkFrame,
-        encrypted_command_frame: &EncryptedApsCommandFrame,
-    ) {
-        let Some(extended_source) = encrypted_command_frame.aux_header.extended_source else {
-            tracing::warn!("APS command frames without an extended nonce are not supported");
-            return;
-        };
-
-        let mut guard = self.core();
-        let core = &mut *guard;
-        let network_key = core.nib.nwk_security.network_key();
-        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), extended_source);
-
-        let decrypted = core.aib.aps_security.decrypt_command(
-            extended_source,
-            encrypted_command_frame,
-            &network_key,
-            unkeyed,
-        );
-        drop(guard);
-
-        match decrypted {
-            Some((command_frame, applied_key)) => {
-                tracing::debug!("Decrypted APS command frame: {command_frame:?}");
-                self.handle_aps_command_frame(
-                    nwk_frame,
-                    &command_frame,
-                    Some(extended_source),
-                    Some(applied_key),
-                );
-            }
-            None => {
-                tracing::warn!(
-                    "Failed to decrypt APS command frame from {:?} (EUI {:?})",
-                    nwk_frame.nwk_header.source,
-                    extended_source
-                );
-                self.push_notification(ZigbeeNotification::ApsDecryptionFailure {
-                    source: nwk_frame.nwk_header.source,
-                    source_ieee: extended_source,
-                    frame_counter: encrypted_command_frame.aux_header.frame_counter,
-                    key_id: encrypted_command_frame.aux_header.security_control.key_id,
-                });
-            }
-        }
-    }
-
-    pub fn handle_aps_command_frame(
-        &self,
-        nwk_frame: &NwkFrame,
-        command_frame: &ApsCommandFrame,
-        aps_source_ieee: Option<Eui64>,
-        // Which key decrypted this command, when it was APS-secured.
-        applied_key: Option<AppliedKey>,
-    ) {
-        let source = nwk_frame.nwk_header.source;
-        let is_trust_center = self.is_trust_center(&self.core());
-
-        match &command_frame.command {
-            ApsCommandFrameCommand::TransportKey(cmd) => {
-                tracing::warn!("Ignoring transport key from {source:?}: {cmd:?}");
-            }
-            ApsCommandFrameCommand::UpdateDevice(cmd) => {
-                if is_trust_center {
-                    self.handle_update_device(nwk_frame, cmd, aps_source_ieee.is_some());
-                } else {
-                    tracing::debug!("Ignoring update-device from {source:?}: not the trust center");
-                }
-            }
-            ApsCommandFrameCommand::RemoveDevice(cmd) => {
-                tracing::warn!("Remove device from {source:?} is not yet handled: {cmd:?}");
-            }
-            ApsCommandFrameCommand::RequestKey(cmd) => {
-                if is_trust_center {
-                    self.handle_request_key(
-                        nwk_frame,
-                        command_frame,
-                        cmd,
-                        aps_source_ieee,
-                        applied_key,
-                    );
-                } else {
-                    tracing::debug!("Ignoring request-key from {source:?}: not the trust center");
-                }
-            }
-            ApsCommandFrameCommand::SwitchKey(cmd) => {
-                tracing::warn!("Ignoring switch key from {source:?}: {cmd:?}");
-            }
-            ApsCommandFrameCommand::Tunnel(cmd) => {
-                tracing::warn!("Tunnel command from {source:?} is not yet handled: {cmd:?}");
-            }
-            ApsCommandFrameCommand::VerifyKey(cmd) => {
-                if is_trust_center {
-                    self.handle_verify_key(nwk_frame, cmd);
-                } else {
-                    tracing::debug!("Ignoring verify-key from {source:?}: not the trust center");
-                }
-            }
-            ApsCommandFrameCommand::ConfirmKey(cmd) => {
-                tracing::warn!("Ignoring confirm key from {source:?}: {cmd:?}");
-            }
-        }
     }
 
     /// Process the rare NWK frames that arrive without encryption. The only one we
@@ -781,27 +423,43 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             secured,
         );
 
-        // A trust center rejoin means the device no longer has the network key
-        if !secured {
-            // The join is announced only once the key transport lands
+        // The rejoin is reported to the trust center
+        let status = if secured {
+            ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin
+        } else {
+            ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin
+        };
+        let actions = self.report_child_join(assigned_nwk, source_ieee, status);
+
+        if secured {
+            match actions {
+                Some(actions) => self.run_trust_center_actions(actions),
+                None => self.announce_join(assigned_nwk, source_ieee),
+            }
+        } else {
+            // A trust center rejoin means the device no longer has the network key. The
+            // join is announced only once the key transport lands
             let stack = self
                 .self_weak
                 .upgrade()
                 .expect("Unable to upgrade self reference");
 
             self.push_tasklet(async move {
-                stack
-                    .deliver_key_and_announce(assigned_nwk, source_ieee, JoinKind::Rejoin)
-                    .await;
+                match actions {
+                    Some(actions) => stack.carry_out_child_join(actions).await,
+                    None => {
+                        stack
+                            .deliver_key_and_announce(assigned_nwk, source_ieee)
+                            .await
+                    }
+                }
             });
-        } else {
-            self.announce_join(assigned_nwk, source_ieee);
         }
     }
 
     /// Zigbee spec 3.4.7: the response is secured exactly like the request it answers,
     /// and is sent to the address the device used in its request.
-    fn send_rejoin_response(
+    pub(super) fn send_rejoin_response(
         &self,
         destination: Nwk,
         destination_ieee: Eui64,
@@ -839,45 +497,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
         .map_err(|err| tracing::warn!("Failed to send rejoin response: {err}"))
         .ok();
-    }
-
-    /// Zigbee spec 3.6.1.10.3: a device announces that it is leaving the network, or
-    /// asks us to leave (which a coordinator ignores).
-    pub(super) fn handle_leave(&self, nwk_frame: &NwkFrame, leave_cmd: NwkLeaveCommand) {
-        let source = nwk_frame.nwk_header.source;
-
-        if leave_cmd.request {
-            // Spec 3.6.1.10.3.1: coordinators drop leave requests
-            tracing::warn!("Ignoring leave request from {source:?}: {leave_cmd:?}");
-            return;
-        }
-
-        tracing::info!(
-            "Device {source:?} is leaving the network (rejoin: {})",
-            leave_cmd.rejoin
-        );
-
-        let source_ieee = nwk_frame
-            .nwk_header
-            .source_ieee
-            .or_else(|| self.core().nib.address_map.eui64_for(source));
-
-        if let Some(source_ieee) = source_ieee {
-            self.core().nib.neighbors.remove(source_ieee);
-        }
-
-        // The address map entry and any negotiated link key are kept around so that the
-        // device can rejoin later
-        self.drop_indirect_transactions(source_ieee, source);
-        self.forget_nwk_state(source);
-
-        self.push_notification(ZigbeeNotification::DeviceLeft {
-            nwk: source,
-            ieee: source_ieee,
-            reason: DeviceLeaveReason::Announced {
-                rejoin: leave_cmd.rejoin,
-            },
-        });
     }
 
     /// Spec 3.6.10.2: an end device child negotiates its keepalive timeout. The
@@ -989,5 +608,36 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core()
             .permitting_joins_until
             .is_some_and(|deadline| deadline > self.core_now())
+    }
+
+    fn generate_unused_network_address(&self) -> Nwk {
+        let core = self.core();
+
+        core.nib.address_map.generate_unused(
+            core.nib.network_address,
+            &core.nib.neighbors,
+            core::iter::repeat_with(|| Nwk(crate::rng::random_u16::<R>())),
+        )
+    }
+
+    /// Spec 3.6.1.10.5: pick a new address for an end device child caught in an
+    /// address conflict, delivered with an unsolicited, encrypted rejoin response
+    /// (indirectly for a sleepy child, so it arrives on its next keepalive poll).
+    /// All local state keeps the old address until the child confirms the change
+    /// with a device announcement.
+    pub(super) fn reassign_child_address(&self, eui64: Eui64, old_address: Nwk) {
+        let new_address = self.generate_unused_network_address();
+
+        tracing::warn!(
+            "Moving end device child {eui64:?} away from conflicted {old_address:?} to {new_address:?}"
+        );
+
+        self.send_rejoin_response(
+            old_address,
+            eui64,
+            new_address,
+            Nwk802154AssociationStatus::AssociationSuccessful,
+            true,
+        );
     }
 }

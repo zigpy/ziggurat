@@ -1,8 +1,12 @@
-use ziggurat_ieee_802154::types::{Eui64, Key};
+use alloc::vec;
+use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_zigbee::aps::frame::{
     ApsAuxHeader, ApsCommandFrame, ApsCommandFrameCommand, ApsDeliveryMode, ApsFrameControl,
-    ApsFrameType, ApsRequestKeyCommandFrame, ApsRequestKeyType, EncryptedApsCommandFrame,
+    ApsFrameType, ApsRequestKeyCommandFrame, ApsRequestKeyType, ApsUpdateDeviceCommandFrame,
+    ApsUpdateDeviceStatus, EncryptedApsCommandFrame,
 };
+use ziggurat_zigbee::constants::Tunables;
+use ziggurat_zigbee::nwk::addresses::AddressMap;
 use ziggurat_zigbee::nwk::frame::{
     NwkSecurityHeaderControlField, NwkSecurityHeaderKeyId, NwkSecurityLevel,
 };
@@ -333,4 +337,46 @@ fn test_fresh_join_prunes_seed_device_counter() {
     );
     assert!(security.device_key(device()).is_none());
     assert_eq!(security.incoming_frame_counter(device()), None);
+}
+
+// A join through us reaches the trust center as a local Update-Device. It must not forget
+// our own child or skip the join because the trust center's window is closed, and the
+// network key goes to the child directly.
+#[test]
+fn test_local_update_device_sends_the_network_key_directly() {
+    const PARENT: Nwk = Nwk(0x0000);
+    const CHILD: Nwk = Nwk(0x1234);
+    let mut trust_center = TrustCenter::new(None);
+    let mut security = security();
+    let address_map = AddressMap::new(PARENT, Eui64::from_be_bytes([0; 8]));
+    let update = ApsUpdateDeviceCommandFrame {
+        device_address: JOINER,
+        device_short_address: CHILD,
+        status: ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+    };
+
+    let actions = trust_center.handle_update_device(
+        &mut security,
+        &address_map,
+        &Tunables::default(),
+        Instant::from_micros(0),
+        UpdateDeviceSender::Us { nwk: PARENT },
+        &update,
+    );
+
+    assert_eq!(
+        actions,
+        vec![
+            Action::SendNetworkKey {
+                destination: CHILD,
+                device: JOINER,
+                link_key: Key([0; 16]),
+            },
+            Action::DeviceJoined {
+                nwk: CHILD,
+                ieee: JOINER,
+                parent: PARENT,
+            },
+        ]
+    );
 }

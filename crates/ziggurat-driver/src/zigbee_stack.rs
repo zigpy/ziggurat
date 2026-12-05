@@ -30,12 +30,13 @@ use ziggurat_zigbee::flat_map::FlatMap;
 use ziggurat_zigbee::nwk::activity::ActivityParams;
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
 
+mod address_conflicts;
 mod aps;
 mod indirect;
-mod joining;
 mod mac;
 mod neighbor;
 mod nwk;
+mod parent;
 mod route;
 mod send_handle;
 mod sends;

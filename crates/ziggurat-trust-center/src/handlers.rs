@@ -16,9 +16,30 @@ use ziggurat_zigbee::nwk::addresses::AddressMap;
 
 use crate::{JoinKind, TrustCenter};
 
+/// Who sent an Update-Device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateDeviceSender {
+    /// Our own parent half, about our own child, delivered locally. `nwk` is our
+    /// network address.
+    Us { nwk: Nwk },
+    /// A router, over the air. `ieee` is its EUI64 from the NWK header, if present.
+    Router {
+        nwk: Nwk,
+        ieee: Option<Eui64>,
+        aps_encrypted: bool,
+    },
+}
+
 /// What a trust center decision asks of its caller. The caller builds every frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    /// Send a Transport-Key carrying the network key directly to our own child. It is
+    /// encrypted with the key-transport key of `link_key`.
+    SendNetworkKey {
+        destination: Nwk,
+        device: Eui64,
+        link_key: Key,
+    },
     /// Tunnel a Transport-Key carrying the network key through a joiner's parent
     /// router (spec 4.6.3.7). It is encrypted with the key-transport key of
     /// `link_key`.
@@ -49,7 +70,7 @@ pub enum Action {
     ForgetMovedChild { eui64: Eui64, new_parent: Nwk },
     /// Give the client a device's link key to persist.
     PersistLinkKey { ieee: Eui64, key: Key },
-    /// A device joined through a router, learned from its Update-Device.
+    /// A device joined through `parent`, learned from its Update-Device.
     DeviceJoined { nwk: Nwk, ieee: Eui64, parent: Nwk },
     /// A router reported that its child left. `router_ieee` is the router's EUI64 when
     /// it is known.
@@ -112,37 +133,51 @@ impl TrustCenter {
 
     /// Zigbee spec 4.6.3.2.2: a router notifies us that a device joined (or rejoined)
     /// through it. For unsecured joins, the network key is delivered through the router
-    /// via a Tunnel command. `router_ieee` is the router's EUI64 from the NWK header, if
-    /// present.
-    #[allow(clippy::too_many_arguments)]
+    /// via a Tunnel command.
+    ///
+    /// An Update-Device sent by us is about our own child. It skips the over-the-air
+    /// checks and the join window: our parent half admitted the device through the
+    /// beacon's window. It also skips the address mapping, which our parent half makes
+    /// before it answers the device. The network key goes to the child directly instead
+    /// of through a tunnel.
     pub fn handle_update_device(
         &mut self,
         aps_security: &mut ApsSecurity,
         address_map: &AddressMap,
         tunables: &Tunables,
         now: Instant,
-        router: Nwk,
-        router_ieee: Option<Eui64>,
-        aps_encrypted: bool,
+        sender: UpdateDeviceSender,
         update: &ApsUpdateDeviceCommandFrame,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
-        let router_ieee = router_ieee.or_else(|| address_map.eui64_for(router));
 
-        // Spec Table 4-7: Update-Device must be APS-encrypted when we share a unique link
-        // key with the relaying router. Drop an unencrypted one from such a router unless
-        // policy explicitly allows it.
-        if !aps_encrypted
-            && !tunables.allow_unencrypted_router_device_update()
-            && let Some(router_ieee) = router_ieee
-            && self.has_unique_link_key(aps_security, router_ieee)
-        {
-            tracing::warn!(
-                "Dropping unencrypted Update-Device from router {router:?} \
-                 ({router_ieee:?}) that holds a unique link key"
-            );
-            return actions;
-        }
+        let (router, router_ieee, local) = match sender {
+            UpdateDeviceSender::Us { nwk } => (nwk, None, true),
+            UpdateDeviceSender::Router {
+                nwk,
+                ieee,
+                aps_encrypted,
+            } => {
+                let ieee = ieee.or_else(|| address_map.eui64_for(nwk));
+
+                // Spec Table 4-7: Update-Device must be APS-encrypted when we share a
+                // unique link key with the relaying router. Drop an unencrypted one from
+                // such a router unless policy explicitly allows it.
+                if !aps_encrypted
+                    && !tunables.allow_unencrypted_router_device_update()
+                    && let Some(ieee) = ieee
+                    && self.has_unique_link_key(aps_security, ieee)
+                {
+                    tracing::warn!(
+                        "Dropping unencrypted Update-Device from router {nwk:?} \
+                         ({ieee:?}) that holds a unique link key"
+                    );
+                    return actions;
+                }
+
+                (nwk, ieee, false)
+            }
+        };
 
         tracing::info!(
             "Device {:?} ({:?}) update from router {router:?}: {:?}",
@@ -157,7 +192,7 @@ impl TrustCenter {
         // A join or rejoin through a router is authoritative evidence the device is
         // no longer our child: a stale child entry would keep hijacking its unicasts
         // into our indirect queue
-        if !matches!(update.status, ApsUpdateDeviceStatus::DeviceLeft) {
+        if !local && !matches!(update.status, ApsUpdateDeviceStatus::DeviceLeft) {
             actions.push(Action::ForgetMovedChild {
                 eui64: device,
                 new_parent: router,
@@ -169,7 +204,7 @@ impl TrustCenter {
                 // A new join through a router is only authorized while the trust
                 // center window is open; otherwise we withhold the key and let the
                 // joiner time out (spec 4.6.3.2)
-                if !self.permitting_joins(now) {
+                if !local && !self.permitting_joins(now) {
                     tracing::info!(
                         "Joins not permitted, ignoring unsecured join of {device:?} via {router:?}"
                     );
@@ -177,12 +212,11 @@ impl TrustCenter {
                 }
 
                 actions.extend(self.begin_join(aps_security, device));
-                actions.push(Action::MapAddress { nwk, eui64: device });
-                actions.push(Action::TunnelNetworkKey {
-                    router,
-                    device,
-                    link_key: self.link_key_for_network_key(aps_security, device, JoinKind::New),
-                });
+                if !local {
+                    actions.push(Action::MapAddress { nwk, eui64: device });
+                }
+                let link_key = self.link_key_for_network_key(aps_security, device, JoinKind::New);
+                actions.push(network_key_delivery(local, router, nwk, device, link_key));
                 actions.push(Action::DeviceJoined {
                     nwk,
                     ieee: device,
@@ -200,12 +234,12 @@ impl TrustCenter {
                     return actions;
                 }
 
-                actions.push(Action::MapAddress { nwk, eui64: device });
-                actions.push(Action::TunnelNetworkKey {
-                    router,
-                    device,
-                    link_key: self.link_key_for_network_key(aps_security, device, JoinKind::Rejoin),
-                });
+                if !local {
+                    actions.push(Action::MapAddress { nwk, eui64: device });
+                }
+                let link_key =
+                    self.link_key_for_network_key(aps_security, device, JoinKind::Rejoin);
+                actions.push(network_key_delivery(local, router, nwk, device, link_key));
                 actions.push(Action::DeviceJoined {
                     nwk,
                     ieee: device,
@@ -213,7 +247,9 @@ impl TrustCenter {
                 });
             }
             ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin => {
-                actions.push(Action::MapAddress { nwk, eui64: device });
+                if !local {
+                    actions.push(Action::MapAddress { nwk, eui64: device });
+                }
                 actions.push(Action::DeviceJoined {
                     nwk,
                     ieee: device,
@@ -389,5 +425,29 @@ impl TrustCenter {
         });
 
         actions
+    }
+}
+
+/// The network key goes to our own child directly, and through its parent router
+/// otherwise.
+const fn network_key_delivery(
+    local: bool,
+    router: Nwk,
+    nwk: Nwk,
+    device: Eui64,
+    link_key: Key,
+) -> Action {
+    if local {
+        Action::SendNetworkKey {
+            destination: nwk,
+            device,
+            link_key,
+        }
+    } else {
+        Action::TunnelNetworkKey {
+            router,
+            device,
+            link_key,
+        }
     }
 }

@@ -5,14 +5,15 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 
 use ziggurat_zigbee::nwk::NwkDeviceType;
-use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLinkStatusCommand};
+use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand, NwkLinkStatusCommand};
 use ziggurat_zigbee::nwk::frame::{BROADCAST_ALL_ROUTERS_AND_COORDINATOR, NwkFrame};
 use ziggurat_zigbee::nwk::next_hop;
 
 use super::TrafficClass;
 
 use super::{
-    Broadcast, EnqueueError, NwkSecurityMode, SendHandle, TxPolicy, TxPriority, ZigbeeStack,
+    Broadcast, DeviceLeaveReason, EnqueueError, NwkSecurityMode, SendHandle, TxPolicy, TxPriority,
+    ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -281,5 +282,44 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 let _ = link_status.delivered().await;
             }
         }
+    }
+
+    /// Zigbee spec 3.6.1.10.3: a device announces that it is leaving the network, or
+    /// asks us to leave (which a coordinator ignores).
+    pub(super) fn handle_leave(&self, nwk_frame: &NwkFrame, leave_cmd: NwkLeaveCommand) {
+        let source = nwk_frame.nwk_header.source;
+
+        if leave_cmd.request {
+            // Spec 3.6.1.10.3.1: coordinators drop leave requests
+            tracing::warn!("Ignoring leave request from {source:?}: {leave_cmd:?}");
+            return;
+        }
+
+        tracing::info!(
+            "Device {source:?} is leaving the network (rejoin: {})",
+            leave_cmd.rejoin
+        );
+
+        let source_ieee = nwk_frame
+            .nwk_header
+            .source_ieee
+            .or_else(|| self.core().nib.address_map.eui64_for(source));
+
+        if let Some(source_ieee) = source_ieee {
+            self.core().nib.neighbors.remove(source_ieee);
+        }
+
+        // The address map entry and any negotiated link key are kept around so that the
+        // device can rejoin later
+        self.drop_indirect_transactions(source_ieee, source);
+        self.forget_nwk_state(source);
+
+        self.push_notification(ZigbeeNotification::DeviceLeft {
+            nwk: source,
+            ieee: source_ieee,
+            reason: DeviceLeaveReason::Announced {
+                rejoin: leave_cmd.rejoin,
+            },
+        });
     }
 }
