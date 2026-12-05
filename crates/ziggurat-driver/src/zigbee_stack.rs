@@ -398,6 +398,9 @@ pub struct Nib {
     pub manager_address: Nwk,
     /// A channel change the network manager asked for has not happened yet
     pub channel_change_pending: bool,
+    /// `nwkNextChannelChange`: the channel a channel change must name, as a channel page
+    /// structure (spec Table 3-7). 0 allows any channel. Nothing in the stack sets it yet.
+    pub next_channel_change: u32,
     /// `nwkIsConcentrator`: we advertise many-to-one routes to ourselves and
     /// source-route through the route records they bring back. Whoever controls the
     /// node decides, at any time.
@@ -622,6 +625,7 @@ impl State {
                     address_map: AddressMap::new(config.network_address, config.ieee_address),
                     manager_address: Nwk(0x0000),
                     channel_change_pending: false,
+                    next_channel_change: 0,
                     is_concentrator: config.concentrator,
                 },
                 aib: Aib {

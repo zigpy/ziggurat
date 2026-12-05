@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 use core::time::Duration;
-use ziggurat_ieee_802154::types::Nwk;
+use ziggurat_ieee_802154::types::{Eui64, Nwk};
 
 use super::{MgmtNwkUpdateNotify, MgmtNwkUpdateReq, ZdpStatus};
 
@@ -17,6 +17,9 @@ const CHANNEL_BITS: u32 = !CHANNEL_PAGE_BITS;
 /// 802.15.4 `aBaseSuperframeDuration`, and the 2.4 GHz symbol period.
 const BASE_SUPERFRAME_DURATION_SYMBOLS: u64 = 960;
 const SYMBOL_PERIOD_MICROS: u64 = 16;
+
+/// `apsTrustCenterAddress` in a distributed security network, which has no trust center.
+const DISTRIBUTED_TRUST_CENTER_ADDRESS: Eui64 = Eui64([0xFF; 8]);
 
 /// The largest ScanCount a request may carry. R23.2 allows one (spec 2.4.3.3.9), but
 /// earlier revisions allow five.
@@ -43,12 +46,18 @@ impl NwkUpdate {
     /// us: a broadcast one is dropped instead (spec 2.4.3.3.9.3). A channel change is
     /// refused while an earlier one is still waiting to happen, as EmberZNet does, so a
     /// late request cannot undo a newer one.
+    ///
+    /// `next_channel_change` is `nwkNextChannelChange`; `trust_center_address` is
+    /// `apsTrustCenterAddress`.
     pub fn from_request(
         request: &MgmtNwkUpdateReq,
         unicast: bool,
         channel_change_pending: bool,
+        next_channel_change: u32,
+        trust_center_address: Eui64,
     ) -> Option<Self> {
-        let reject = || unicast.then_some(Self::Reject(ZdpStatus::InvRequestType));
+        let reject_with = |status| unicast.then_some(Self::Reject(status));
+        let reject = || reject_with(ZdpStatus::InvRequestType);
 
         let channels: Vec<u8> = if request.scan_channels & CHANNEL_PAGE_BITS == 0 {
             PAGE_0_CHANNELS
@@ -60,9 +69,15 @@ impl NwkUpdate {
 
         match request.scan_duration {
             0xFE => {
+                // Spec 2.4.3.3.9.2 step 3a: only the announced next channel
+                if next_channel_change != 0 && request.scan_channels != next_channel_change {
+                    return reject_with(ZdpStatus::NotAuthorized);
+                }
+
                 let requested = (request.scan_channels & CHANNEL_BITS).count_ones();
 
-                // Exactly one channel, one we support, and no change already pending
+                // Exactly one channel, one we support (steps 3b and 3c), and no change
+                // already pending. The pending check is an addition beyond the spec
                 match channels[..] {
                     [channel] if requested == 1 && !channel_change_pending => {
                         Some(Self::ChangeChannel {
@@ -75,12 +90,24 @@ impl NwkUpdate {
                     _ => reject(),
                 }
             }
-            0xFF => Some(Self::UpdateManager {
-                channel_mask: request.scan_channels,
-                manager: request
+            0xFF => {
+                let manager = request
                     .nwk_manager_addr
-                    .expect("a manager update carries the manager"),
-            }),
+                    .expect("a manager update carries the manager");
+
+                // Spec 2.4.3.3.9.2 step 4a: in a network with a trust center, the
+                // manager is the coordinator
+                if trust_center_address != DISTRIBUTED_TRUST_CENTER_ADDRESS
+                    && manager != Nwk(0x0000)
+                {
+                    return None;
+                }
+
+                Some(Self::UpdateManager {
+                    channel_mask: request.scan_channels,
+                    manager,
+                })
+            }
             exponent @ 0x00..=0x05 => {
                 if !unicast {
                     return None;
@@ -135,5 +162,64 @@ pub fn scan_report(
         // this field: sum them, or drop the dead counters
         transmission_failures: 0,
         energy_values,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRUST_CENTER: Eui64 = Eui64([0x11; 8]);
+
+    // Spec 2.4.3.3.9.2 steps 3a and 4a
+    #[test]
+    fn test_requests_refused_by_the_network_settings() {
+        let channel_change = MgmtNwkUpdateReq {
+            scan_channels: 1 << 15,
+            scan_duration: 0xFE,
+            scan_count: None,
+            nwk_update_id: Some(1),
+            nwk_manager_addr: None,
+        };
+
+        // A channel other than the announced next one is not authorized
+        assert_eq!(
+            NwkUpdate::from_request(&channel_change, true, false, 1 << 20, TRUST_CENTER),
+            Some(NwkUpdate::Reject(ZdpStatus::NotAuthorized))
+        );
+        assert_eq!(
+            NwkUpdate::from_request(&channel_change, true, false, 1 << 15, TRUST_CENTER),
+            Some(NwkUpdate::ChangeChannel {
+                channel: 15,
+                update_id: 1,
+            })
+        );
+
+        let manager_update = MgmtNwkUpdateReq {
+            scan_channels: 1 << 15,
+            scan_duration: 0xFF,
+            scan_count: None,
+            nwk_update_id: Some(0),
+            nwk_manager_addr: Some(Nwk(0x1234)),
+        };
+
+        // With a trust center, only the coordinator can be the manager
+        assert_eq!(
+            NwkUpdate::from_request(&manager_update, true, false, 0, TRUST_CENTER),
+            None
+        );
+        assert_eq!(
+            NwkUpdate::from_request(
+                &manager_update,
+                true,
+                false,
+                0,
+                DISTRIBUTED_TRUST_CENTER_ADDRESS
+            ),
+            Some(NwkUpdate::UpdateManager {
+                channel_mask: 1 << 15,
+                manager: Nwk(0x1234),
+            })
+        );
     }
 }

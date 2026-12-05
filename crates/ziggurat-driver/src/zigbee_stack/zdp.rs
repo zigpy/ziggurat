@@ -231,8 +231,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // The check and the claim of the pending change happen under one lock
         let update = {
             let mut core = self.core();
-            let update =
-                NwkUpdate::from_request(&request, unicast, core.nib.channel_change_pending);
+            let update = NwkUpdate::from_request(
+                &request,
+                unicast,
+                core.nib.channel_change_pending,
+                core.nib.next_channel_change,
+                core.aib.trust_center_address,
+            );
             if matches!(update, Some(NwkUpdate::ChangeChannel { .. })) {
                 core.nib.channel_change_pending = true;
             }
