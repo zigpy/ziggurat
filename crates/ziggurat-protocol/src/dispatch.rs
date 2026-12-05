@@ -385,6 +385,11 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
             Request::LoadKeyTable(payload) => {
                 self.write_state(bridge::key_table_state(payload)).await
             }
+            #[allow(deprecated)]
+            Request::DeprecatedLoadChildren(payload) => {
+                self.write_state(bridge::deprecated_children_state(payload))
+                    .await
+            }
             Request::LoadChildren(payload) => {
                 self.write_state(bridge::children_state(payload)).await
             }

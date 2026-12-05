@@ -5,6 +5,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU8;
 use core::time::Duration;
 
 use thiserror::Error;
@@ -20,6 +21,9 @@ use crate::zigbee_stack::{
 
 /// How many network events a subscriber can fall behind before it loses the oldest.
 const SUBSCRIPTION_DEPTH: usize = 64;
+
+/// The transmit power in dBm of a radio no network set one for.
+const DEFAULT_TX_POWER: i8 = 8;
 
 #[derive(Error, Debug)]
 pub enum StartError {
@@ -58,6 +62,15 @@ pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
     lifecycle: AsyncMutex<()>,
     /// The running stack, if any.
     stack: Mutex<Option<Arc<ZigbeeStack<P, R>>>>,
+    // The 802.15.4 MAC sequence number (macDSN) belongs to the MAC, so there is one
+    // per radio: every stack, scan and join sending on this radio takes from it, and
+    // a replaced stack continues it instead of restarting at 0. It starts random, as
+    // the MAC standard asks.
+    mac_sequence_number: Arc<AtomicU8>,
+    // The transmit power is a network setting, but the radio uses it with or without a
+    // stack: scans and joins send too. So it is held here, and a stack programs it again
+    // after a radio reset.
+    tx_power: Arc<Mutex<i8>>,
     /// Every stack's network events, for every subscriber.
     bus: Arc<Bus>,
 }
@@ -73,6 +86,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     ) -> Self {
         let bus = Arc::new(Bus::default());
         let nvram = nvram(Notifier(bus.clone()));
+        let mut mac_sequence_number = [0];
+        R::fill_random(&mut mac_sequence_number);
 
         Self {
             radio,
@@ -81,6 +96,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             application,
             lifecycle: AsyncMutex::new(()),
             stack: Mutex::new(None),
+            mac_sequence_number: Arc::new(AtomicU8::new(mac_sequence_number[0])),
+            tx_power: Arc::new(Mutex::new(DEFAULT_TX_POWER)),
             bus,
         }
     }
@@ -138,6 +155,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             Some(stack) => stack.set_tx_power(dbm).await,
             None => {
                 self.radio.set_tx_power(dbm).await?;
+                *self.tx_power.lock() = dbm;
                 self.commit(Persisted::TxPower(dbm)).await;
                 Ok(())
             }
@@ -163,14 +181,30 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
 
         let mut nvram = self.take_nvram();
         let persisted = nvram.load().await;
+        let stored_tx_power = persisted.iter().rev().find_map(|entry| match entry {
+            Persisted::TxPower(dbm) => Some(*dbm),
+            _ => None,
+        });
+        if let Some(dbm) = stored_tx_power {
+            *self.tx_power.lock() = dbm;
+        }
+
         let Some(stack) = ZigbeeStack::restored(
             self.radio.clone(),
             persisted,
             (self.application)(),
             Tunables::default(),
             self.spawner.clone(),
+            self.mac_sequence_number.clone(),
+            self.tx_power.clone(),
         ) else {
             *self.nvram.lock() = Some(nvram);
+            // With no stack to program it, the power is programmed here
+            let tx_power = *self.tx_power.lock();
+            self.radio
+                .set_tx_power(tx_power)
+                .await
+                .map_err(StackError::from)?;
             return Err(StartError::NoNetwork);
         };
 
@@ -243,7 +277,10 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         }
         *self.nvram.lock() = Some(nvram);
 
-        stopped
+        // The power was erased with the network
+        *self.tx_power.lock() = DEFAULT_TX_POWER;
+        stopped?;
+        self.radio.set_tx_power(DEFAULT_TX_POWER).await
     }
 
     /// Stop any network completely, then clear the radio's frame-pending table.
