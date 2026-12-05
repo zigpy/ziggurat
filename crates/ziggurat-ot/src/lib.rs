@@ -67,7 +67,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 
-use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner};
+use ziggurat_driver::runtime::{install_random_source, EmbassyRuntime, EmbassySpawner, Spawn};
 use ziggurat_driver::virtual_nvram::VirtualNvram;
 use ziggurat_driver::ziggurat::{StartError, Ziggurat};
 use ziggurat_phy::TxResult;
@@ -316,13 +316,16 @@ async fn ziggurat_main(spawner: embassy_executor::SendSpawner) {
     let phy = Arc::new(OtLinkPhy::new(&LINK_OPS));
 
     // The client answers ZCL for the coordinator: the stack serves no endpoints
-    let ziggurat = Ziggurat::<_, EmbassyRuntime, _>::new(
+    let spawner = EmbassySpawner::new(spawner);
+    let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime, _>::new(
         phy,
-        EmbassySpawner::new(spawner),
+        spawner,
         Application::default,
         // The client keeps the network's state and writes it in before each start
         VirtualNvram::new,
-    );
+    ));
+    let run = ziggurat.clone();
+    spawner.spawn(Box::pin(async move { run.run().await }));
     // The NVRAM starts empty: no network starts until a client writes one in
     match ziggurat.start().await {
         Ok(_) | Err(StartError::NoNetwork) => {}
