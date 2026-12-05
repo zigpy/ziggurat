@@ -16,7 +16,7 @@ use futures::future::{join, join3, select, Either};
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
 use ziggurat_driver::zigbee_stack::{SendHandle, ZigbeeStack};
-use ziggurat_driver::ziggurat::{StackState, StartError, Subscription, Ziggurat};
+use ziggurat_driver::ziggurat::{CaptureError, StackState, StartError, Subscription, Ziggurat};
 use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
 
 use crate::bridge;
@@ -700,7 +700,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
                 *capture_change = Some(CaptureChange::Start(request_id, frames));
                 Ok(Response::Empty)
             }
-            Err(e) => {
+            Err(CaptureError::NetworkRunning) => Err(Status::AlreadyStarted.into()),
+            Err(CaptureError::Radio(e)) => {
                 tracing::warn!("Capture reconfigure failed: {e}");
                 Err(Status::RadioError.into())
             }
@@ -713,7 +714,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Session<'_, P, R> {
     ) -> Result<Response, Error> {
         match self.ziggurat().set_capture_channel(request.channel).await {
             Ok(()) => Ok(Response::Empty),
-            Err(e) => {
+            Err(CaptureError::NetworkRunning) => Err(Status::AlreadyStarted.into()),
+            Err(CaptureError::Radio(e)) => {
                 tracing::warn!("Capture reconfigure failed: {e}");
                 Err(Status::RadioError.into())
             }

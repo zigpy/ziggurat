@@ -8,11 +8,10 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use ziggurat_driver::runtime::Runtime;
-use ziggurat_driver::zigbee_stack::aps_security::TclkFlavor;
 use ziggurat_driver::zigbee_stack::{
     ApsAck, DeliveryError, DeviceLeaveReason, EnqueueError, GpdId, GpdfTarget, HostRoute,
-    NetworkBeacon, NetworkConfig, NwkDeviceType, RouteDirective, SendHandle, TclkSeed, TxPriority,
-    ZigbeeNotification, ZigbeeStack,
+    NetworkBeacon, NetworkConfig, NwkDeviceType, RouteDirective, SendHandle, TclkFlavor, TclkSeed,
+    TrustCenter, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_phy::RadioPhy;
@@ -45,6 +44,11 @@ pub fn network_config(payload: &ConfigurePayload) -> NetworkConfig {
         extended_pan_id: state.extended_pan_id,
         network_address: state.nwk_address,
         ieee_address: state.ieee_address,
+        trust_center_address: match payload.role {
+            // `Configure` carries no trust center address for a router
+            NodeRole::Router => Eui64([0; 8]),
+            NodeRole::Coordinator => state.ieee_address,
+        },
         network_key: state.network_key.clone(),
         network_key_seq_number: state.network_key_seq,
         network_key_tx_counter: state.network_key_tx_counter,
@@ -72,9 +76,12 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
     let nwk_security = &core.nib.nwk_security;
     let aps_security = &core.aib.aps_security;
 
-    let (has_tclk_seed, tclk_seed, tclk_flavor) = stack.config.tclk_seed.as_ref().map_or(
-        (false, Key([0; 16]), TclkFlavorId::ZStack),
-        |tclk| {
+    // Only the trust center holds a TCLK seed
+    let (has_tclk_seed, tclk_seed, tclk_flavor) = core
+        .trust_center
+        .as_ref()
+        .and_then(TrustCenter::tclk_seed)
+        .map_or((false, Key([0; 16]), TclkFlavorId::ZStack), |tclk| {
             (
                 true,
                 tclk.seed.clone(),
@@ -83,21 +90,20 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
                     TclkFlavor::Ezsp => TclkFlavorId::Ezsp,
                 },
             )
-        },
-    );
+        });
 
     NetworkInfoPayload {
         state: NetworkState {
             channel: core.mac.channel,
             nwk_update_id: core.nib.update_id,
             pan_id: core.mac.pan_id,
-            extended_pan_id: stack_state.extended_pan_id,
-            nwk_address: stack_state.network_address,
+            extended_pan_id: core.nib.extended_pan_id,
+            nwk_address: core.nib.network_address,
             ieee_address: stack_state.ieee_address,
             network_key: nwk_security.network_key(),
             network_key_seq: nwk_security.key_seq_number(),
             network_key_tx_counter: nwk_security.outgoing_frame_counter(),
-            tc_link_key: stack.config.tc_link_key.clone(),
+            tc_link_key: aps_security.global_link_key().clone(),
             has_tclk_seed,
             tclk_seed,
             tclk_flavor,
@@ -147,7 +153,7 @@ pub fn address_entries<P: RadioPhy, R: Runtime>(stack: &ZigbeeStack<P, R>) -> Ve
     let core = stack.state.core.lock();
     core.nib
         .address_map
-        .entries()
+        .entries(core.nib.network_address)
         .map(|(ieee, nwk)| AddressEntry { ieee, nwk })
         .collect()
 }
@@ -208,7 +214,10 @@ pub fn apply_children<P: RadioPhy, R: Runtime>(
             now,
             stack.activity_params(),
         );
-        core.nib.address_map.update_mapping(entry.ieee, entry.nwk);
+        let network_address = core.nib.network_address;
+        core.nib
+            .address_map
+            .update_mapping(network_address, entry.ieee, entry.nwk);
     }
 }
 
@@ -218,7 +227,10 @@ pub fn apply_address_cache<P: RadioPhy, R: Runtime>(
 ) {
     let mut core = stack.state.core.lock();
     for entry in payload.entries {
-        core.nib.address_map.update_mapping(entry.ieee, entry.nwk);
+        let network_address = core.nib.network_address;
+        core.nib
+            .address_map
+            .update_mapping(network_address, entry.ieee, entry.nwk);
     }
 }
 

@@ -234,7 +234,9 @@ impl<F: SendFrame, E: From<SendFailure>> Unicasts<F, E> {
             Err(TransmitError::Rejected(err)) => self.settle(id, Err(err), None, outbox),
             Err(TransmitError::Failed(err)) => match record.poll_address {
                 // 802.15.4 spec 6.7.3: a transaction is only extracted once acknowledged,
-                // so a failed transmit awaits the device's next poll, keeping its deadline
+                // so a failed transmit awaits the device's next poll, keeping its deadline.
+                // 802.15.4 spec 6.7.4.4 asks to resend it with the same MAC sequence number.
+                // Nothing relies on this behavior so we omit it.
                 Some(_) if now < record.deadline => record.stage = Stage::AwaitingPoll,
                 Some(_) => self.settle(id, Err(err), None, outbox),
                 None if record.attempts_remaining == 0 => {

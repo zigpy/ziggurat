@@ -3,9 +3,11 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_ieee_802154::{TooLong, write_frame};
 use ziggurat_zigbee::aps::asdu::AsduWriter;
 use ziggurat_zigbee::aps::frame::{
-    ApsAckFrame, ApsAckFrameControl, ApsDataFrame, ApsDataHeader, ApsDeliveryMode, ApsFrameControl,
-    ApsFrameType, Asdu, EncryptedApsAckFrame, EncryptedApsDataFrame,
+    ApsAckFrame, ApsAckFrameControl, ApsCommandFrame, ApsCommandFrameCommand, ApsDataFrame,
+    ApsDataHeader, ApsDeliveryMode, ApsFrameControl, ApsFrameType, Asdu, EncryptedApsAckFrame,
+    EncryptedApsCommandFrame, EncryptedApsDataFrame,
 };
+use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::nwk::frame::{
     BROADCAST_RX_ON_WHEN_IDLE, Nsdu, NwkFrame, NwkPayload, NwkRouteDiscovery,
 };
@@ -18,7 +20,8 @@ use ziggurat_zigbee::flat_map::Entry;
 use super::TrafficClass;
 use super::{
     ApsAck, ApsAckData, ApsCounter, Broadcast, Confirm, EnqueueError, NwkSecurityMode,
-    RouteDirective, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeStack,
+    RouteDirective, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore,
+    ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -53,13 +56,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) -> Option<(ApsDataFrame, Eui64)> {
         let source = self.aps_frame_source(nwk_frame, frame.aux_header.extended_source)?;
 
-        let mut core = self.core();
+        let mut guard = self.core();
+        let core = &mut *guard;
         let network_key = core.nib.nwk_security.network_key();
+        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), source);
 
-        core.aib
+        let data = core
+            .aib
             .aps_security
-            .decrypt_data(source, frame, &network_key)
-            .map(|data| (data, source))
+            .decrypt_data(source, frame, &network_key, unkeyed);
+        drop(guard);
+
+        data.map(|data| (data, source))
     }
 
     /// Decrypt an inbound APS-secured acknowledgement.
@@ -70,12 +78,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) -> Option<ApsAckFrame> {
         let source = self.aps_frame_source(nwk_frame, frame.aux_header.extended_source)?;
 
-        let mut core = self.core();
+        let mut guard = self.core();
+        let core = &mut *guard;
         let network_key = core.nib.nwk_security.network_key();
+        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), source);
 
-        core.aib
+        let ack = core
+            .aib
             .aps_security
-            .decrypt_ack(source, frame, &network_key)
+            .decrypt_ack(source, frame, &network_key, unkeyed);
+        drop(guard);
+
+        ack
     }
 
     /// Resolve an inbound APS ACK against the send waiting for it.
@@ -144,11 +158,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 return;
             };
 
-            let encrypted = self
-                .core()
+            let mut guard = self.core();
+            let core = &mut *guard;
+            let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), source_eui64);
+            let encrypted = core
                 .aib
                 .aps_security
-                .encrypt_ack(source_eui64, &ack_frame);
+                .encrypt_ack(source_eui64, &ack_frame, unkeyed);
+            drop(guard);
 
             let Some(encrypted) = encrypted else {
                 tracing::warn!("No usable link key to secure an APS ACK for {source_eui64:?}");
@@ -162,8 +179,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         };
 
         // Send our ACK back to the sender
+        let network_address = self.core().nib.network_address;
         let aps_ack_frame = self
-            .nwk_data_frame(nwk_frame.nwk_header.source, payload)
+            .nwk_data_frame(network_address, nwk_frame.nwk_header.source, payload)
             .with_discover_route(NwkRouteDiscovery::Enable);
 
         let send = Unicast {
@@ -271,8 +289,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             counter: aps_seq,
         };
 
+        let network_address = self.core().nib.network_address;
         let mut nwk_frame = self
-            .nwk_data_frame(destination, Nsdu::new())
+            .nwk_data_frame(network_address, destination, Nsdu::new())
             .with_discover_route(NwkRouteDiscovery::Enable)
             .with_requested_radius(radius);
 
@@ -298,11 +317,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         tracing::trace!("Prepared unicast APS frame: {aps_frame:?}");
 
         let aps_payload = if let Some(destination_eui64) = aps_security {
-            let encrypted = self
-                .core()
-                .aib
-                .aps_security
-                .encrypt_data(destination_eui64, &aps_frame);
+            let mut guard = self.core();
+            let core = &mut *guard;
+            let unkeyed =
+                ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), destination_eui64);
+            let encrypted =
+                core.aib
+                    .aps_security
+                    .encrypt_data(destination_eui64, &aps_frame, unkeyed);
+            drop(guard);
             match encrypted {
                 Some(encrypted) => {
                     self.persist_aps_frame_counter();
@@ -390,8 +413,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let aps_payload = write_frame(|writer| aps_frame.serialize(writer))
             .map_err(|TooLong| EnqueueError::PayloadTooLong)?;
+        let network_address = self.core().nib.network_address;
         let nwk_frame = self
-            .nwk_data_frame(destination, aps_payload)
+            .nwk_data_frame(network_address, destination, aps_payload)
             .with_discover_route(NwkRouteDiscovery::Enable)
             .with_requested_radius(radius);
 
@@ -445,8 +469,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let aps_payload = write_frame(|writer| aps_frame.serialize(writer))
             .map_err(|TooLong| EnqueueError::PayloadTooLong)?;
+        let network_address = self.core().nib.network_address;
         let nwk_frame = self
-            .nwk_data_frame(BROADCAST_RX_ON_WHEN_IDLE, aps_payload)
+            .nwk_data_frame(network_address, BROADCAST_RX_ON_WHEN_IDLE, aps_payload)
             .with_discover_route(NwkRouteDiscovery::Enable)
             .with_requested_radius(radius);
 
@@ -458,5 +483,111 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 class: TrafficClass::Host,
             },
         })
+    }
+
+    pub fn handle_encrypted_aps_command_frame(
+        &self,
+        nwk_frame: &NwkFrame,
+        encrypted_command_frame: &EncryptedApsCommandFrame,
+    ) {
+        let Some(extended_source) = encrypted_command_frame.aux_header.extended_source else {
+            tracing::warn!("APS command frames without an extended nonce are not supported");
+            return;
+        };
+
+        let mut guard = self.core();
+        let core = &mut *guard;
+        let network_key = core.nib.nwk_security.network_key();
+        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), extended_source);
+
+        let decrypted = core.aib.aps_security.decrypt_command(
+            extended_source,
+            encrypted_command_frame,
+            &network_key,
+            unkeyed,
+        );
+        drop(guard);
+
+        match decrypted {
+            Some((command_frame, applied_key)) => {
+                tracing::debug!("Decrypted APS command frame: {command_frame:?}");
+                self.handle_aps_command_frame(
+                    nwk_frame,
+                    &command_frame,
+                    Some(extended_source),
+                    Some(applied_key),
+                );
+            }
+            None => {
+                tracing::warn!(
+                    "Failed to decrypt APS command frame from {:?} (EUI {:?})",
+                    nwk_frame.nwk_header.source,
+                    extended_source
+                );
+                self.push_notification(ZigbeeNotification::ApsDecryptionFailure {
+                    source: nwk_frame.nwk_header.source,
+                    source_ieee: extended_source,
+                    frame_counter: encrypted_command_frame.aux_header.frame_counter,
+                    key_id: encrypted_command_frame.aux_header.security_control.key_id,
+                });
+            }
+        }
+    }
+
+    pub fn handle_aps_command_frame(
+        &self,
+        nwk_frame: &NwkFrame,
+        command_frame: &ApsCommandFrame,
+        aps_source_ieee: Option<Eui64>,
+        // Which key decrypted this command, when it was APS-secured.
+        applied_key: Option<AppliedKey>,
+    ) {
+        let source = nwk_frame.nwk_header.source;
+        let is_trust_center = self.is_trust_center(&self.core());
+
+        match &command_frame.command {
+            ApsCommandFrameCommand::TransportKey(cmd) => {
+                tracing::warn!("Ignoring transport key from {source:?}: {cmd:?}");
+            }
+            ApsCommandFrameCommand::UpdateDevice(cmd) => {
+                if is_trust_center {
+                    self.handle_update_device(nwk_frame, cmd, aps_source_ieee.is_some());
+                } else {
+                    tracing::debug!("Ignoring update-device from {source:?}: not the trust center");
+                }
+            }
+            ApsCommandFrameCommand::RemoveDevice(cmd) => {
+                tracing::warn!("Remove device from {source:?} is not yet handled: {cmd:?}");
+            }
+            ApsCommandFrameCommand::RequestKey(cmd) => {
+                if is_trust_center {
+                    self.handle_request_key(
+                        nwk_frame,
+                        command_frame,
+                        cmd,
+                        aps_source_ieee,
+                        applied_key,
+                    );
+                } else {
+                    tracing::debug!("Ignoring request-key from {source:?}: not the trust center");
+                }
+            }
+            ApsCommandFrameCommand::SwitchKey(cmd) => {
+                tracing::warn!("Ignoring switch key from {source:?}: {cmd:?}");
+            }
+            ApsCommandFrameCommand::Tunnel(cmd) => {
+                tracing::warn!("Tunnel command from {source:?} is not yet handled: {cmd:?}");
+            }
+            ApsCommandFrameCommand::VerifyKey(cmd) => {
+                if is_trust_center {
+                    self.handle_verify_key(nwk_frame, cmd);
+                } else {
+                    tracing::debug!("Ignoring verify-key from {source:?}: not the trust center");
+                }
+            }
+            ApsCommandFrameCommand::ConfirmKey(cmd) => {
+                tracing::warn!("Ignoring confirm key from {source:?}: {cmd:?}");
+            }
+        }
     }
 }

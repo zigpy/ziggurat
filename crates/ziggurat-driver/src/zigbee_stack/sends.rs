@@ -199,7 +199,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// The stack settings next-hop resolution reads.
     pub(super) fn next_hop_policy(&self, nib: &Nib) -> next_hop::Policy {
         next_hop::Policy {
-            network_address: self.state.network_address,
+            network_address: nib.network_address,
             is_concentrator: nib.is_concentrator,
             force_route_discovery: self.state.hack_force_route_discovery,
             max_source_route: self.tunables.max_source_route(),
@@ -235,11 +235,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let mut policy = self.next_hop_policy(nib);
         policy.force_route_discovery &=
             nib.routing
-                .own_discovery_underway(self.state.network_address, destination, now);
+                .own_discovery_underway(nib.network_address, destination, now);
 
         // The frames we hold that we did not originate are relayed for our end device
         // children
-        let mode = if nwk_frame.nwk_header.source == self.state.network_address {
+        let mode = if nwk_frame.nwk_header.source == nib.network_address {
             SendMode::Route(RouteDirective::StackDecides)
         } else {
             SendMode::Relay
@@ -261,7 +261,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }),
             // A relayed frame is discarded once its source is no longer our child. It
             // stays held until its deadline, as it did before
-            NextHop::NeedDiscovery | NextHop::Discard => None,
+            NextHop::NeedDiscovery | NextHop::Discard | NextHop::ReportToSource => None,
         }
     }
 
@@ -388,7 +388,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         });
 
         let discoveries = core.nib.routing.tick_discoveries(
-            self.state.network_address,
+            core.nib.network_address,
             now,
             self.tunables.route_discovery_time(),
             self.activity_params(),
@@ -407,7 +407,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             core.sends.next_wake(),
             core.nib
                 .routing
-                .next_discovery_lapse(self.state.network_address, now),
+                .next_discovery_lapse(core.nib.network_address, now),
         ]
         .into_iter()
         .flatten()

@@ -37,7 +37,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let mut core = self.core();
 
         // `nwk` belongs to another device, whose state must stay
-        if core.nib.address_map.update_mapping(eui64, nwk) {
+        let network_address = core.nib.network_address;
+        if core
+            .nib
+            .address_map
+            .update_mapping(network_address, eui64, nwk)
+        {
             drop(core);
             self.handle_address_conflict(nwk, AddrConflictSource::Local);
             return;
@@ -54,8 +59,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     pub(super) fn forget_nwk_state_in(&self, mut core: CoreGuard<'_>, nwk: Nwk) {
+        let network_address = core.nib.network_address;
         core.nib.routing.forget(
-            self.state.network_address,
+            network_address,
             nwk,
             self.core_now(),
             self.activity_params(),
@@ -167,6 +173,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         lqi: u8,
         rssi: i8,
     ) -> bool {
+        let network_address = self.core().nib.network_address;
+
         // Update the frame counter for the relaying device
         if let Some(aux_header) = &nwk_frame.aux_header
             && let Some(relaying_eui64) = aux_header.extended_source
@@ -196,11 +204,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // its session state.
         if let Some(src_eui64) = nwk_frame.nwk_header.source_ieee {
             let source = nwk_frame.nwk_header.source;
-            let conflict = self
-                .core()
-                .nib
-                .address_map
-                .update_mapping(src_eui64, source);
+            let conflict =
+                self.core()
+                    .nib
+                    .address_map
+                    .update_mapping(network_address, src_eui64, source);
 
             if conflict {
                 self.handle_address_conflict(source, AddrConflictSource::Local);
@@ -209,11 +217,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         // Spec 3.6.1.10.2: a frame addressed to our network address but a different
         // IEEE address means another device is using our address
-        if nwk_frame.nwk_header.destination == self.state.network_address
+        if nwk_frame.nwk_header.destination == network_address
             && let Some(destination_ieee) = nwk_frame.nwk_header.destination_ieee
             && destination_ieee != self.state.ieee_address
         {
-            self.handle_address_conflict(self.state.network_address, AddrConflictSource::Local);
+            self.handle_address_conflict(network_address, AddrConflictSource::Local);
         }
 
         // Handle LQA calculation
@@ -241,14 +249,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             // means another device is using our address. Our own broadcasts never
             // reach this point: the send path pre-fills the transaction table. The
             // frame is discarded instead of relayed (3.6.1.10).
-            if nwk_frame.nwk_header.source == self.state.network_address {
+            if nwk_frame.nwk_header.source == network_address {
                 if CoreInstant::from_micros(0) + self.tunables.broadcast_delivery_time()
                     < self.core_now()
                 {
-                    self.handle_address_conflict(
-                        self.state.network_address,
-                        AddrConflictSource::Local,
-                    );
+                    self.handle_address_conflict(network_address, AddrConflictSource::Local);
                 }
                 return false;
             }
@@ -325,6 +330,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// our EUI64 as the extended source. Deviations chain `with_*` overrides.
     pub(super) const fn nwk_command_frame(
         &self,
+        source: Nwk,
         destination: Nwk,
         command: NwkCommand,
     ) -> NwkFrame {
@@ -343,7 +349,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     reserved1: 0,
                 },
                 destination,
-                source: self.state.network_address,
+                source,
                 radius: 2 * MAX_DEPTH,
                 sequence_number: 0, // Rewritten on send
                 destination_ieee: None,
@@ -358,7 +364,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// A NWK data frame originated by us; same defaults as [`Self::nwk_command_frame`]
     /// except data frames carry no extended source.
-    pub(super) const fn nwk_data_frame(&self, destination: Nwk, payload: Nsdu) -> NwkFrame {
+    pub(super) const fn nwk_data_frame(
+        &self,
+        source: Nwk,
+        destination: Nwk,
+        payload: Nsdu,
+    ) -> NwkFrame {
         NwkFrame {
             nwk_header: NwkHeader {
                 frame_control: NwkFrameControl {
@@ -374,7 +385,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     reserved1: 0,
                 },
                 destination,
-                source: self.state.network_address,
+                source,
                 radius: 2 * MAX_DEPTH,
                 sequence_number: 0, // Rewritten on send
                 destination_ieee: None,
@@ -452,6 +463,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 );
                 return Err(EnqueueError::RouteDiscoverySuppressed);
             }
+            NextHop::ReportToSource => unreachable!("only a relayed frame has another source"),
         };
 
         self.commit_sends(core);
@@ -486,8 +498,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             &self.tunables,
         );
 
+        let network_address = core.nib.network_address;
         let route_request_identifier = core.nib.routing.want_route(
-            self.state.network_address,
+            network_address,
             destination,
             now,
             self.tunables.route_discovery_time(),
@@ -606,9 +619,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         payload: Payload,
         frame_pending: bool,
     ) -> Ieee802154Frame<Payload> {
-        let (ieee802154_sequence_number, pan_id) = {
+        let (ieee802154_sequence_number, pan_id, network_address) = {
             let core = self.core();
-            (core.mac.ieee802154_sequence_number, core.mac.pan_id)
+            (
+                core.mac.ieee802154_sequence_number,
+                core.mac.pan_id,
+                core.nib.network_address,
+            )
         };
         Ieee802154Frame::Data(Ieee802154DataFrame {
             header: Ieee802154FrameHeader {
@@ -629,7 +646,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 dest_pan_id: Some(pan_id),
                 dest_address: Some(Ieee802154Address::Nwk(next_hop_address)),
                 src_pan_id: None,
-                src_address: Some(Ieee802154Address::Nwk(self.state.network_address)),
+                src_address: Some(Ieee802154Address::Nwk(network_address)),
             },
             payload,
             fcs: 0x0000, // It'll be replaced
@@ -698,8 +715,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         // Our own route record was acked, on its first attempt or a retry
+        let network_address = self.core().nib.network_address;
         if result.is_ok()
-            && nwk_frame.nwk_header.source == self.state.network_address
+            && nwk_frame.nwk_header.source == network_address
             && matches!(
                 nwk_frame.payload,
                 NwkPayload::Command(NwkCommand::RouteRecord(_))
@@ -719,7 +737,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// pushes the MTORR scheduler; a frame we were relaying reports the failure back
     /// to its originator (spec 3.6.4.8.1).
     pub(super) fn handle_unicast_send_failure(&self, failed: FailedNwkUnicast, next_hop: Nwk) {
-        if failed.source != self.state.network_address {
+        let network_address = self.core().nib.network_address;
+        if failed.source != network_address {
             self.handle_relay_failure(failed, next_hop);
             return;
         }
@@ -886,9 +905,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     ) -> Result<(), DeliveryError> {
         let key = self.secure_nwk_frame(nwk_frame, security);
 
-        let (ieee802154_sequence_number, pan_id) = {
+        let (ieee802154_sequence_number, pan_id, network_address) = {
             let core = self.core();
-            (core.mac.ieee802154_sequence_number, core.mac.pan_id)
+            (
+                core.mac.ieee802154_sequence_number,
+                core.mac.pan_id,
+                core.nib.network_address,
+            )
         };
 
         let mut ieee802154_frame = Ieee802154Frame::Data(Ieee802154DataFrame {
@@ -912,7 +935,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 // distinction between Zigbee groups and broadcasts is at a higher layer
                 dest_address: Some(Ieee802154Address::Nwk(Nwk(0xFFFF))),
                 src_pan_id: None,
-                src_address: Some(Ieee802154Address::Nwk(self.state.network_address)),
+                src_address: Some(Ieee802154Address::Nwk(network_address)),
             },
             payload: OutgoingNwkFrame {
                 frame: nwk_frame,
@@ -973,6 +996,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .neighbors
             .clear_end_device_initiator_for_relay(&mut nwk_frame.nwk_header);
 
+        let source = nwk_frame.nwk_header.source;
         let destination = nwk_frame.nwk_header.destination;
 
         // Spec 3.6.4.5.5: each relay appends its network address to a transiting route
@@ -981,7 +1005,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         if let NwkPayload::Command(command) = &mut nwk_frame.payload {
             match command {
                 NwkCommand::RouteRecord(route_record) => {
-                    route_record.relays.push(self.state.network_address);
+                    route_record.relays.push(self.core().nib.network_address);
 
                     // Spec 3.6.4.5.5: with no room left in the frame for our address, the
                     // route record is discarded. How long a source route the concentrator
@@ -1051,6 +1075,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 tracing::debug!("Not relaying frame to {destination:?}, no route");
                 return;
             }
+            NextHop::ReportToSource => {
+                drop(core);
+                tracing::debug!(
+                    "Not relaying frame to {destination:?}, no route: telling {source:?}"
+                );
+                self.send_network_status_to_source(
+                    source,
+                    destination,
+                    NwkNetworkStatus::LinkFailure,
+                );
+                return;
+            }
         }
 
         self.commit_sends(core);
@@ -1076,10 +1112,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         }
 
-        let source = failed.source;
-
-        let destination_ieee = self.core().nib.address_map.eui64_for(source);
-
         // Spec 3.6.4.8.1: failures while relaying along a source route are reported
         // as such, so the concentrator can drop the stored route
         let status_code = if failed.source_routed {
@@ -1088,14 +1120,28 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             NwkNetworkStatus::LinkFailure
         };
 
+        self.send_network_status_to_source(failed.source, failed.destination, status_code);
+    }
+
+    /// Tell the source of a frame we could not relay that it did not reach `destination`.
+    fn send_network_status_to_source(
+        &self,
+        source: Nwk,
+        destination: Nwk,
+        status_code: NwkNetworkStatus,
+    ) {
+        let destination_ieee = self.core().nib.address_map.eui64_for(source);
+
         // The originator may be several hops away with no route cached; allow this
         // report to discover one.
+        let network_address = self.core().nib.network_address;
         let network_status_frame = self
             .nwk_command_frame(
+                network_address,
                 source,
                 NwkCommand::NetworkStatus(NwkNetworkStatusCommand {
                     status_code,
-                    network_address: failed.destination,
+                    network_address: destination,
                 }),
             )
             .with_destination_ieee(destination_ieee)
@@ -1143,6 +1189,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let frame = self
             .nwk_command_frame(
+                core.nib.network_address,
                 concentrator,
                 NwkCommand::NetworkStatus(NwkNetworkStatusCommand {
                     status_code: NwkNetworkStatus::ManyToOneRouteFailure,
@@ -1178,7 +1225,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         // Our own broadcasts are relayed back to us by neighbors
-        if nwk_frame.nwk_header.source == self.state.network_address {
+        let network_address = self.core().nib.network_address;
+        if nwk_frame.nwk_header.source == network_address {
             return;
         }
 

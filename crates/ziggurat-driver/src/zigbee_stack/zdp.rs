@@ -92,14 +92,22 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 ) => {}
                 Ok(ZdpClusterId::NwkAddrReq) => {
                     self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                        core.descriptors
-                            .nwk_addr_rsp(request, &core.nib.neighbors, broadcast)
+                        core.descriptors.nwk_addr_rsp(
+                            core.nib.network_address,
+                            request,
+                            &core.nib.neighbors,
+                            broadcast,
+                        )
                     });
                 }
                 Ok(ZdpClusterId::IeeeAddrReq) => {
                     self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                        core.descriptors
-                            .ieee_addr_rsp(request, &core.nib.neighbors, broadcast)
+                        core.descriptors.ieee_addr_rsp(
+                            core.nib.network_address,
+                            request,
+                            &core.nib.neighbors,
+                            broadcast,
+                        )
                     });
                 }
                 Ok(ZdpClusterId::NodeDescReq) => {
@@ -108,6 +116,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                             .or(nwk_frame.nwk_header.source_ieee)
                             .or_else(|| core.nib.address_map.eui64_for(source));
                         core.descriptors.node_desc_rsp(
+                            core.nib.network_address,
+                            core.nib.device_type,
+                            self.is_trust_center(core),
                             request,
                             &core.nib.neighbors,
                             broadcast,
@@ -117,25 +128,45 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 }
                 Ok(ZdpClusterId::PowerDescReq) => {
                     self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                        core.descriptors
-                            .power_desc_rsp(request, &core.nib.neighbors, broadcast)
+                        core.descriptors.power_desc_rsp(
+                            core.nib.network_address,
+                            core.nib.device_type,
+                            request,
+                            &core.nib.neighbors,
+                            broadcast,
+                        )
                     });
                 }
                 Ok(ZdpClusterId::SimpleDescReq) => {
                     self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                        core.descriptors
-                            .simple_desc_rsp(request, &core.nib.neighbors, broadcast)
+                        core.descriptors.simple_desc_rsp(
+                            core.nib.network_address,
+                            core.nib.device_type,
+                            request,
+                            &core.nib.neighbors,
+                            broadcast,
+                        )
                     });
                 }
                 Ok(ZdpClusterId::ActiveEpReq) => {
                     self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                        core.descriptors.active_ep_rsp(request, broadcast)
+                        core.descriptors.active_ep_rsp(
+                            core.nib.network_address,
+                            core.nib.device_type,
+                            request,
+                            broadcast,
+                        )
                     });
                 }
                 Ok(ZdpClusterId::MatchDescReq) => {
                     self.answer_zdp_request(aps_frame, source, aps_security, |core, request| {
-                        core.descriptors
-                            .match_desc_rsp(request, &core.nib.neighbors, broadcast)
+                        core.descriptors.match_desc_rsp(
+                            core.nib.network_address,
+                            core.nib.device_type,
+                            request,
+                            &core.nib.neighbors,
+                            broadcast,
+                        )
                     });
                 }
                 // Spec 2.4.4.3.4: we keep no binding table, and report it empty
@@ -154,11 +185,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         },
                     );
                 }
-                Ok(ZdpClusterId::MgmtNwkUpdateReq) if self.state.role == NwkDeviceType::Router => {
+                Ok(ZdpClusterId::MgmtNwkUpdateReq) if !self.is_network_manager() => {
                     self.handle_mgmt_nwk_update_req(nwk_frame, aps_frame, aps_security);
                 }
-                // The client manages the coordinator's channel. The stack does not tell the
-                // client when it changes channel, so it leaves these requests to the client
+                // When we are the network manager, the client manages our channel. The
+                // stack does not tell the client when it changes channel, so it leaves
+                // these requests to the client
                 Ok(ZdpClusterId::MgmtNwkUpdateReq) => {}
                 // Everything else is unhandled
                 Err(_) if aps_frame.cluster_id & ZDP_RESPONSE_BIT == 0 => {
@@ -167,6 +199,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 Err(_) => {}
             }
         }
+    }
+
+    /// Whether `nwkManagerAddr` is our own network address.
+    fn is_network_manager(&self) -> bool {
+        let core = self.core();
+        core.nib.manager_address == core.nib.network_address
     }
 
     /// Spec 2.4.3.3.9.2: change channel, store a new manager, or scan for energy, as
@@ -193,8 +231,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // The check and the claim of the pending change happen under one lock
         let update = {
             let mut core = self.core();
-            let update =
-                NwkUpdate::from_request(&request, unicast, core.nib.channel_change_pending);
+            let update = NwkUpdate::from_request(
+                &request,
+                unicast,
+                core.nib.channel_change_pending,
+                core.nib.next_channel_change,
+                core.aib.trust_center_address,
+            );
             if matches!(update, Some(NwkUpdate::ChangeChannel { .. })) {
                 core.nib.channel_change_pending = true;
             }
@@ -352,7 +395,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     #[allow(clippy::significant_drop_tightening)]
     fn handle_mgmt_lqi_req(&self, nwk_frame: &NwkFrame, aps_frame: &ApsDataFrame) {
         // Management queries are answered only when addressed to us directly
-        if nwk_frame.nwk_header.destination != self.state.network_address {
+        if nwk_frame.nwk_header.destination != self.core().nib.network_address {
             return;
         }
 
@@ -378,7 +421,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 .iter()
                 .take(MGMT_LQI_DESCRIPTORS_PER_FRAME)
                 .map(|entry| NeighborDescriptor {
-                    extended_pan_id: self.state.extended_pan_id,
+                    extended_pan_id: core.nib.extended_pan_id,
                     extended_address: entry.extended_address,
                     network_address: entry.network_address,
                     device_type: match entry.device_type {
@@ -410,7 +453,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     {
                         0
                     } else {
-                        (self.state.depth + 1).min(MAX_DEPTH)
+                        (core.nib.depth + 1).min(MAX_DEPTH)
                     },
                     lqa: entry.lqas.median().unwrap_or(0),
                 })
@@ -434,7 +477,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Spec 2.4.4.3.3: answer a routing table query.
     #[allow(clippy::significant_drop_tightening)]
     fn handle_mgmt_rtg_req(&self, nwk_frame: &NwkFrame, aps_frame: &ApsDataFrame) {
-        if nwk_frame.nwk_header.destination != self.state.network_address {
+        if nwk_frame.nwk_header.destination != self.core().nib.network_address {
             return;
         }
 
@@ -657,10 +700,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Spec 2.4.3.1.11: broadcast our address pair so other devices learn it.
     pub(super) fn send_device_annce(&self) {
-        let annce = DeviceAnnce {
-            nwk_addr: self.state.network_address,
-            ieee_addr: self.state.ieee_address,
-            capability: self.core().descriptors.mac_capability(),
+        let annce = {
+            let core = self.core();
+            DeviceAnnce {
+                nwk_addr: core.nib.network_address,
+                ieee_addr: self.state.ieee_address,
+                capability: core.descriptors.mac_capability(core.nib.device_type),
+            }
         };
 
         let tsn = self.next_aps_counter();
