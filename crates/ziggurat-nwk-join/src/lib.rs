@@ -1,4 +1,5 @@
-//! Network discovery and joining for a router that is not on a network yet.
+//! The NWK join and rejoin procedures of a router: network discovery, joining a network
+//! (BDB 9.8 steering), and rejoining the network it lost (BDB 10.1).
 //!
 //! Like `ziggurat-zigbee`, this crate is sans-io: the driver passes in received frames,
 //! transmit results and the time, and executes the [`Action`]s that come back.
@@ -9,6 +10,7 @@ extern crate alloc;
 
 pub mod attach;
 pub mod discovery;
+pub mod rejoin;
 pub mod steering;
 
 use core::time::Duration;
@@ -16,6 +18,7 @@ use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 
 pub use discovery::{ChannelMask, Scan, ScanPurpose};
+pub use rejoin::{Rejoin, RejoinConfig, RejoinError, Rejoined};
 pub use steering::{Steering, SteeringConfig, SteeringError};
 
 /// 802.15.4 aBaseSuperframeDuration on the 2.4 GHz PHY: 960 symbols of 16 us.
@@ -59,8 +62,18 @@ pub enum Action {
         pan_id: PanId,
         parent: Nwk,
     },
+    /// Send a NWK rejoin request (spec 3.4.6) from our network address to the parent,
+    /// with the capabilities of a router and an ack request. A secured request is
+    /// secured with the network key.
+    SendRejoinRequest {
+        pan_id: PanId,
+        parent: Nwk,
+        secured: bool,
+    },
     /// Steering is over. No actions follow.
     Done(Result<Joined, SteeringError>),
+    /// The rejoin is over. No actions follow.
+    RejoinDone(Result<Rejoined, RejoinError>),
 }
 
 /// What a successful join learned: everything a router needs to start on the network.

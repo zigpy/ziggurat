@@ -74,6 +74,9 @@ pub(crate) async fn steer<P: RadioPhy, R: Runtime>(
                     data_request(sequence_number, ieee_address, pan_id, parent)
                 }
                 Action::Done(result) => return Ok(result),
+                Action::SendRejoinRequest { .. } | Action::RejoinDone(_) => {
+                    unreachable!("steering does not rejoin")
+                }
             };
             let ack_request = frame.header().frame_control.ack_request;
             let result = radio
