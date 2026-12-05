@@ -40,13 +40,14 @@ mod route;
 mod send_handle;
 mod sends;
 mod tasklets;
+mod trust_center;
 mod zcl;
 mod zdp;
 
 use send_handle::SendWatches;
 pub use send_handle::{SendHandle, SendProgress};
 
-pub use ziggurat_trust_center::{TclkFlavor, TclkSeed, TrustCenter};
+pub use ziggurat_trust_center::{JoinKind, TclkFlavor, TclkSeed, TrustCenter};
 pub use ziggurat_zigbee::aps::security as aps_security;
 pub use ziggurat_zigbee::aps::security::ApsSecurity;
 pub use ziggurat_zigbee::constants::{
@@ -213,17 +214,6 @@ pub enum ApsAck {
 
 /// The APS counter of a frame we originate.
 pub type ApsCounter = u8;
-
-/// Whether a device is attaching fresh or rejoining.
-///
-/// Selects the link key that protects the transported network key: a fresh joiner only
-/// holds the well-known (or install-code) key, while a rejoining device holds the key it
-/// was last issued.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinKind {
-    New,
-    Rejoin,
-}
 
 #[derive(Debug)]
 pub enum NwkCapabilityInformationDeviceType {
@@ -479,12 +469,6 @@ pub struct ZigbeeCore {
     /// renewals extend the window. `None` or past means direct joins are denied.
     pub permitting_joins_until: Option<CoreInstant>,
 
-    /// Deadline until which the trust center authorizes new devices joining through a
-    /// router. Opened on every permit, independent of the beacon window, so a steered
-    /// join completes while the coordinator's own beacon stays closed. Rejoins are
-    /// never gated by this.
-    pub trust_center_joins_until: Option<CoreInstant>,
-
     /// While set and in the future, the beacon-spam reactor sends a beacon every 5 ms
     /// (the `hack_beacon_spam_duration` hack). Each beacon request extends it.
     pub beacon_spam_until: Option<CoreInstant>,
@@ -656,7 +640,6 @@ impl State {
                 descriptors,
                 application,
                 permitting_joins_until: None,
-                trust_center_joins_until: None,
                 beacon_spam_until: None,
                 trust_center: (config.trust_center_address == config.ieee_address)
                     .then(|| TrustCenter::new(config.tclk_seed.clone())),

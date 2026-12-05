@@ -124,7 +124,10 @@ fn test_fresh_join_drops_the_pending_key() {
     let mut security = security();
 
     trust_center.issue_device_key(&security, JOINER, FIRST_KEY, AppliedKey::Global);
-    assert_eq!(trust_center.begin_join(&mut security, JOINER), None);
+    assert_eq!(
+        trust_center.reset_link_key_state(&mut security, JOINER),
+        None
+    );
 
     assert_eq!(
         trust_center.issue_device_key(&security, JOINER, SECOND_KEY, AppliedKey::Global),
@@ -254,7 +257,10 @@ fn test_fresh_join_resets_incoming_counter() {
     let mut trust_center = TrustCenter::new(None);
     let mut security = device_with_used_key();
 
-    assert_eq!(trust_center.begin_join(&mut security, device()), None);
+    assert_eq!(
+        trust_center.reset_link_key_state(&mut security, device()),
+        None
+    );
     assert_eq!(security.incoming_frame_counter(device()), None);
 
     trust_center.issue_device_key(&security, device(), NEW_KEY, AppliedKey::Global);
@@ -307,7 +313,7 @@ fn test_fresh_join_keeps_provisional_key_and_resets_incoming_counter() {
     security.restore_incoming_frame_counter(device(), 4097);
 
     assert_eq!(
-        trust_center.begin_join(&mut security, device()),
+        trust_center.reset_link_key_state(&mut security, device()),
         Some(OLD_KEY)
     );
     assert_eq!(security.incoming_frame_counter(device()), None);
@@ -321,7 +327,10 @@ fn test_fresh_join_prunes_seed_device_counter() {
     let mut security = security();
     security.restore_incoming_frame_counter(device(), 4097);
 
-    assert_eq!(trust_center.begin_join(&mut security, device()), None);
+    assert_eq!(
+        trust_center.reset_link_key_state(&mut security, device()),
+        None
+    );
     assert!(security.device_key(device()).is_none());
     assert_eq!(security.incoming_frame_counter(device()), None);
 }

@@ -13,3 +13,4 @@ ziggurat-ieee-802154.workspace = true
 ziggurat-zigbee.workspace = true
 
 subtle = { version = "2", default-features = false }
+tracing = { version = "0.1", default-features = false }

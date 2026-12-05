@@ -11,17 +11,13 @@ use crate::ziggurat_ieee_802154::{
 };
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_zigbee::aps::frame::{
-    APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, ApsCommandFrame, ApsCommandFrameCommand,
-    ApsConfirmKeyCommandFrame, ApsDeliveryMode, ApsFrameControl, ApsFrameType,
-    ApsNetworkKeyDescriptor, ApsRequestKeyCommandFrame, ApsRequestKeyType, ApsStandardKeyType,
-    ApsTransportKeyCommandFrame, ApsTransportKeyDescriptor, ApsTrustCenterLinkKeyDescriptor,
-    ApsTunnelCommandFrame, ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus,
-    ApsVerifyKeyCommandFrame, EncryptedApsCommandFrame,
+    ApsCommandFrame, ApsCommandFrameCommand, ApsDeliveryMode, ApsFrameControl, ApsFrameType,
+    ApsNetworkKeyDescriptor, ApsStandardKeyType, ApsTransportKeyCommandFrame,
+    ApsTransportKeyDescriptor, EncryptedApsCommandFrame,
 };
-use ziggurat_zigbee::aps::security::{AppliedKey, KeyAttributes};
+use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::nwk::frame::{
-    BROADCAST_RX_ON_WHEN_IDLE, Nsdu, NwkFrame, NwkPayload, NwkRouteDiscovery,
-    NwkSecurityHeaderKeyId,
+    BROADCAST_RX_ON_WHEN_IDLE, Nsdu, NwkFrame, NwkPayload, NwkSecurityHeaderKeyId,
 };
 
 use core::time::Duration;
@@ -33,9 +29,9 @@ use ziggurat_zigbee::nwk::commands::{
 };
 
 use super::{
-    AddrConflictSource, Broadcast, Confirm, DeviceLeaveReason, EnqueueError, Frame, JoinKind,
-    NwkDeviceType, NwkSecurityMode, RadioPhy, RouteDirective, SendHandle, SendMode, TxPolicy,
-    TxPriority, Unicast, ZigbeeCore, ZigbeeNotification, ZigbeeStack, neighbors,
+    AddrConflictSource, Broadcast, Confirm, DeviceLeaveReason, Frame, JoinKind, NwkDeviceType,
+    NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore,
+    ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -410,56 +406,42 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
     }
 
-    /// Register an install-code-derived link key for a device expected to join:
-    /// an `apsDeviceKeyPairSet` entry with `PROVISIONAL_KEY` attributes that
-    /// replaces the well-known key for that device's network key delivery.
-    pub fn set_provisional_key(&self, ieee: Eui64, key: Key) {
-        tracing::info!("Registered provisional link key for {ieee:?}");
-
-        let mut guard = self.core();
-        let core = &mut *guard;
-        match &core.trust_center {
-            Some(trust_center) => {
-                trust_center.set_provisional_key(&mut core.aib.aps_security, ieee, key);
-            }
-            // Without a trust center the key is stored as it was before there was one
-            None => {
-                core.aib
-                    .aps_security
-                    .set_device_key(ieee, key, KeyAttributes::Provisional);
-            }
-        }
-        drop(guard);
-    }
-
-    /// Reset a joining device's link key state. The provisional key kept in effect,
-    /// if any, is sent to the client so the device survives a stack restart.
+    /// Reset a joining device's link key state, through the trust center.
     fn begin_join(&self, ieee: Eui64) {
         let mut guard = self.core();
         let core = &mut *guard;
-        let provisional_key = core
+        let action = core
             .trust_center
             .as_mut()
             .expect("only the trust center admits joining devices")
             .begin_join(&mut core.aib.aps_security, ieee);
         drop(guard);
 
-        if let Some(key) = provisional_key {
-            tracing::info!("Device {ieee:?} is joining with its provisional link key");
+        self.run_trust_center_actions(action);
+    }
 
-            self.push_notification(ZigbeeNotification::LinkKeyUpdate { ieee, key });
+    /// The link key the network key goes out under: the trust center's choice. Without
+    /// one, a device's stored key, otherwise the well-known one.
+    #[allow(clippy::option_if_let_else)]
+    fn link_key_for_network_key(&self, eui64: Eui64, join_kind: JoinKind) -> Key {
+        let core = self.core();
+        match &core.trust_center {
+            Some(trust_center) => {
+                trust_center.link_key_for_network_key(&core.aib.aps_security, eui64, join_kind)
+            }
+            None => {
+                let unkeyed = ZigbeeCore::unkeyed_link_key(None, eui64);
+                core.aib.aps_security.link_key(eui64, unkeyed).0
+            }
         }
     }
 
     /// Build the APS Transport Key command that delivers the network key to a device,
-    /// encrypted with the key-transport key derived from the device's link key. A
-    /// factory-new joiner only knows the well-known key (or its provisional
-    /// install-code key), while a rejoining device holds whatever key it was last
-    /// issued - possibly derived from a TCLK seed by the network's previous owner.
-    fn build_encrypted_network_key_transport(
+    /// encrypted with the key-transport key derived from `link_key`.
+    pub(super) fn build_encrypted_network_key_transport(
         &self,
         destination_eui64: Eui64,
-        join_kind: JoinKind,
+        link_key: &Key,
     ) -> Nsdu {
         let (network_key, key_seq_number) = {
             let core = self.core();
@@ -491,31 +473,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }),
         };
 
-        let mut core = self.core();
-
-        let link_key = match (&core.trust_center, join_kind) {
-            (Some(trust_center), JoinKind::New) => {
-                trust_center.join_link_key(&core.aib.aps_security, destination_eui64)
-            }
-            // A rejoining device holds its current link key. Without a trust center, so
-            // does a joiner: its stored key, otherwise the well-known one
-            _ => {
-                let unkeyed =
-                    ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), destination_eui64);
-                core.aib.aps_security.link_key(destination_eui64, unkeyed).0
-            }
-        };
-
-        let encrypted = core
+        let encrypted = self
+            .core()
             .aib
             .aps_security
             .encrypt_command_with_link_key(
-                &link_key,
+                link_key,
                 NwkSecurityHeaderKeyId::KeyTransportKey,
                 &transport_key_command,
             )
             .to_bytes();
-        drop(core);
 
         self.persist_aps_frame_counter();
         encrypted
@@ -530,8 +497,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         destination_eui64: Eui64,
         join_kind: JoinKind,
     ) -> Option<SendHandle> {
+        let link_key = self.link_key_for_network_key(destination_eui64, join_kind);
         let encrypted_command =
-            self.build_encrypted_network_key_transport(destination_eui64, join_kind);
+            self.build_encrypted_network_key_transport(destination_eui64, &link_key);
 
         let network_address = self.core().nib.network_address;
         let nwk_frame = self
@@ -663,451 +631,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 tracing::warn!("Ignoring confirm key from {source:?}: {cmd:?}");
             }
         }
-    }
-
-    /// Send a serialized APS frame to an on-network device, with NWK security.
-    fn send_secured_aps_payload(
-        &self,
-        destination: Nwk,
-        payload: Nsdu,
-    ) -> Result<SendHandle, EnqueueError> {
-        // Routed delivery to a non-neighbor must be allowed to discover a route (NWK data
-        // frames default to suppressing discovery).
-        let network_address = self.core().nib.network_address;
-        let nwk_frame = self
-            .nwk_data_frame(network_address, destination, payload)
-            .with_discover_route(NwkRouteDiscovery::Enable);
-
-        self.send_unicast(Unicast {
-            frame: nwk_frame,
-            security: NwkSecurityMode::NetworkKey,
-            mode: if self.sends_directly_to(destination) {
-                SendMode::Direct
-            } else {
-                SendMode::Route(RouteDirective::StackDecides)
-            },
-            policy: TxPolicy::STACK_CRITICAL,
-            confirm: Confirm::OnHandoff,
-        })
-    }
-
-    /// Zigbee spec 4.7.3.8: a device requests a unique trust center link key to replace
-    /// the well-known key it joined with.
-    fn handle_request_key(
-        &self,
-        nwk_frame: &NwkFrame,
-        command_frame: &ApsCommandFrame,
-        request: &ApsRequestKeyCommandFrame,
-        aps_source_ieee: Option<Eui64>,
-        applied_key: Option<AppliedKey>,
-    ) {
-        if request.key_type != ApsRequestKeyType::TrustCenterLinkKey {
-            tracing::warn!(
-                "Application link keys are not supported, ignoring request: {request:?}"
-            );
-            return;
-        }
-
-        // The spec mandates that request key commands be APS encrypted
-        if !command_frame.frame_control.security {
-            tracing::warn!(
-                "Ignoring unencrypted request key command from {:?}",
-                nwk_frame.nwk_header.source
-            );
-            return;
-        }
-
-        let Some(source_ieee) = aps_source_ieee else {
-            tracing::warn!("Request key command has no extended source, ignoring");
-            return;
-        };
-
-        // Spec 4.7.3.8 step 2: the claimed source (the EUI64 whose link key decrypted
-        // the request, and to which the new key will be delivered) must be the device
-        // that actually sent the frame, resolved via our trusted address map rather than
-        // the spoofable NWK header. Otherwise an attacker who knows the well-known key
-        // could request - and receive - a fresh unique key minted for a victim's EUI64.
-        // An unmappable sender cannot be bound to the claim, so it is rejected.
-        let sender_ieee = self
-            .core()
-            .nib
-            .address_map
-            .eui64_for(nwk_frame.nwk_header.source);
-        if sender_ieee != Some(source_ieee) {
-            tracing::warn!(
-                "Ignoring request key from {:?} ({sender_ieee:?}) claiming source {source_ieee:?}",
-                nwk_frame.nwk_header.source
-            );
-            return;
-        }
-
-        // The reply reuses whichever key decrypted the request (spec 4.7.3.8 step 2): the
-        // key the device actually holds. A secured request always has one.
-        let Some(applied_key) = applied_key else {
-            return;
-        };
-
-        // Spec 4.7.3.8 step 2: the request must be secured with the device's key-pair
-        // entry. The network key is no such entry and any device on the network holds
-        // it, so it must not replace a pending key the device may already have received.
-        if !applied_key.is_link_key() {
-            tracing::warn!("Ignoring request key from {source_ieee:?} not secured with a link key");
-            return;
-        }
-
-        tracing::info!("Sending a new trust center link key to {source_ieee:?}");
-
-        let mut guard = self.core();
-        let core = &mut *guard;
-        let new_key = core
-            .trust_center
-            .as_mut()
-            .expect("Request-Key is handled only on the trust center")
-            .issue_device_key(
-                &core.aib.aps_security,
-                source_ieee,
-                Key(crate::rng::random_array::<R, 16>()),
-                applied_key,
-            );
-        drop(guard);
-
-        // The key is persisted only once the device proves possession via Verify-Key
-        // (see `handle_verify_key`); a device that never completes the exchange must not
-        // leave a stored key behind, and its old key stays usable in the meantime.
-
-        let transport_key_command = ApsCommandFrame {
-            frame_control: ApsFrameControl {
-                frame_type: ApsFrameType::Command,
-                delivery_mode: ApsDeliveryMode::Unicast,
-                reserved1: 0b0,
-                security: true,
-                ack_request: false,
-                extended_header: false,
-            },
-            counter: self.next_aps_counter(),
-            command: ApsCommandFrameCommand::TransportKey(ApsTransportKeyCommandFrame {
-                standard_key_type: ApsStandardKeyType::TrustCenterLinkKey,
-                key_descriptor: ApsTransportKeyDescriptor::TrustCenterLinkKey(
-                    ApsTrustCenterLinkKeyDescriptor {
-                        key: new_key,
-                        destination_address: source_ieee,
-                        source_address: self.state.ieee_address,
-                    },
-                ),
-            }),
-        };
-
-        let mut guard = self.core();
-        let core = &mut *guard;
-        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), source_ieee);
-        let encrypted_command = core.aib.aps_security.encrypt_command_with_applied_key(
-            source_ieee,
-            applied_key,
-            NwkSecurityHeaderKeyId::KeyLoadKey,
-            &transport_key_command,
-            unkeyed,
-        );
-        drop(guard);
-        let Some(encrypted_command) = encrypted_command else {
-            return;
-        };
-
-        self.persist_aps_frame_counter();
-        self.send_secured_aps_payload(nwk_frame.nwk_header.source, encrypted_command.to_bytes())
-            .map_err(|err| tracing::warn!("Failed to send transport key to {source_ieee:?}: {err}"))
-            .ok();
-    }
-
-    /// Zigbee spec 4.4.8.1: a device proves possession of its new link key by sending a
-    /// keyed hash of it, which we acknowledge with a Confirm-Key command.
-    fn handle_verify_key(&self, nwk_frame: &NwkFrame, verify: &ApsVerifyKeyCommandFrame) {
-        if verify.standard_key_type != ApsStandardKeyType::TrustCenterLinkKey {
-            tracing::warn!("Ignoring verify key for unsupported key type: {verify:?}");
-            return;
-        }
-
-        // Verify-Key is sent unencrypted, so its body `source_address` is attacker-
-        // controllable. Cross-check it against the NWK-resolved sender EUI64 when we
-        // know it and drop on mismatch: this rejects spoofed addresses and closes the
-        // entry-existence oracle (the encrypted-vs-unencrypted Confirm-Key reply would
-        // otherwise reveal whether a stored key exists for an arbitrary EUI64). When
-        // the sender's EUI64 is genuinely unknown (early join), fall back to the body
-        // value.
-        let sender_ieee = nwk_frame.nwk_header.source_ieee.or_else(|| {
-            self.core()
-                .nib
-                .address_map
-                .eui64_for(nwk_frame.nwk_header.source)
-        });
-
-        if let Some(sender_ieee) = sender_ieee
-            && sender_ieee != verify.source_address
-        {
-            tracing::warn!(
-                "Ignoring verify key from {sender_ieee:?} claiming mismatched source {:?}",
-                verify.source_address
-            );
-            return;
-        }
-
-        let source_ieee = verify.source_address;
-
-        let mut guard = self.core();
-        let core = &mut *guard;
-        let verified = core
-            .trust_center
-            .as_mut()
-            .expect("Verify-Key is handled only on the trust center")
-            .verify_device_key(
-                &mut core.aib.aps_security,
-                source_ieee,
-                &verify.initiator_verify_key_hash.0,
-            );
-        drop(guard);
-
-        let status = match verified {
-            None => {
-                tracing::warn!("Verify key from {source_ieee:?} without a stored link key");
-                // Spec 4.4.8.1.3: failures for unknown devices are sent unencrypted
-                self.send_confirm_key(
-                    nwk_frame.nwk_header.source,
-                    source_ieee,
-                    APS_STATUS_SECURITY_FAIL,
-                    false,
-                );
-                return;
-            }
-            Some(true) => {
-                tracing::info!("Device {source_ieee:?} verified its trust center link key");
-
-                // Persist only now that the device has proven possession (spec 4.7.3.3):
-                // the pending key has been promoted to the device's active key.
-                let key = {
-                    let core = self.core();
-                    core.trust_center
-                        .as_ref()
-                        .expect("Verify-Key is handled only on the trust center")
-                        .device_link_key(&core.aib.aps_security, source_ieee)
-                };
-                self.push_notification(ZigbeeNotification::LinkKeyUpdate {
-                    ieee: source_ieee,
-                    key,
-                });
-
-                APS_STATUS_SUCCESS
-            }
-            Some(false) => {
-                tracing::warn!("Verify key hash mismatch for {source_ieee:?}");
-                APS_STATUS_SECURITY_FAIL
-            }
-        };
-
-        self.send_confirm_key(nwk_frame.nwk_header.source, source_ieee, status, true);
-    }
-
-    fn send_confirm_key(
-        &self,
-        destination: Nwk,
-        destination_eui64: Eui64,
-        status: u8,
-        encrypted: bool,
-    ) {
-        let confirm_key_command = ApsCommandFrame {
-            frame_control: ApsFrameControl {
-                frame_type: ApsFrameType::Command,
-                delivery_mode: ApsDeliveryMode::Unicast,
-                reserved1: 0b0,
-                security: encrypted,
-                ack_request: false,
-                extended_header: false,
-            },
-            counter: self.next_aps_counter(),
-            command: ApsCommandFrameCommand::ConfirmKey(ApsConfirmKeyCommandFrame {
-                status,
-                standard_key_type: ApsStandardKeyType::TrustCenterLinkKey,
-                destination_address: destination_eui64,
-            }),
-        };
-
-        let payload = if encrypted {
-            // Confirm key commands are APS encrypted with the link key itself, i.e. the
-            // "data key" (spec 4.4.1.3)
-            let mut guard = self.core();
-            let core = &mut *guard;
-            let unkeyed =
-                ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), destination_eui64);
-            let encrypted = core.aib.aps_security.encrypt_command(
-                destination_eui64,
-                NwkSecurityHeaderKeyId::DataKey,
-                &confirm_key_command,
-                unkeyed,
-            );
-            drop(guard);
-
-            self.persist_aps_frame_counter();
-            encrypted.to_bytes()
-        } else {
-            confirm_key_command.to_bytes()
-        };
-
-        self.send_secured_aps_payload(destination, payload)
-            .map_err(|err| {
-                tracing::warn!("Failed to send confirm key to {destination_eui64:?}: {err}")
-            })
-            .ok();
-    }
-
-    /// Zigbee spec 4.6.3.2.2: a router notifies us that a device joined (or rejoined)
-    /// through it. For unsecured joins, the network key is delivered through the router
-    /// via a Tunnel command.
-    fn handle_update_device(
-        &self,
-        nwk_frame: &NwkFrame,
-        update: &ApsUpdateDeviceCommandFrame,
-        aps_encrypted: bool,
-    ) {
-        let router_nwk = nwk_frame.nwk_header.source;
-
-        // Spec Table 4-7: Update-Device must be APS-encrypted when we share a unique link
-        // key with the relaying router. Drop an unencrypted one from such a router unless
-        // policy explicitly allows it.
-        if !aps_encrypted && !self.tunables.allow_unencrypted_router_device_update() {
-            let router_ieee = nwk_frame
-                .nwk_header
-                .source_ieee
-                .or_else(|| self.core().nib.address_map.eui64_for(router_nwk));
-            if let Some(router_ieee) = router_ieee
-                && self.core().has_unique_link_key(router_ieee)
-            {
-                tracing::warn!(
-                    "Dropping unencrypted Update-Device from router {router_nwk:?} \
-                     ({router_ieee:?}) that holds a unique link key"
-                );
-                return;
-            }
-        }
-
-        tracing::info!(
-            "Device {:?} ({:?}) update from router {router_nwk:?}: {:?}",
-            update.device_address,
-            update.device_short_address,
-            update.status
-        );
-
-        // A join or rejoin through a router is authoritative evidence the device is
-        // no longer our child: a stale child entry would keep hijacking its unicasts
-        // into our indirect queue
-        if !matches!(update.status, ApsUpdateDeviceStatus::DeviceLeft) {
-            self.forget_moved_child(update.device_address, router_nwk);
-        }
-
-        match update.status {
-            ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin => {
-                // A new join through a router is only authorized while the trust
-                // center window is open; otherwise we withhold the key and let the
-                // joiner time out (spec 4.6.3.2)
-                if !self.trust_center_permitting_joins() {
-                    tracing::info!(
-                        "Joins not permitted, ignoring unsecured join of {:?} via {router_nwk:?}",
-                        update.device_address
-                    );
-                    return;
-                }
-
-                self.begin_join(update.device_address);
-
-                self.update_nwk_eui64_mapping(update.device_short_address, update.device_address);
-                self.send_tunneled_network_key(router_nwk, update.device_address, JoinKind::New);
-
-                self.push_notification(ZigbeeNotification::DeviceJoined {
-                    nwk: update.device_short_address,
-                    ieee: update.device_address,
-                    parent: router_nwk,
-                    // Learned via the router's Update-Device, which carries no capability
-                    device_type: None,
-                    rx_on_when_idle: true,
-                });
-            }
-            ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin => {
-                // Spec 4.7.3.6: a trust center rejoin requires a unique link key, since
-                // the network key would otherwise be tunneled encrypted with the well-
-                // known key. Reject unless the device has one (or policy allows it).
-                if !self.may_rejoin_unsecured(update.device_address) {
-                    tracing::warn!(
-                        "Rejecting trust center rejoin from {:?} without a unique link key",
-                        update.device_address
-                    );
-                    return;
-                }
-
-                self.update_nwk_eui64_mapping(update.device_short_address, update.device_address);
-                self.send_tunneled_network_key(router_nwk, update.device_address, JoinKind::Rejoin);
-
-                self.push_notification(ZigbeeNotification::DeviceJoined {
-                    nwk: update.device_short_address,
-                    ieee: update.device_address,
-                    parent: router_nwk,
-                    // Learned via the router's Update-Device, which carries no capability
-                    device_type: None,
-                    rx_on_when_idle: true,
-                });
-            }
-            ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin => {
-                self.update_nwk_eui64_mapping(update.device_short_address, update.device_address);
-
-                self.push_notification(ZigbeeNotification::DeviceJoined {
-                    nwk: update.device_short_address,
-                    ieee: update.device_address,
-                    parent: router_nwk,
-                    // Learned via the router's Update-Device, which carries no capability
-                    device_type: None,
-                    rx_on_when_idle: true,
-                });
-            }
-            ApsUpdateDeviceStatus::DeviceLeft => {
-                // Spec 4.4.3.2.3: informative only, no action is taken beyond
-                // notifying the client
-                let router_ieee = nwk_frame
-                    .nwk_header
-                    .source_ieee
-                    .or_else(|| self.core().nib.address_map.eui64_for(router_nwk));
-
-                self.push_notification(ZigbeeNotification::DeviceLeft {
-                    nwk: update.device_short_address,
-                    ieee: Some(update.device_address),
-                    reason: DeviceLeaveReason::RouterReported {
-                        router: router_nwk,
-                        router_ieee,
-                    },
-                });
-            }
-        }
-    }
-
-    /// Zigbee spec 4.6.3.7: wrap an APS-encrypted Transport Key command in a Tunnel
-    /// command so a parent router can forward it to a joiner we cannot reach directly.
-    fn send_tunneled_network_key(&self, router_nwk: Nwk, device_eui64: Eui64, join_kind: JoinKind) {
-        let encrypted_transport_key =
-            self.build_encrypted_network_key_transport(device_eui64, join_kind);
-
-        let tunnel_command = ApsCommandFrame {
-            frame_control: ApsFrameControl {
-                frame_type: ApsFrameType::Command,
-                delivery_mode: ApsDeliveryMode::Unicast,
-                reserved1: 0b0,
-                // Tunnel commands themselves are never APS encrypted (spec 4.4.1.3)
-                security: false,
-                ack_request: false,
-                extended_header: false,
-            },
-            counter: self.next_aps_counter(),
-            command: ApsCommandFrameCommand::Tunnel(ApsTunnelCommandFrame {
-                destination_address: device_eui64,
-                tunneled_frame: encrypted_transport_key,
-            }),
-        };
-
-        self.send_secured_aps_payload(router_nwk, tunnel_command.to_bytes()).map_err(|err| tracing::warn!("Failed to send tunneled network key to {device_eui64:?} via {router_nwk:?}: {err}")).ok();
     }
 
     /// Process the rare NWK frames that arrive without encryption. The only one we
@@ -1450,24 +973,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             "Permitting joins for {duration} seconds (accept_direct_joins: {accept_direct_joins})"
         );
 
-        let mut core = self.core();
-        core.trust_center_joins_until = deadline;
+        let mut guard = self.core();
+        let core = &mut *guard;
+        if let Some(trust_center) = core.trust_center.as_mut() {
+            trust_center.permit_joins(deadline);
+        }
         if accept_direct_joins {
             core.permitting_joins_until = deadline;
         }
+        drop(guard);
     }
 
     /// Whether the coordinator advertises and accepts direct joins right now.
     pub(super) fn permitting_joins(&self) -> bool {
         self.core()
             .permitting_joins_until
-            .is_some_and(|deadline| deadline > self.core_now())
-    }
-
-    /// Whether the trust center authorizes new joins through a router right now.
-    pub(super) fn trust_center_permitting_joins(&self) -> bool {
-        self.core()
-            .trust_center_joins_until
             .is_some_and(|deadline| deadline > self.core_now())
     }
 }

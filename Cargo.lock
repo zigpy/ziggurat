@@ -1889,6 +1889,7 @@ name = "ziggurat-trust-center"
 version = "0.1.0"
 dependencies = [
  "subtle",
+ "tracing",
  "ziggurat-ieee-802154",
  "ziggurat-zigbee",
 ]

@@ -1,18 +1,35 @@
 //! The trust center's key state and policy: unique link key issuance and verification,
-//! keys awaiting verification, provisional install-code keys, and the TCLK seed. The
-//! key pair table it works on stays in [`ApsSecurity`], passed in by the caller.
+//! keys awaiting verification, provisional install-code keys, the TCLK seed, and the
+//! join window. It handles Update-Device, Request-Key and Verify-Key, and returns
+//! [`Action`]s for its caller to carry out. The key pair table it works on stays in
+//! [`ApsSecurity`], passed in by the caller.
 #![no_std]
 
 extern crate alloc;
 
 use subtle::ConstantTimeEq;
 use ziggurat_ieee_802154::types::{Eui64, Key};
+use ziggurat_zigbee::Instant;
 use ziggurat_zigbee::aps::security::{AppliedKey, ApsSecurity, KeyAttributes};
 use ziggurat_zigbee::crypto::{ezsp_tclk, verify_key_hash, zstack_tclk};
 use ziggurat_zigbee::flat_map::FlatMap;
 
+mod handlers;
 #[cfg(test)]
 mod tests;
+
+pub use handlers::Action;
+
+/// Whether a device is attaching fresh or rejoining.
+///
+/// Selects the link key that protects the transported network key: a fresh joiner only
+/// holds the well-known (or install-code) key, while a rejoining device holds the key it
+/// was last issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    New,
+    Rejoin,
+}
 
 /// Which stack's seed-to-key transformation a TCLK seed uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +84,10 @@ pub struct TrustCenter {
     tclk_seed: Option<TclkSeed>,
     /// Keys issued and not yet verified, keyed by device
     pending_keys: FlatMap<Eui64, PendingKey>,
+    /// Deadline until which new devices may join through a router. Opened on every
+    /// permit, independent of the beacon window, so a steered join completes while the
+    /// coordinator's own beacon stays closed. Rejoins are never gated by this.
+    joins_until: Option<Instant>,
 }
 
 impl TrustCenter {
@@ -74,6 +95,7 @@ impl TrustCenter {
         Self {
             tclk_seed,
             pending_keys: FlatMap::new(),
+            joins_until: None,
         }
     }
 
@@ -159,7 +181,11 @@ impl TrustCenter {
     /// old value would reject them all as replays. This also holds when its key stays
     /// the same (a provisional key, or a TCLK seed): a spoofed join while joins are
     /// permitted can then reopen replays under that key, which needs the network key.
-    pub fn begin_join(&mut self, aps_security: &mut ApsSecurity, eui64: Eui64) -> Option<Key> {
+    fn reset_link_key_state(
+        &mut self,
+        aps_security: &mut ApsSecurity,
+        eui64: Eui64,
+    ) -> Option<Key> {
         self.pending_keys.remove(&eui64);
 
         let provisional_key = aps_security
