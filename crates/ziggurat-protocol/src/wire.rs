@@ -151,6 +151,10 @@ pub enum NotificationCommand {
     NetworkManagerChanged = 0x37,
     ChannelMaskChanged = 0x38,
     ChildTimeout = 0x39,
+    NwkAddressChanged = 0x3A,
+    PanIdChanged = 0x3B,
+    NetworkKeyChanged = 0x3C,
+    DepthChanged = 0x3D,
 }
 
 impl From<NotificationCommand> for u8 {
@@ -777,13 +781,17 @@ pub struct RolePayload {
     pub role: NodeRole,
 }
 
-/// A router's tree depth, at most 15. The coordinator's is always 0.
+/// A router's tree depth, at most 15. The coordinator's is always 0. In a request it
+/// is stored for the next start; in a notification it is sent before the stack changes
+/// it.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct DepthPayload {
     pub depth: u8,
 }
 
+/// In a request it is stored for the next start; in a notification it is sent before
+/// the stack changes it.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct PanIdPayload {
@@ -796,7 +804,8 @@ pub struct ExtendedPanIdPayload {
     pub extended_pan_id: Eui64,
 }
 
-/// The node's own NWK address.
+/// The node's own NWK address. In a request it is stored for the next start; in a
+/// notification it is sent before the stack changes it.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct NwkAddressPayload {
@@ -810,6 +819,8 @@ pub struct IeeeAddressPayload {
     pub ieee_address: Eui64,
 }
 
+/// In a request it is stored for the next start; in a notification it is sent before
+/// the stack changes it.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct NetworkKeyPayload {
@@ -1378,6 +1389,10 @@ pub enum Notification {
     NetworkManagerChanged(NetworkManagerPayload),
     ChannelMaskChanged(ChannelMaskPayload),
     ChildTimeout(ChildTimeoutPayload),
+    NwkAddressChanged(NwkAddressPayload),
+    PanIdChanged(PanIdPayload),
+    NetworkKeyChanged(NetworkKeyPayload),
+    DepthChanged(DepthPayload),
 }
 
 impl Notification {
@@ -1404,6 +1419,10 @@ impl Notification {
             Self::NetworkManagerChanged(_) => (NotificationCommand::NetworkManagerChanged, 0),
             Self::ChannelMaskChanged(_) => (NotificationCommand::ChannelMaskChanged, 0),
             Self::ChildTimeout(_) => (NotificationCommand::ChildTimeout, 0),
+            Self::NwkAddressChanged(_) => (NotificationCommand::NwkAddressChanged, 0),
+            Self::PanIdChanged(_) => (NotificationCommand::PanIdChanged, 0),
+            Self::NetworkKeyChanged(_) => (NotificationCommand::NetworkKeyChanged, 0),
+            Self::DepthChanged(_) => (NotificationCommand::DepthChanged, 0),
         };
         let mut bytes = envelope(FrameType::Notification, command.into(), request_id);
         let fits = match self {
@@ -1426,6 +1445,10 @@ impl Notification {
             Self::NetworkManagerChanged(payload) => append(&mut bytes, payload),
             Self::ChannelMaskChanged(payload) => append(&mut bytes, payload),
             Self::ChildTimeout(payload) => append(&mut bytes, payload),
+            Self::NwkAddressChanged(payload) => append(&mut bytes, payload),
+            Self::PanIdChanged(payload) => append(&mut bytes, payload),
+            Self::NetworkKeyChanged(payload) => append(&mut bytes, payload),
+            Self::DepthChanged(payload) => append(&mut bytes, payload),
         };
         fits.then_some(bytes)
     }
