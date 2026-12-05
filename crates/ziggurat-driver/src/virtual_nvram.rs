@@ -118,15 +118,21 @@ fn commit_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
         Persisted::ChannelMask(channel_mask) => Some(ZigbeeNotification::ChannelMaskChanged {
             channel_mask: *channel_mask,
         }),
-        // The client cannot restore these: the identity does not change at run time.
-        // The client sets the transmit power and the concentrator itself.
+        // A rejoin changes these
+        Persisted::NwkAddress(nwk_address) => Some(ZigbeeNotification::NwkAddressChanged {
+            nwk_address: *nwk_address,
+        }),
+        Persisted::PanId(pan_id) => Some(ZigbeeNotification::PanIdChanged { pan_id: *pan_id }),
+        Persisted::NetworkKey { key, seq } => Some(ZigbeeNotification::NetworkKeyChanged {
+            key: key.clone(),
+            seq: *seq,
+        }),
+        Persisted::Depth(depth) => Some(ZigbeeNotification::DepthChanged { depth: *depth }),
+        // The client cannot restore these: they do not change at run time. The client
+        // sets the transmit power and the concentrator itself.
         Persisted::DeviceType(_)
-        | Persisted::Depth(_)
-        | Persisted::PanId(_)
         | Persisted::ExtendedPanId(_)
-        | Persisted::NwkAddress(_)
         | Persisted::IeeeAddress(_)
-        | Persisted::NetworkKey { .. }
         | Persisted::TcLinkKey(_)
         | Persisted::TclkSeed(_)
         | Persisted::TrustCenterAddress(_)

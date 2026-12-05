@@ -735,6 +735,23 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
                 destination: *destination,
             })
         }
+        ZigbeeNotification::NwkAddressChanged { nwk_address } => {
+            Notification::NwkAddressChanged(NwkAddressPayload {
+                nwk_address: *nwk_address,
+            })
+        }
+        ZigbeeNotification::PanIdChanged { pan_id } => {
+            Notification::PanIdChanged(PanIdPayload { pan_id: *pan_id })
+        }
+        ZigbeeNotification::NetworkKeyChanged { key, seq } => {
+            Notification::NetworkKeyChanged(NetworkKeyPayload {
+                key: key.clone(),
+                seq: *seq,
+            })
+        }
+        ZigbeeNotification::DepthChanged { depth } => {
+            Notification::DepthChanged(DepthPayload { depth: *depth })
+        }
         ZigbeeNotification::ChildRemoved { ieee } => {
             Notification::ChildRemoved(ChildRemovedPayload { ieee: *ieee })
         }

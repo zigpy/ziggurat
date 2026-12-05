@@ -764,6 +764,17 @@ pub enum ZigbeeNotification {
     /// The channel mask is about to change; the client persists it before the stack
     /// applies it
     ChannelMaskChanged { channel_mask: u32 },
+    /// Our NWK address is about to change; the client persists it before the stack
+    /// applies it
+    NwkAddressChanged { nwk_address: Nwk },
+    /// The PAN ID is about to change; the client persists it before the stack applies it
+    PanIdChanged { pan_id: PanId },
+    /// The network key is about to change; the client persists it before the stack
+    /// applies it
+    NetworkKeyChanged { key: Key, seq: u8 },
+    /// Our tree depth is about to change; the client persists it before the stack
+    /// applies it
+    DepthChanged { depth: u8 },
     /// An end device child was added or changed; the client persists it to restore the
     /// child as it is
     ChildChanged {
