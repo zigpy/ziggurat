@@ -214,13 +214,14 @@ pub enum Status {
     ResponseTooLarge = 0x40,
 }
 
-/// Role a `configure` sets the coordinator up as.
+/// The node's logical device type.
 #[abstract_bits(bits = 8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromPrimitive)]
 #[repr(u8)]
 pub enum NodeRole {
     Coordinator = 0,
     Router = 1,
+    EndDevice = 2,
 }
 
 /// The trust-center-link-key derivation scheme carried over from a prior stack.
@@ -461,12 +462,25 @@ pub struct LoadSourceRoutesPayload {
     pub entries: Vec<SourceRouteEntry>,
 }
 
+/// The running network: everything a client writes back with the `Set*` requests to
+/// restore it, with `key_count` and `started`.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct NetworkInfoPayload {
     pub state: NetworkState,
     pub key_count: u16,
     pub started: bool,
+    pub reserved: u7,
+    pub device_type: NodeRole,
+    /// A router's tree depth; the coordinator's is 0
+    pub depth: u8,
+    /// `apsTrustCenterAddress`
+    pub trust_center_address: Eui64,
+    /// `nwkManagerAddr`
+    pub network_manager: Nwk,
+    /// `apsChannelMaskList`
+    pub channel_mask: u32,
+    pub concentrator: bool,
     pub reserved: u7,
 }
 
