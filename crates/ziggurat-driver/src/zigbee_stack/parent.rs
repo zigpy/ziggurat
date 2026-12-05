@@ -254,12 +254,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
     }
 
-    /// Process the rare NWK frames that arrive without encryption. The only one we
-    /// accept is a trust center rejoin request from a device that lost the network key.
+    /// Process the rare NWK frames that arrive without encryption: a trust center rejoin
+    /// request from a device that lost the network key, and during our own trust center
+    /// rejoin, the rejoin response and the network key.
     pub(super) fn handle_unsecured_nwk_frame(&self, nwk_frame: &NwkFrame) {
+        let rejoining = self.core().rejoin.is_some();
         match &nwk_frame.payload {
             NwkPayload::Command(NwkCommand::RejoinRequest(cmd)) => {
                 self.handle_rejoin_request(nwk_frame, cmd.clone(), false);
+            }
+            NwkPayload::Command(NwkCommand::RejoinResponse(cmd)) => {
+                self.handle_rejoin_response(nwk_frame, cmd, false);
+            }
+            NwkPayload::Opaque(aps_payload) if rejoining => {
+                self.handle_rejoin_network_key(aps_payload);
             }
             NwkPayload::Command(other) => {
                 tracing::debug!("Ignoring unencrypted NWK command: {:?}", other.command_id());

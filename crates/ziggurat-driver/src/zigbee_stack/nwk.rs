@@ -303,6 +303,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 NwkCommand::RejoinRequest(cmd) => {
                     self.handle_rejoin_request(nwk_frame, cmd.clone(), true);
                 }
+                NwkCommand::RejoinResponse(cmd) => {
+                    self.handle_rejoin_response(nwk_frame, cmd, true)
+                }
                 NwkCommand::Leave(cmd) => self.handle_leave(nwk_frame, cmd.clone()),
                 NwkCommand::NetworkStatus(cmd) => {
                     self.handle_network_status(nwk_frame, cmd.clone())
@@ -527,7 +530,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
     /// Give the frame the auxiliary header for this attempt and return the key to
     /// encrypt it with, or `None` for a frame sent unsecured.
-    async fn secure_nwk_frame(
+    pub(super) async fn secure_nwk_frame(
         &self,
         nwk_frame: &mut NwkFrame,
         security: NwkSecurityMode,
