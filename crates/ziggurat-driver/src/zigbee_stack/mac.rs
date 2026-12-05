@@ -269,9 +269,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return None;
         }
 
+        // While our rejoin runs, the radio has the PAN ID and short address it gave it
+        #[allow(clippy::option_if_let_else)]
         let (pan_id, network_address) = {
             let core = self.core();
-            (core.nib.pan_id, core.nib.network_address)
+            match &core.rejoin {
+                Some(rejoin) => (rejoin.pan_id, rejoin.short_address),
+                None => (core.nib.pan_id, core.nib.network_address),
+            }
         };
 
         // A GPDF carries a stub NWK header instead (GP A.1.4.1), for the client to process
@@ -332,7 +337,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             && nwk_frame.nwk_header.destination.as_u16()
                 < BROADCAST_ALL_ROUTERS_AND_COORDINATOR.as_u16();
 
-        // The only unencrypted NWK frames we accept are trust center rejoin requests
+        // The only unencrypted NWK frames we accept are trust center rejoin requests, and
+        // during our own rejoin, a rejoin response and the network key
         if !nwk_frame.nwk_header.frame_control.security {
             let payload = NwkPayload::from_bytes(
                 nwk_frame.nwk_header.frame_control.frame_type,
@@ -460,7 +466,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         });
     }
 
-    fn assign_mac_sequence_number<Payload: ziggurat_ieee_802154::FramePayload>(
+    pub(super) fn assign_mac_sequence_number<Payload: ziggurat_ieee_802154::FramePayload>(
         &self,
         frame: &mut Ieee802154Frame<Payload>,
     ) {
@@ -471,7 +477,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         frame.header_mut().sequence_number = Some(self.next_mac_sequence_number());
     }
 
-    fn serialize_psdu<Payload: ziggurat_ieee_802154::FramePayload>(
+    pub(super) fn serialize_psdu<Payload: ziggurat_ieee_802154::FramePayload>(
         frame: &Ieee802154Frame<Payload>,
     ) -> Result<Psdu, DeliveryError> {
         let mut psdu = Psdu::new();

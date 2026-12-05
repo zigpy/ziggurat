@@ -26,6 +26,7 @@ use core::future::Future;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering as AtomicOrdering};
 use core::time::Duration;
+use ziggurat_nwk_join::RadioSetup;
 use ziggurat_zigbee::debouncer::Debouncer;
 use ziggurat_zigbee::flat_map::FlatMap;
 use ziggurat_zigbee::nwk::activity::ActivityParams;
@@ -42,6 +43,7 @@ mod nvram;
 mod nwk;
 mod parent;
 mod persist;
+mod rejoin;
 mod route;
 mod send_handle;
 mod sends;
@@ -54,6 +56,7 @@ pub use key_exchange::KeyExchangeError;
 use nvram::Outbox;
 pub use nvram::{Nvram, PersistHandle, PersistedKey, ShutDown};
 pub use persist::Persisted;
+pub use rejoin::ActiveRejoin;
 use send_handle::SendWatches;
 pub use send_handle::{SendHandle, SendProgress};
 
@@ -469,6 +472,9 @@ pub struct ZigbeeCore {
     /// The trust center's key state and policy, present when `apsTrustCenterAddress`
     /// is our own EUI64.
     pub trust_center: Option<TrustCenter>,
+
+    /// Our rejoin of the network, while it runs.
+    pub rejoin: Option<ActiveRejoin>,
 }
 
 impl ZigbeeCore {
@@ -641,6 +647,7 @@ impl State {
                 beacon_spam_until: None,
                 trust_center: (config.trust_center_address == config.ieee_address)
                     .then(|| TrustCenter::new(config.tclk_seed.clone())),
+                rejoin: None,
             }),
             aps_duplicates: Mutex::new(FlatMap::new()),
 
@@ -901,6 +908,8 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     key_exchange_wake: Notify,
     /// Wakes the owner of the stack when a remote device made us leave the network
     leave_wake: Notify,
+    /// Wakes our rejoin when a rejoin response or the network key came
+    rejoin_wake: Notify,
 
     /// Wakes the many-to-one route request task when its next advertisement moved
     /// earlier
@@ -1088,6 +1097,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             parent_annce_received: Mutex::new(None),
             key_exchange_wake: Notify::new(),
             leave_wake: Notify::new(),
+            rejoin_wake: Notify::new(),
             mtorr_wake: Notify::new(),
             concentrator_changed: Notify::new(),
             link_status_received: Notify::new(),
@@ -1219,6 +1229,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 ziggurat_ieee_802154::Ieee802154Frame::Beacon(_)
             ) {
                 // Allow through all IEEE 802.15.4 beacon frames
+                self.handle_rejoin_beacon(&ieee802154_frame, packet.channel, packet.lqi);
             } else if ieee802154_frame.header().src_address
                 == Some(Ieee802154Address::Nwk(self.core().nib.network_address))
             {
@@ -1501,16 +1512,36 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// so it must be re-applied after every reset.
     async fn apply_radio_configuration(&self) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
+        let setup = {
+            let core = self.core();
+            RadioSetup {
+                channel: core.nib.channel,
+                pan_id: core.nib.pan_id,
+                short_address: core.nib.network_address,
+                promiscuous: self.state.hack_disable_tx,
+            }
+        };
+        self.reconfigure_radio(&setup).await?;
+
+        let tx_power = *self.tx_power.lock();
+        self.radio.set_tx_power(tx_power).await?;
+
+        Ok(())
+    }
+
+    /// Program the radio with `setup` and the frames awaiting polls. The caller holds
+    /// `radio_settings`.
+    async fn reconfigure_radio(&self, setup: &RadioSetup) -> Result<(), RadioError> {
         let (config, table) = {
             let core = self.core();
             let table = core.sends.poll_addresses(core.nib.address_map.map());
 
             let config = RadioConfig {
-                channel: core.nib.channel,
-                short_address: core.nib.network_address,
+                channel: setup.channel,
+                short_address: setup.short_address,
                 extended_address: self.state.ieee_address,
-                pan_id: core.nib.pan_id,
-                promiscuous: self.state.hack_disable_tx,
+                pan_id: setup.pan_id,
+                promiscuous: setup.promiscuous,
                 rx_on_when_idle: true,
                 frame_pending_short: table.short_addresses.iter().copied().collect(),
                 frame_pending_extended: table.extended_addresses.iter().copied().collect(),
@@ -1524,9 +1555,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.radio.reconfigure(&config).await?;
 
         *self.src_match_written.lock() = table;
-
-        let tx_power = *self.tx_power.lock();
-        self.radio.set_tx_power(tx_power).await?;
 
         Ok(())
     }

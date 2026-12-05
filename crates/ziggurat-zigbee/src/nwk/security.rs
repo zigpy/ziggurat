@@ -145,6 +145,15 @@ impl NwkSecurity {
         self.primary.key.clone()
     }
 
+    /// Take a network key the trust center sent us. The outgoing frame counter carries
+    /// on; the incoming ones were counted under the old key.
+    pub fn replace_network_key(&mut self, key: Key, key_seq_number: u8) {
+        self.primary.key = key;
+        self.primary.key_seq_number = key_seq_number;
+        self.primary.incoming_frame_counter_set.clear();
+        self.active_key_seq_number = key_seq_number;
+    }
+
     pub const fn key_seq_number(&self) -> u8 {
         self.primary.key_seq_number
     }

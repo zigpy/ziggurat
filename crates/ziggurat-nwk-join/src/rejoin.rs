@@ -227,7 +227,8 @@ impl Rejoin {
         }
     }
 
-    /// A rejoin response addressed to our extended address, from `source`.
+    /// A rejoin response addressed to our extended address, from `source`. `secured`
+    /// says whether it was NWK-secured.
     pub fn handle_rejoin_response(
         &mut self,
         now: Instant,
@@ -235,6 +236,7 @@ impl Rejoin {
         source_ieee: Eui64,
         network_address: Nwk,
         status: Nwk802154AssociationStatus,
+        secured: bool,
     ) {
         let Phase::Requesting {
             attempt,
@@ -244,7 +246,9 @@ impl Rejoin {
         else {
             return;
         };
-        if source != attempt.parent.address {
+        // Spec 3.4.7.2: the response is secured like the request. An unsecured response
+        // to a secured request could come from anyone.
+        if source != attempt.parent.address || secured != attempt.secured {
             return;
         }
 
@@ -518,6 +522,7 @@ mod tests {
             Eui64([1; 8]),
             Nwk(0x3333),
             Nwk802154AssociationStatus::AssociationSuccessful,
+            false,
         );
         rejoin.handle_network_key(Key([7; 16]), 4);
 

@@ -610,8 +610,8 @@ impl Neighbors {
         self.upsert(child, now, Some(now), activity);
     }
 
-    /// Spec 3.6.1.6.1.1: keep the neighbor we just joined through as our parent. Unlike
-    /// a child, it is not stored.
+    /// Spec 3.6.1.6.1.1: keep the neighbor we just joined or rejoined through as our
+    /// parent. Unlike a child, it is not stored. A previous parent stays a neighbor.
     pub fn add_parent(
         &mut self,
         eui64: Eui64,
@@ -621,6 +621,12 @@ impl Neighbors {
         now: Instant,
         activity: ActivityParams,
     ) {
+        for entry in self.table.values_mut() {
+            if entry.relationship == Relationship::Parent {
+                entry.relationship = Relationship::Sibling;
+            }
+        }
+
         let parent = ChildDescriptor {
             eui64,
             network_address,
