@@ -16,7 +16,7 @@ use futures::future::{join, join3, select, Either};
 use ziggurat_driver::runtime::Runtime;
 use ziggurat_driver::sync::{Mutex, Notify};
 use ziggurat_driver::zigbee_stack::{
-    Nvram, Persisted, SendHandle, ShutDown, StackError, ZigbeeStack,
+    Nvram, Persisted, SendHandle, ShutDown, StackError, ZigbeeStack, MAX_DEPTH,
 };
 use ziggurat_driver::ziggurat::{Busy, CaptureError, StartError, Subscription, Ziggurat};
 use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
@@ -320,7 +320,68 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
                 }
             },
             Request::Shutdown => self.handle_shutdown(capture_change).await,
+            Request::Leave => self.handle_leave(capture_change).await,
+            #[allow(deprecated)]
             Request::Configure(payload) => self.handle_configure(payload, capture_change).await,
+            Request::FactoryReset => self.handle_factory_reset(capture_change).await,
+            Request::SetRole(payload) => {
+                self.write(Persisted::DeviceType(bridge::node_role(payload.role)))
+                    .await
+            }
+            Request::SetDepth(payload) => {
+                // A deeper network than the stack profile allows cannot start
+                if payload.depth > MAX_DEPTH {
+                    return Err(Status::InvalidRequest.into());
+                }
+                self.write(Persisted::Depth(payload.depth)).await
+            }
+            Request::SetPanId(payload) => self.write(Persisted::PanId(payload.pan_id)).await,
+            Request::SetExtendedPanId(payload) => {
+                self.write(Persisted::ExtendedPanId(payload.extended_pan_id))
+                    .await
+            }
+            Request::SetNwkAddress(payload) => {
+                self.write(Persisted::NwkAddress(payload.nwk_address)).await
+            }
+            Request::SetIeeeAddress(payload) => {
+                self.write(Persisted::IeeeAddress(payload.ieee_address))
+                    .await
+            }
+            Request::SetNetworkKey(payload) => {
+                self.write(Persisted::NetworkKey {
+                    key: payload.key,
+                    seq: payload.seq,
+                })
+                .await
+            }
+            Request::SetTcLinkKey(payload) => self.write(Persisted::TcLinkKey(payload.key)).await,
+            Request::SetTclkSeed(payload) => {
+                self.write(Persisted::TclkSeed(bridge::tclk_seed(
+                    payload.seed,
+                    payload.flavor,
+                )))
+                .await
+            }
+            Request::SetTrustCenterAddress(payload) => {
+                self.write(Persisted::TrustCenterAddress(payload.ieee_address))
+                    .await
+            }
+            Request::SetNwkFrameCounter(payload) => {
+                self.write(Persisted::NwkFrameCounter(payload.frame_counter))
+                    .await
+            }
+            Request::SetApsFrameCounter(payload) => {
+                self.write(Persisted::ApsFrameCounter(payload.frame_counter))
+                    .await
+            }
+            Request::SetNetworkManager(payload) => {
+                self.write(Persisted::NetworkManager(payload.nwk_address))
+                    .await
+            }
+            Request::SetChannelMask(payload) => {
+                self.write(Persisted::ChannelMask(payload.channel_mask))
+                    .await
+            }
             Request::LoadKeyTable(payload) => {
                 self.write_state(bridge::key_table_state(payload)).await
             }
@@ -507,12 +568,38 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         Ok(Response::Empty)
     }
 
-    /// Replace any network, for `start_network`: stop any network without telling the
-    /// neighbors, erase the NVRAM, and store every field and setting of the new network.
-    /// This session's capture stops.
+    /// Leave the network: tell the neighbors, stop it, and erase it from the NVRAM. The
+    /// NWK frame counter is kept. This session's capture stops.
+    async fn handle_leave(
+        &self,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
+        *capture_change = Some(CaptureChange::Stop);
+
+        if let Err(e) = self.ziggurat().leave().await {
+            tracing::warn!("Failed to clear the frame-pending table: {e}");
+            return Err(Status::RadioError.into());
+        }
+
+        Ok(Response::Empty)
+    }
+
+    /// Replace any network, for `start_network`: a `FactoryReset`, then every field and
+    /// setting of the new network, stored as their own requests store them. The
+    /// neighbors of the old network are not told.
     async fn handle_configure(
         &self,
         request: ConfigurePayload,
+        capture_change: &mut Option<CaptureChange<P::RxStream>>,
+    ) -> Result<Response, Error> {
+        self.handle_factory_reset(capture_change).await?;
+        self.write_state(bridge::configure_state(&request)).await
+    }
+
+    /// Stop any network without telling the neighbors, and erase the NVRAM. This
+    /// session's capture stops.
+    async fn handle_factory_reset(
+        &self,
         capture_change: &mut Option<CaptureChange<P::RxStream>>,
     ) -> Result<Response, Error> {
         *capture_change = Some(CaptureChange::Stop);
@@ -522,17 +609,24 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
             return Err(Status::RadioError.into());
         }
 
-        self.write_state(bridge::configure_state(&request)).await
+        Ok(Response::Empty)
     }
 
     /// Store a network's state in the NVRAM, for `start_network`.
     async fn write_state(&self, state: Vec<Persisted>) -> Result<Response, Error> {
         for persisted in state {
-            self.ziggurat()
-                .write(persisted)
-                .await
-                .map_err(|Busy| Status::AlreadyStarted)?;
+            self.write(persisted).await?;
         }
+
+        Ok(Response::Empty)
+    }
+
+    /// Store one piece of a network's state in the NVRAM, for `start_network`.
+    async fn write(&self, persisted: Persisted) -> Result<Response, Error> {
+        self.ziggurat()
+            .write(persisted)
+            .await
+            .map_err(|Busy| Status::AlreadyStarted)?;
 
         Ok(Response::Empty)
     }
