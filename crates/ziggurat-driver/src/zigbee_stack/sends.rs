@@ -261,7 +261,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }),
             // A relayed frame is discarded once its source is no longer our child. It
             // stays held until its deadline, as it did before
-            NextHop::NeedDiscovery | NextHop::Discard => None,
+            NextHop::NeedDiscovery | NextHop::Discard | NextHop::ReportToSource => None,
         }
     }
 

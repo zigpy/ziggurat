@@ -11,7 +11,8 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 
 use crate::Instant;
 
-use crate::nwk::frame::{NwkFrame, NwkFrameType, NwkRouteDiscovery, NwkSourceRoute};
+use crate::nwk::commands::NwkCommand;
+use crate::nwk::frame::{NwkFrame, NwkFrameType, NwkPayload, NwkRouteDiscovery, NwkSourceRoute};
 use crate::nwk::neighbors::Neighbors;
 use crate::nwk::routing::{Route, Routing};
 
@@ -78,6 +79,9 @@ pub enum NextHop {
     NeedDiscovery,
     /// No route known and the frame's `discover_route` flag forbids discovering one.
     Discard,
+    /// We relay the frame, know no route and may not discover one. The frame is
+    /// dropped and its source is told with a network status (spec 3.6.4.3).
+    ReportToSource,
 }
 
 /// The stack settings next-hop resolution reads.
@@ -226,14 +230,22 @@ fn relay(
 
     // Spec 3.6.4.5.1: a relay discovers a route only for a frame from its own end device
     // child that allows discovery. End devices do not discover routes themselves, so
-    // their parent does it for them. A relay never discovers on behalf of a router,
-    // which recovers through its own discovery or APS retries
+    // their parent does it for them. A relay never discovers on behalf of a router.
     if frame.nwk_header.frame_control.discover_route == NwkRouteDiscovery::Enable
         && neighbors.end_device_child_eui64(source).is_some()
     {
-        NextHop::NeedDiscovery
-    } else {
+        return NextHop::NeedDiscovery;
+    }
+
+    // Spec 3.6.4.3: the source learns that the frame was lost, so it can repair its
+    // route. A lost network status is not reported in turn.
+    if matches!(
+        frame.payload,
+        NwkPayload::Command(NwkCommand::NetworkStatus(_))
+    ) {
         NextHop::Discard
+    } else {
+        NextHop::ReportToSource
     }
 }
 
