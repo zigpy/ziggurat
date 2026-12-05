@@ -54,10 +54,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let broadcast = is_broadcast(nwk_frame.nwk_header.destination);
         let cluster_id = ZdpClusterId::try_from(aps_frame.cluster_id);
 
-        // The link key exchange reads the trust center's node descriptor. The client
-        // observes the response all the same.
+        // The link key exchange and the trust center contact check read the trust
+        // center's node descriptor. The client observes the response all the same.
         if cluster_id == Ok(ZdpClusterId::NodeDescRsp) && source == TRUST_CENTER_NWK {
             self.handle_trust_center_node_desc_rsp(&aps_frame.asdu);
+            self.handle_trust_center_contact_rsp(&aps_frame.asdu);
         }
 
         // Without a trust center, we open and close our own join window on request. The

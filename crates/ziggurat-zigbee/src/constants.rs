@@ -397,6 +397,11 @@ tunables! {
     /// duplicate rejection. Must cover the sender's full APS retransmission window.
     aps_duplicate_rejection_timeout: Duration = Duration::from_secs(9),
 
+    /// How long a router waits after its first failed rejoin before it tries again. The
+    /// wait doubles after each failure, up to `rejoin_retry_max_delay`.
+    rejoin_retry_initial_delay: Duration = Duration::from_secs(60),
+    rejoin_retry_max_delay: Duration = Duration::from_secs(60 * 60),
+
     /// How long to wait for an APS ack once the next hop has accepted the frame.
     aps_ack_timeout: Duration = Duration::from_millis(5000),
 
