@@ -2,6 +2,7 @@
 //! state into a running stack and back, and runs the radio operations that need no
 //! network.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -10,13 +11,16 @@ use core::time::Duration;
 
 use thiserror::Error;
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
+use ziggurat_nwk_join::{SteeringConfig, SteeringError};
 use ziggurat_phy::{RadioConfig, RadioError, RadioPhy};
+use ziggurat_zigbee::constants::MIN_COMMISSIONING_TIME;
 use ziggurat_zigbee::zcl::application::Application;
 
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, Spawn};
 use crate::sync::{AsyncMutex, Mutex, Notify};
 use crate::zigbee_stack::{
-    Nvram, Persisted, ShutDown, StackError, Tunables, ZigbeeNotification, ZigbeeStack,
+    KeyExchangeError, Nvram, Persisted, ShutDown, StackError, Tunables, ZigbeeNotification,
+    ZigbeeStack,
 };
 
 /// How many network events a subscriber can fall behind before it loses the oldest.
@@ -36,6 +40,23 @@ pub enum StartError {
     Stack(#[from] StackError),
 }
 
+#[derive(Error, Debug)]
+pub enum SteerError {
+    #[error(transparent)]
+    Busy(#[from] Busy),
+    #[error(transparent)]
+    Radio(#[from] RadioError),
+    #[error("steering gave up: {0:?}")]
+    Steering(SteeringError),
+    /// The network was joined and stored, but did not start.
+    #[error(transparent)]
+    Start(#[from] StartError),
+    /// The network started, but the trust center link key exchange failed, so the
+    /// network was left again.
+    #[error(transparent)]
+    KeyExchange(#[from] KeyExchangeError),
+}
+
 /// The NVRAM is the running stack's: only an empty `Ziggurat` changes it.
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[error("a network runs")]
@@ -50,6 +71,8 @@ pub enum CaptureError {
 }
 
 pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
+    /// Ourselves, for the tasks that act on a stack's behalf
+    this: Weak<Self>,
     radio: Arc<P>,
     /// Here while no stack runs. A stack holds it from its build to its shutdown, so
     /// nothing writes it behind the stack's back.
@@ -83,13 +106,14 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         spawner: R::Spawner,
         application: fn() -> Application,
         nvram: impl FnOnce(Notifier) -> N,
-    ) -> Self {
+    ) -> Arc<Self> {
         let bus = Arc::new(Bus::default());
         let nvram = nvram(Notifier(bus.clone()));
         let mut mac_sequence_number = [0];
         R::fill_random(&mut mac_sequence_number);
 
-        Self {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             radio,
             nvram: Arc::new(Mutex::new(Some(nvram))),
             spawner,
@@ -99,7 +123,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             mac_sequence_number: Arc::new(AtomicU8::new(mac_sequence_number[0])),
             tx_power: Arc::new(Mutex::new(DEFAULT_TX_POWER)),
             bus,
-        }
+        })
     }
 
     /// The network events of every stack from now on.
@@ -175,6 +199,11 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     /// Build a stack from what the NVRAM holds, hand it the NVRAM, and start its network.
     pub async fn start(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
         let _lifecycle = self.lifecycle.lock().await;
+        self.start_locked().await
+    }
+
+    /// [`start`](Self::start), with the lifecycle lock held by the caller.
+    async fn start_locked(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
         if self.stack().is_some() {
             return Err(StartError::AlreadyStarted);
         }
@@ -222,6 +251,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
                 .spawn_tracked(|arc_self| async move {
                     arc_self.run().await;
                 })
+                .and_then(|()| self.watch_leave_requests(&stack))
                 .map_err(StackError::from),
             Err(e) => Err(e),
         };
@@ -233,6 +263,39 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         *self.stack.lock() = Some(stack.clone());
 
         Ok(stack)
+    }
+
+    /// When a remote device makes `stack` leave the network, stop it and erase the
+    /// network. The leave stops the watching task's own stack, so it runs on its own.
+    fn watch_leave_requests(&self, stack: &Arc<ZigbeeStack<P, R>>) -> Result<(), ShutDown> {
+        let this = self.this.clone();
+        let spawner = self.spawner.clone();
+
+        stack.spawn_tracked(move |stack| async move {
+            stack.leave_requested().await;
+            spawner.spawn(Box::pin(async move {
+                if let Some(this) = this.upgrade() {
+                    this.leave_on_request(&stack).await;
+                }
+            }));
+        })
+    }
+
+    /// Stop `stack` and erase its network, unless another lifecycle change replaced it
+    /// first. It already told its neighbors.
+    async fn leave_on_request(&self, stack: &Arc<ZigbeeStack<P, R>>) {
+        let _lifecycle = self.lifecycle.lock().await;
+        if !self
+            .stack()
+            .is_some_and(|current| Arc::ptr_eq(&current, stack))
+        {
+            return;
+        }
+
+        tracing::info!("Leaving the network on request");
+        if let Err(e) = self.stop_and_erase(false).await {
+            tracing::warn!("Failed to clear the frame-pending table: {e}");
+        }
     }
 
     /// Stop any network completely, then clear the radio's frame-pending table. The
@@ -306,6 +369,56 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             .lock()
             .take()
             .expect("a stack gives the NVRAM back when it shuts down")
+    }
+
+    /// Scan for networks, join one as a router, store it in the NVRAM, and start it. No
+    /// stack may run meanwhile: steering programs the radio itself.
+    pub async fn steer(
+        &self,
+        config: SteeringConfig,
+    ) -> Result<Arc<ZigbeeStack<P, R>>, SteerError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if self.stack().is_some() {
+            return Err(Busy.into());
+        }
+
+        let ieee_address = config.ieee_address;
+        let tc_link_key = config.tc_link_key.clone();
+        let joined = crate::steering::steer::<P, R>(
+            &self.radio,
+            &self.mac_sequence_number,
+            config,
+            &Tunables::default(),
+        )
+        .await?
+        .map_err(SteerError::Steering)?;
+
+        let tx_power = *self.tx_power.lock();
+        for entry in crate::steering::persisted(&joined, ieee_address, tc_link_key, tx_power) {
+            self.commit(entry).await;
+        }
+
+        let stack = self.start_locked().await?;
+
+        // BDB 9.8 step 9: a node whose key exchange failed leaves the network again
+        if let Err(e) = stack
+            .exchange_trust_center_link_key(joined.trust_center)
+            .await
+        {
+            tracing::warn!("Leaving the joined network: {e}");
+            if let Err(e) = stack.announce_leave().await {
+                tracing::warn!("Failed to announce the leave: {e}");
+            }
+            self.stop_and_erase(false).await?;
+            return Err(e.into());
+        }
+
+        // BDB 9.8 steps 12 and 13: open the network, for joins that follow ours
+        if let Err(e) = stack.open_network(MIN_COMMISSIONING_TIME) {
+            tracing::warn!("Failed to open the network: {e}");
+        }
+
+        Ok(stack)
     }
 
     /// The radio's factory-programmed EUI-64.

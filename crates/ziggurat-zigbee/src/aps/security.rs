@@ -137,6 +137,28 @@ impl ApsSecurity {
         self.devices.entry(eui64).or_default().key = Some(DeviceLinkKey { key, attributes });
     }
 
+    /// BDB 9.2 step 3, on a joiner: the trust center sent us a unique link key. It
+    /// replaces the key we joined with, but stays unverified until the trust center
+    /// confirms it. The trust center's frames under it are counted from scratch.
+    pub fn install_trust_center_link_key(&mut self, trust_center: Eui64, key: Key) {
+        let entry = self.devices.entry(trust_center).or_default();
+        entry.key = Some(DeviceLinkKey {
+            key,
+            attributes: KeyAttributes::Unverified,
+        });
+        entry.incoming_frame_counter = None;
+    }
+
+    /// BDB 9.2 step 5, on a joiner: the trust center confirmed the key we installed.
+    pub fn trust_center_link_key_confirmed(&mut self, trust_center: Eui64) {
+        let link_key = self
+            .devices
+            .get_mut(&trust_center)
+            .and_then(|entry| entry.key.as_mut())
+            .expect("the confirmed key was installed");
+        link_key.attributes = KeyAttributes::Verified;
+    }
+
     /// Forget everything on record for a device: its key and its incoming frame counter.
     pub fn forget_device(&mut self, eui64: Eui64) {
         self.devices.remove(&eui64);

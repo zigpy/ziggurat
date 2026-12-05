@@ -9,6 +9,7 @@ use ziggurat_phy::{
 };
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
+use ziggurat_zigbee::aps::key_exchange::TrustCenterKeyExchange;
 use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::zcl::application::Application;
@@ -32,7 +33,9 @@ use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
 
 mod address_conflicts;
 mod aps;
+mod authorization;
 mod indirect;
+mod key_exchange;
 mod mac;
 mod neighbor;
 mod nvram;
@@ -47,6 +50,7 @@ mod trust_center;
 mod zcl;
 mod zdp;
 
+pub use key_exchange::KeyExchangeError;
 use nvram::Outbox;
 pub use nvram::{Nvram, PersistHandle, PersistedKey, ShutDown};
 pub use persist::Persisted;
@@ -426,6 +430,8 @@ pub struct Aib {
     /// `apsChannelMaskList`: the channels the network may use, for a router that has
     /// to find it again after missing a channel change
     pub channel_mask: u32,
+    /// The trust center link key exchange of a node that just joined, while it runs
+    pub key_exchange: Option<TrustCenterKeyExchange>,
 }
 
 /// The driver's unified mutable protocol state, behind a single lock.
@@ -625,6 +631,7 @@ impl State {
                     aps_security: ApsSecurity::new(config.tc_link_key.clone(), config.ieee_address),
                     trust_center_address: config.trust_center_address,
                     channel_mask: ALL_2400_MHZ_CHANNELS,
+                    key_exchange: None,
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
@@ -902,6 +909,10 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// When the last parent announcement was received; ours is deferred to avoid a
     /// network-wide broadcast storm (spec 2.4.3.1.12.2)
     pub(crate) parent_annce_received: Mutex<Option<CoreInstant>>,
+    /// Wakes the trust center link key exchange when a reply came
+    key_exchange_wake: Notify,
+    /// Wakes the owner of the stack when a remote device made us leave the network
+    leave_wake: Notify,
 
     /// Wakes the many-to-one route request task when its next advertisement moved
     /// earlier
@@ -1087,6 +1098,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             src_match_sync: Notify::new(),
             src_match_written: Mutex::new(SrcMatchTable::default()),
             parent_annce_received: Mutex::new(None),
+            key_exchange_wake: Notify::new(),
+            leave_wake: Notify::new(),
             mtorr_wake: Notify::new(),
             concentrator_changed: Notify::new(),
             link_status_received: Notify::new(),

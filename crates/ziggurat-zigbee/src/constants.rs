@@ -6,7 +6,7 @@ use core::time::Duration;
 
 use num_enum::TryFromPrimitive;
 
-use ziggurat_ieee_802154::types::Key;
+use ziggurat_ieee_802154::types::{Eui64, Key};
 
 use crate::nwk::commands::EndDeviceTimeout;
 
@@ -22,6 +22,17 @@ pub const STACK_PROFILE: u8 = 2;
 /// The maximum network depth in stack profile 2 (Zigbee PRO); the default frame
 /// radius is twice this.
 pub const MAX_DEPTH: u8 = 15;
+
+/// `apsSecurityTimeOutPeriod` (spec Table 4-35): how long a joiner waits for each key
+/// exchange step, such as the network key or a reply from the trust center.
+pub const APS_SECURITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `bdbcMinCommissioningTime` (BDB 5.1.2): the shortest time a node opens the network
+/// for, in seconds.
+pub const MIN_COMMISSIONING_TIME: u8 = 180;
+
+/// `apsTrustCenterAddress` of a distributed network, which has no trust center.
+pub const NO_TRUST_CENTER: Eui64 = Eui64([0xFF; 8]);
 
 /// The well-known global link key most joins encrypt the network key with.
 pub const WELL_KNOWN_LINK_KEY: Key = Key::from_string(b"ZigBeeAlliance09");

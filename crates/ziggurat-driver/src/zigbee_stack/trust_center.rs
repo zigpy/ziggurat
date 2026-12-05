@@ -126,14 +126,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.run_trust_center_actions(actions);
     }
 
-    /// Report a join or rejoin of our own child to the trust center: the Update-Device a
-    /// parent sends (spec 4.6.3.2), delivered locally. `None` without a trust center.
+    /// Report a join or rejoin of our own child to the trust center we hold: the
+    /// Update-Device a parent sends (spec 4.6.3.2), delivered locally.
     pub(super) fn report_child_join(
         &self,
         nwk: Nwk,
         eui64: Eui64,
         status: ApsUpdateDeviceStatus,
-    ) -> Option<Vec<Action>> {
+    ) -> Vec<Action> {
         let update = ApsUpdateDeviceCommandFrame {
             device_address: eui64,
             device_short_address: nwk,
@@ -144,16 +144,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let mut guard = self.core();
         let core = &mut *guard;
         let parent = core.nib.network_address;
-        let actions = core.trust_center.as_mut().map(|trust_center| {
-            trust_center.handle_update_device(
+        let actions = core
+            .trust_center
+            .as_mut()
+            .expect("a local Update-Device goes to the trust center we hold")
+            .handle_update_device(
                 &mut core.aib.aps_security,
                 &core.nib.address_map,
                 &self.tunables,
                 now,
                 UpdateDeviceSender::Us { nwk: parent },
                 &update,
-            )
-        });
+            );
         drop(guard);
 
         actions
@@ -262,7 +264,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Send a serialized APS frame to an on-network device, with NWK security.
-    fn send_secured_aps_payload(
+    pub(super) fn send_secured_aps_payload(
         &self,
         destination: Nwk,
         payload: Nsdu,

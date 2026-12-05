@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 ziggurat-ieee-802154.workspace = true
+ziggurat-nwk-join.workspace = true
 ziggurat-phy.workspace = true
 ziggurat-runtime = { workspace = true, default-features = false }
 ziggurat-zigbee.workspace = true
