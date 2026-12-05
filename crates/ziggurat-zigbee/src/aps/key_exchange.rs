@@ -5,6 +5,7 @@
 //! (BDB 5.4.4).
 
 use alloc::collections::VecDeque;
+use core::time::Duration;
 
 use ziggurat_ieee_802154::types::{Eui64, Key};
 
@@ -14,12 +15,21 @@ use crate::aps::frame::{
     ApsTrustCenterLinkKeyDescriptor,
 };
 use crate::aps::security::{AppliedKey, ApsSecurity};
-use crate::constants::{APS_SECURITY_TIMEOUT, NO_TRUST_CENTER};
+use crate::constants::NO_TRUST_CENTER;
 use crate::crypto::verify_key_hash;
 use crate::zdp::NodeDescRsp;
 
 /// The last stack compliance revision without symmetric key exchange (BDB 9.3 step 7).
 const LAST_REVISION_WITHOUT_KEY_EXCHANGE: u8 = 20;
+
+/// How long each request waits for its reply before it is sent again. None of these
+/// requests or replies is acknowledged, so one lost frame would otherwise fail the
+/// exchange.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many times a step's request is sent again before the exchange fails, as in
+/// Z-Stack.
+const MAX_RESENDS: u8 = 3;
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum KeyExchangeError {
@@ -57,14 +67,17 @@ enum State {
 }
 
 /// BDB 9.3 steps 2 to 9, after the Device_annce that starting the network sent (step
-/// 1). CBKE (steps 3 and 4) is not supported. Each reply is waited for for
-/// apsSecurityTimeOutPeriod.
+/// 1). CBKE (steps 3 and 4) is not supported.
+///
+/// Unlike BDB, which waits once for each reply, a request without a reply is sent
+/// again.
 #[derive(Debug)]
 pub struct TrustCenterKeyExchange {
     trust_center: Eui64,
     local_eui64: Eui64,
     state: State,
     deadline: Instant,
+    resends: u8,
     actions: VecDeque<Action>,
 }
 
@@ -74,8 +87,9 @@ impl TrustCenterKeyExchange {
         let mut exchange = Self {
             trust_center,
             local_eui64,
-            state: State::NodeDescriptor { tsn },
-            deadline: now + APS_SECURITY_TIMEOUT,
+            state: State::Done,
+            deadline: now,
+            resends: 0,
             actions: VecDeque::new(),
         };
 
@@ -83,7 +97,7 @@ impl TrustCenterKeyExchange {
         if trust_center == NO_TRUST_CENTER {
             exchange.finish(Ok(None));
         } else {
-            exchange.actions.push_back(Action::SendNodeDescReq { tsn });
+            exchange.start_step(now, State::NodeDescriptor { tsn });
         }
         exchange
     }
@@ -101,6 +115,14 @@ impl TrustCenterKeyExchange {
 
     pub fn handle_timeout(&mut self, now: Instant) {
         if now < self.deadline {
+            return;
+        }
+
+        if self.resends < MAX_RESENDS {
+            self.resends += 1;
+            tracing::info!("No reply from the trust center, resend {}", self.resends);
+            self.deadline = now + ATTEMPT_TIMEOUT;
+            self.send_request();
             return;
         }
 
@@ -134,9 +156,7 @@ impl TrustCenterKeyExchange {
         }
 
         // Step 8 is the symmetric key exchange of BDB 9.2. Its step 1: request a key
-        self.state = State::TransportKey;
-        self.deadline = now + APS_SECURITY_TIMEOUT;
-        self.actions.push_back(Action::SendRequestKey);
+        self.start_step(now, State::TransportKey);
     }
 
     /// BDB 9.2 steps 2 and 3: a Transport-Key carrying a trust center link key, from
@@ -172,11 +192,7 @@ impl TrustCenterKeyExchange {
         aps_security.install_trust_center_link_key(self.trust_center, key.clone());
 
         // Step 4: prove that we hold it. The trust center confirms under the new key.
-        self.state = State::ConfirmKey { key: key.clone() };
-        self.deadline = now + APS_SECURITY_TIMEOUT;
-        self.actions.push_back(Action::SendVerifyKey {
-            hash: Key(verify_key_hash(&key)),
-        });
+        self.start_step(now, State::ConfirmKey { key });
     }
 
     /// BDB 9.2 step 5: a Confirm-Key from `source`, secured with `applied_key`.
@@ -208,6 +224,26 @@ impl TrustCenterKeyExchange {
         aps_security.trust_center_link_key_confirmed(self.trust_center);
         tracing::info!("The trust center confirmed our unique link key");
         self.finish(Ok(Some(key)));
+    }
+
+    fn start_step(&mut self, now: Instant, state: State) {
+        self.state = state;
+        self.deadline = now + ATTEMPT_TIMEOUT;
+        self.resends = 0;
+        self.send_request();
+    }
+
+    /// Send the request that the current step waits on a reply to.
+    fn send_request(&mut self) {
+        let action = match &self.state {
+            State::NodeDescriptor { tsn } => Action::SendNodeDescReq { tsn: *tsn },
+            State::TransportKey => Action::SendRequestKey,
+            State::ConfirmKey { key } => Action::SendVerifyKey {
+                hash: Key(verify_key_hash(key)),
+            },
+            State::Done => unreachable!("a finished exchange sends nothing"),
+        };
+        self.actions.push_back(action);
     }
 
     fn finish(&mut self, result: Result<Option<Key>, KeyExchangeError>) {
