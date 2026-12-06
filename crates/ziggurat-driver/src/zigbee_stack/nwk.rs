@@ -463,7 +463,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 );
                 return Err(EnqueueError::RouteDiscoverySuppressed);
             }
-            NextHop::ReportToSource => unreachable!("only a relayed frame has another source"),
         };
 
         self.commit_sends(core);
@@ -996,7 +995,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .neighbors
             .clear_end_device_initiator_for_relay(&mut nwk_frame.nwk_header);
 
-        let source = nwk_frame.nwk_header.source;
         let destination = nwk_frame.nwk_header.destination;
 
         // Spec 3.6.4.5.5: each relay appends its network address to a transiting route
@@ -1075,18 +1073,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 tracing::debug!("Not relaying frame to {destination:?}, no route");
                 return;
             }
-            NextHop::ReportToSource => {
-                drop(core);
-                tracing::debug!(
-                    "Not relaying frame to {destination:?}, no route: telling {source:?}"
-                );
-                self.send_network_status_to_source(
-                    source,
-                    destination,
-                    NwkNetworkStatus::LinkFailure,
-                );
-                return;
-            }
         }
 
         self.commit_sends(core);
@@ -1112,6 +1098,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         }
 
+        let source = failed.source;
+
+        let destination_ieee = self.core().nib.address_map.eui64_for(source);
+
         // Spec 3.6.4.8.1: failures while relaying along a source route are reported
         // as such, so the concentrator can drop the stored route
         let status_code = if failed.source_routed {
@@ -1119,18 +1109,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         } else {
             NwkNetworkStatus::LinkFailure
         };
-
-        self.send_network_status_to_source(failed.source, failed.destination, status_code);
-    }
-
-    /// Tell the source of a frame we could not relay that it did not reach `destination`.
-    fn send_network_status_to_source(
-        &self,
-        source: Nwk,
-        destination: Nwk,
-        status_code: NwkNetworkStatus,
-    ) {
-        let destination_ieee = self.core().nib.address_map.eui64_for(source);
 
         // The originator may be several hops away with no route cached; allow this
         // report to discover one.
@@ -1141,7 +1119,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 source,
                 NwkCommand::NetworkStatus(NwkNetworkStatusCommand {
                     status_code,
-                    network_address: destination,
+                    network_address: failed.destination,
                 }),
             )
             .with_destination_ieee(destination_ieee)
