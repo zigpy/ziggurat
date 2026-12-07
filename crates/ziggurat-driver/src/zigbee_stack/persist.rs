@@ -19,9 +19,8 @@ use super::{
 /// day.
 const RESTORED_CHILD_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The entries a stack needs to run. The TCLK seed is optional, and so is the NWK frame
-/// counter: it outlives networks, and a node that never sent has none.
-const NETWORK_KEYS: [PersistedKey; 14] = [
+/// The entries a stack needs to run
+const REQUIRED_NETWORK_KEYS: [PersistedKey; 15] = [
     PersistedKey::DeviceType,
     PersistedKey::Depth,
     PersistedKey::PanId,
@@ -36,6 +35,7 @@ const NETWORK_KEYS: [PersistedKey; 14] = [
     PersistedKey::TxPower,
     PersistedKey::Concentrator,
     PersistedKey::ApsFrameCounter,
+    PersistedKey::NwkFrameCounter,
 ];
 
 /// A piece of state that outlives a restart.
@@ -139,9 +139,9 @@ impl Persisted {
         }
     }
 
-    /// Whether `entries` hold a network a stack can run: every entry it needs.
+    /// Whether `entries` holds a network
     pub fn hold_network(entries: &[Self]) -> bool {
-        NETWORK_KEYS
+        REQUIRED_NETWORK_KEYS
             .iter()
             .all(|key| entries.iter().any(|entry| entry.key() == *key))
     }
