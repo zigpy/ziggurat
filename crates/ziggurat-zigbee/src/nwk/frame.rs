@@ -43,6 +43,12 @@ pub const fn is_broadcast(address: Nwk) -> bool {
     address.as_u16() >= 0xFFF8
 }
 
+/// Whether a parent may give `address` to a joiner: not the coordinator's, not a
+/// broadcast address.
+pub const fn is_assignable(address: Nwk) -> bool {
+    address.as_u16() != 0x0000 && !is_broadcast(address)
+}
+
 #[abstract_bits(bits = 2)]
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Clone, Copy)]
 #[repr(u8)]

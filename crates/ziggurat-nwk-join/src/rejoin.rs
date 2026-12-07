@@ -10,6 +10,7 @@ use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_zigbee::Instant;
 use ziggurat_zigbee::constants::MAX_DEPTH;
 use ziggurat_zigbee::nwk::commands::Nwk802154AssociationStatus;
+use ziggurat_zigbee::nwk::frame::is_assignable;
 
 use crate::discovery::{ChannelMask, PotentialParent, Scan, ScanPurpose};
 use crate::{APS_SECURITY_TIMEOUT, Action, RadioSetup};
@@ -257,6 +258,11 @@ impl Rejoin {
 
         if status != Nwk802154AssociationStatus::AssociationSuccessful {
             tracing::debug!("Rejoin denied by {source:?}: {status:?}");
+            self.fail_attempt(now);
+            return;
+        }
+        if !is_assignable(network_address) {
+            tracing::warn!("Rejoin by {source:?} gave us an invalid address {network_address:?}");
             self.fail_attempt(now);
             return;
         }

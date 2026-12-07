@@ -15,7 +15,9 @@ use ziggurat_zigbee::aps::frame::{
 };
 use ziggurat_zigbee::constants::MAX_DEPTH;
 use ziggurat_zigbee::crypto::key_transport_key;
-use ziggurat_zigbee::nwk::frame::{EncryptedNwkFrame, NwkFrameType, NwkSecurityHeaderKeyId};
+use ziggurat_zigbee::nwk::frame::{
+    EncryptedNwkFrame, NwkFrameType, NwkSecurityHeaderKeyId, is_assignable,
+};
 
 use crate::discovery::PotentialParent;
 use crate::{APS_SECURITY_TIMEOUT, Action, Joined, NO_SHORT_ADDRESS, RadioSetup};
@@ -31,6 +33,8 @@ pub enum AttachError {
     /// No association response came after the data request.
     NoResponse,
     Denied(Ieee802154AssociationStatus),
+    /// The parent gave us an address no device may hold.
+    InvalidAddress(Nwk),
     /// No network key came within apsSecurityTimeOutPeriod (NLME-JOIN status NO_KEY).
     NoKey,
 }
@@ -176,6 +180,9 @@ impl Attach {
 
                 if status != Ieee802154AssociationStatus::AssociationSuccessful {
                     return Some(Err(AttachError::Denied(status)));
+                }
+                if !is_assignable(address) {
+                    return Some(Err(AttachError::InvalidAddress(address)));
                 }
 
                 tracing::debug!("Associated with {:?} as {address:?}", self.parent.address);
