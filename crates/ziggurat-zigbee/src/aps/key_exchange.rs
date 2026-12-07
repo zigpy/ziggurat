@@ -108,7 +108,8 @@ impl TrustCenterKeyExchange {
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
-        if now < self.deadline {
+        // A reply can finish the exchange while the driver waits for the old deadline
+        if matches!(self.state, State::Done) || now < self.deadline {
             return;
         }
 
@@ -124,7 +125,7 @@ impl TrustCenterKeyExchange {
             State::NodeDescriptor { .. } => KeyExchangeError::NoNodeDescriptor,
             State::TransportKey => KeyExchangeError::NoLinkKey,
             State::ConfirmKey { .. } => KeyExchangeError::Unverified,
-            State::Done => return,
+            State::Done => unreachable!("a finished exchange has no deadline"),
         };
         self.finish(Err(error));
     }
