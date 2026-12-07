@@ -20,6 +20,9 @@ use ziggurat_zigbee::nwk::frame::{EncryptedNwkFrame, NwkFrameType, NwkSecurityHe
 use crate::discovery::PotentialParent;
 use crate::{APS_SECURITY_TIMEOUT, Action, Joined, NO_SHORT_ADDRESS, RadioSetup};
 
+/// The source of the network key in a distributed security network (spec 4.4.2.3).
+const DISTRIBUTED_TRUST_CENTER: Eui64 = Eui64([0xFF; 8]);
+
 /// Why an attempt failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachError {
@@ -250,6 +253,13 @@ impl Attach {
         if transport_key.standard_key_type != ApsStandardKeyType::StandardNetworkKey
             || descriptor.destination_address != ieee_address
         {
+            return None;
+        }
+
+        // A distributed security network has no trust center to exchange our link key
+        // with. Its key ends the attempt, so steering moves on to another parent.
+        if descriptor.source_address == DISTRIBUTED_TRUST_CENTER {
+            tracing::warn!("Ignoring the network key of a distributed security network");
             return None;
         }
 
