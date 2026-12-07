@@ -597,6 +597,11 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         request: ConfigurePayload,
         capture_change: &mut Option<CaptureChange<P::RxStream>>,
     ) -> Result<Response, Error> {
+        // As for `SetDepth`, checked before the old network is erased
+        if request.depth > MAX_DEPTH {
+            return Err(Status::InvalidRequest.into());
+        }
+
         self.handle_factory_reset(capture_change).await?;
         self.write_state(bridge::configure_state(&request)).await
     }
