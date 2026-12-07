@@ -148,7 +148,7 @@ pub enum NotificationCommand {
     UpdateIdChanged = 0x36,
     NetworkManagerChanged = 0x37,
     ChannelMaskChanged = 0x38,
-    ChildTimeout = 0x39,
+    Child = 0x39,
     LinkKeyRemoved = 0x3A,
     RouteRecordRemoved = 0x3B,
     ChildRemoved = 0x3C,
@@ -386,7 +386,8 @@ pub struct DeprecatedLoadChildrenPayload {
     pub entries: Vec<DeprecatedChildEntry>,
 }
 
-/// A child, as `LoadChildren` takes it and `ScanChildren` streams it. It starts like a
+/// A child, as `LoadChildren` takes it, `ScanChildren` streams it and the `Child`
+/// notification reports a change to it. It starts like a
 /// `DeprecatedChildEntry`, so clients that predate the timeout read the rest of a
 /// `ScanChildren` event as that.
 #[abstract_bits]
@@ -406,14 +407,6 @@ pub struct LoadChildrenPayload {
     pub count: u16,
     #[abstract_bits(length_from = count)]
     pub entries: Vec<ChildEntry>,
-}
-
-/// An end device child's negotiated keepalive timeout, in seconds.
-#[abstract_bits]
-#[derive(Debug, Clone)]
-pub struct ChildTimeoutPayload {
-    pub ieee: Eui64,
-    pub timeout: u32,
 }
 
 /// An end device child the client no longer restores.
@@ -1359,7 +1352,7 @@ pub enum Notification {
     UpdateIdChanged(UpdateIdChangedPayload),
     NetworkManagerChanged(NetworkManagerPayload),
     ChannelMaskChanged(ChannelMaskPayload),
-    ChildTimeout(ChildTimeoutPayload),
+    Child(ChildEntry),
     LinkKeyRemoved(LinkKeyRemovedPayload),
     RouteRecordRemoved(RouteRecordRemovedPayload),
     ChildRemoved(ChildRemovedPayload),
@@ -1388,7 +1381,7 @@ impl Notification {
             Self::UpdateIdChanged(_) => (NotificationCommand::UpdateIdChanged, 0),
             Self::NetworkManagerChanged(_) => (NotificationCommand::NetworkManagerChanged, 0),
             Self::ChannelMaskChanged(_) => (NotificationCommand::ChannelMaskChanged, 0),
-            Self::ChildTimeout(_) => (NotificationCommand::ChildTimeout, 0),
+            Self::Child(_) => (NotificationCommand::Child, 0),
             Self::LinkKeyRemoved(_) => (NotificationCommand::LinkKeyRemoved, 0),
             Self::RouteRecordRemoved(_) => (NotificationCommand::RouteRecordRemoved, 0),
             Self::ChildRemoved(_) => (NotificationCommand::ChildRemoved, 0),
@@ -1413,7 +1406,7 @@ impl Notification {
             Self::UpdateIdChanged(payload) => append(&mut bytes, payload),
             Self::NetworkManagerChanged(payload) => append(&mut bytes, payload),
             Self::ChannelMaskChanged(payload) => append(&mut bytes, payload),
-            Self::ChildTimeout(payload) => append(&mut bytes, payload),
+            Self::Child(payload) => append(&mut bytes, payload),
             Self::LinkKeyRemoved(payload) => append(&mut bytes, payload),
             Self::RouteRecordRemoved(payload) => append(&mut bytes, payload),
             Self::ChildRemoved(payload) => append(&mut bytes, payload),

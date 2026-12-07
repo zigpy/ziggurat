@@ -149,13 +149,17 @@ fn write_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
             destination: *destination,
             relays: relays.clone(),
         }),
-        // The client restores a child with the timeout it negotiated
         Persisted::Child {
             ieee,
-            timeout: Some(timeout),
-            ..
-        } => Some(ZigbeeNotification::ChildTimeout {
+            nwk,
+            device_type,
+            rx_on_when_idle,
+            timeout,
+        } => Some(ZigbeeNotification::Child {
             ieee: *ieee,
+            nwk: *nwk,
+            device_type: *device_type,
+            rx_on_when_idle: *rx_on_when_idle,
             timeout: *timeout,
         }),
         Persisted::DeviceType(_)
@@ -177,7 +181,6 @@ fn write_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
         | Persisted::NwkFrameCounter(_)
         | Persisted::ApsFrameCounter(_)
         | Persisted::LinkKey { .. }
-        | Persisted::Child { .. }
         | Persisted::Address { .. }
         | Persisted::Route { .. } => None,
     }

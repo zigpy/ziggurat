@@ -697,12 +697,25 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
                 channel_mask: *channel_mask,
             })
         }
-        ZigbeeNotification::ChildTimeout { ieee, timeout } => {
-            Notification::ChildTimeout(ChildTimeoutPayload {
-                ieee: *ieee,
-                timeout: timeout_secs(*timeout),
-            })
-        }
+        ZigbeeNotification::Child {
+            ieee,
+            nwk,
+            device_type,
+            rx_on_when_idle,
+            timeout,
+        } => Notification::Child(ChildEntry {
+            ieee: *ieee,
+            nwk: *nwk,
+            flags: ChildFlags {
+                rx_on_when_idle: *rx_on_when_idle,
+                device_type: match device_type {
+                    NwkDeviceType::Router => ChildDeviceType::Router,
+                    NwkDeviceType::EndDevice => ChildDeviceType::EndDevice,
+                    NwkDeviceType::Coordinator => ChildDeviceType::Unknown,
+                },
+            },
+            timeout: timeout.map_or(0, timeout_secs),
+        }),
         ZigbeeNotification::LinkKeyRemoved { ieee } => {
             Notification::LinkKeyRemoved(LinkKeyRemovedPayload { ieee: *ieee })
         }
