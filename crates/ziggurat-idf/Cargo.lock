@@ -5,23 +5,22 @@ version = 4
 [[package]]
 name = "abstract-bits"
 version = "0.2.0"
-source = "git+https://github.com/puddly/abstract-bits.git?rev=1f67dd91dce8a4c3b2c760ac317780856c1d6805#1f67dd91dce8a4c3b2c760ac317780856c1d6805"
+source = "git+https://github.com/puddly/abstract-bits.git?rev=9e87dd01fc11cd1a0533716b98b8a4aeefc639a0#9e87dd01fc11cd1a0533716b98b8a4aeefc639a0"
 dependencies = [
  "abstract-bits-derive",
  "arbitrary-int",
- "bitvec",
  "thiserror",
 ]
 
 [[package]]
 name = "abstract-bits-derive"
 version = "0.2.0"
-source = "git+https://github.com/puddly/abstract-bits.git?rev=1f67dd91dce8a4c3b2c760ac317780856c1d6805#1f67dd91dce8a4c3b2c760ac317780856c1d6805"
+source = "git+https://github.com/puddly/abstract-bits.git?rev=9e87dd01fc11cd1a0533716b98b8a4aeefc639a0#9e87dd01fc11cd1a0533716b98b8a4aeefc639a0"
 dependencies = [
  "proc-macro-error3",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -121,18 +120,6 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
-
-[[package]]
-name = "bitvec"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddcec3d12c579d40898fe0a9a358a803c23e9c52ca3c425707f81c9436211837"
-dependencies = [
- "funty",
- "radium",
- "tap",
- "wyz",
-]
 
 [[package]]
 name = "block-buffer"
@@ -560,12 +547,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
-name = "funty"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
-
-[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -911,10 +892,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "radium"
-version = "0.7.0"
-
-[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1080,12 +1057,6 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
-
-[[package]]
-name = "tap"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tempfile"
@@ -1346,15 +1317,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
-name = "wyz"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
-dependencies = [
- "tap",
-]
-
-[[package]]
 name = "ziggurat-driver"
 version = "0.1.0"
 dependencies = [
@@ -1364,8 +1326,10 @@ dependencies = [
  "thiserror",
  "tracing",
  "ziggurat-ieee-802154",
+ "ziggurat-nwk-join",
  "ziggurat-phy",
  "ziggurat-runtime",
+ "ziggurat-trust-center",
  "ziggurat-zigbee",
 ]
 
@@ -1401,6 +1365,16 @@ dependencies = [
  "hex",
  "num_enum",
  "thiserror",
+]
+
+[[package]]
+name = "ziggurat-nwk-join"
+version = "0.1.0"
+dependencies = [
+ "abstract-bits",
+ "tracing",
+ "ziggurat-ieee-802154",
+ "ziggurat-zigbee",
 ]
 
 [[package]]
@@ -1467,6 +1441,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ziggurat-trust-center"
+version = "0.1.0"
+dependencies = [
+ "subtle",
+ "tracing",
+ "ziggurat-ieee-802154",
+ "ziggurat-zigbee",
+]
+
+[[package]]
 name = "ziggurat-zigbee"
 version = "0.1.0"
 dependencies = [
@@ -1479,7 +1463,6 @@ dependencies = [
  "hex",
  "num_enum",
  "once_cell",
- "subtle",
  "thiserror",
  "tracing",
  "ziggurat-ieee-802154",

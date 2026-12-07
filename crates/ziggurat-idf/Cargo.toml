@@ -43,8 +43,3 @@ panic = "abort"
 # Standalone workspace: only builds for xtensa-esp32s3-none-elf; excluded from the host
 # workspace.
 [workspace]
-
-# radium 0.7 (under bitvec, under abstract-bits) guesses its atomic widths from the target
-# name and assumes 64-bit atomics on Xtensa; the vendored copy knows better.
-[patch.crates-io]
-radium = { path = "vendor/radium" }
