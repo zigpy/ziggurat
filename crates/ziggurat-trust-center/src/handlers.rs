@@ -6,9 +6,8 @@ use alloc::vec::Vec;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_zigbee::Instant;
 use ziggurat_zigbee::aps::frame::{
-    APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, ApsRequestKeyCommandFrame, ApsRequestKeyType,
-    ApsStandardKeyType, ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus,
-    ApsVerifyKeyCommandFrame,
+    APS_STATUS_SECURITY_FAIL, ApsRequestKeyCommandFrame, ApsRequestKeyType, ApsStandardKeyType,
+    ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus, ApsVerifyKeyCommandFrame,
 };
 use ziggurat_zigbee::aps::security::{AppliedKey, ApsSecurity};
 use ziggurat_zigbee::constants::Tunables;
@@ -68,8 +67,17 @@ pub enum Action {
     MapAddress { nwk: Nwk, eui64: Eui64 },
     /// The device attached to another parent: forget it as our child.
     ForgetMovedChild { eui64: Eui64, new_parent: Nwk },
-    /// Give the client a device's link key to persist.
-    PersistLinkKey { ieee: Eui64, key: Key },
+    /// A device's link key changed: store the key it has to store now, or erase the
+    /// stored one.
+    LinkKeyChanged { ieee: Eui64 },
+    /// The device proved it holds `key` (spec 4.7.3.3): store it, then send a successful
+    /// Confirm-Key, once the key is stored and still the device's. The device uses the
+    /// key once it is confirmed, so a restart must not lose it.
+    ConfirmLinkKey {
+        destination: Nwk,
+        device: Eui64,
+        key: Key,
+    },
     /// A device joined through `parent`, learned from its Update-Device.
     DeviceJoined { nwk: Nwk, ieee: Eui64, parent: Nwk },
     /// A router reported that its child left. `router_ieee` is the router's EUI64 when
@@ -122,13 +130,15 @@ impl TrustCenter {
         }
     }
 
-    /// A device is joining fresh: reset its link key state. The provisional key kept in
-    /// effect, if any, goes to the client so the device survives a stack restart.
-    pub fn begin_join(&mut self, aps_security: &mut ApsSecurity, eui64: Eui64) -> Option<Action> {
-        let key = self.reset_link_key_state(aps_security, eui64)?;
-        tracing::info!("Device {eui64:?} is joining with its provisional link key");
+    /// A device is joining fresh: reset its link key state. A provisional key kept in
+    /// effect is not stored: it is stored once the device verifies it. A verified key the
+    /// join removed is erased.
+    pub fn begin_join(&mut self, aps_security: &mut ApsSecurity, eui64: Eui64) -> Action {
+        if self.reset_link_key_state(aps_security, eui64).is_some() {
+            tracing::info!("Device {eui64:?} is joining with its provisional link key");
+        }
 
-        Some(Action::PersistLinkKey { ieee: eui64, key })
+        Action::LinkKeyChanged { ieee: eui64 }
     }
 
     /// Zigbee spec 4.6.3.2.2: a router notifies us that a device joined (or rejoined)
@@ -211,7 +221,7 @@ impl TrustCenter {
                     return actions;
                 }
 
-                actions.extend(self.begin_join(aps_security, device));
+                actions.push(self.begin_join(aps_security, device));
                 if !local {
                     actions.push(Action::MapAddress { nwk, eui64: device });
                 }
@@ -402,14 +412,14 @@ impl TrustCenter {
                 Some(true) => {
                     tracing::info!("Device {device:?} verified its trust center link key");
 
-                    // Persist only now that the device has proven possession (spec 4.7.3.3):
-                    // the pending key has been promoted to the device's active key.
-                    actions.push(Action::PersistLinkKey {
-                        ieee: device,
+                    // Stored only now that the device has proven possession (spec
+                    // 4.7.3.3): the pending key has been promoted to the device's key
+                    actions.push(Action::ConfirmLinkKey {
+                        destination: sender,
+                        device,
                         key: self.device_link_key(aps_security, device),
                     });
-
-                    APS_STATUS_SUCCESS
+                    return actions;
                 }
                 Some(false) => {
                     tracing::warn!("Verify key hash mismatch for {device:?}");

@@ -12,6 +12,7 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_zigbee::aps::frame::ApsUpdateDeviceStatus;
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkPayload};
 
+use core::sync::atomic::Ordering as AtomicOrdering;
 use core::time::Duration;
 use ziggurat_zigbee::nwk::commands::{
     Nwk802154AssociationStatus, NwkCommand, NwkEndDeviceTimeoutRequestCommand,
@@ -215,10 +216,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         short_address: Nwk,
         association_status: Ieee802154AssociationStatus,
     ) -> Ieee802154Frame<Payload> {
-        let (sequence_number, pan_id) = {
-            let core = self.core();
-            (core.mac.ieee802154_sequence_number, core.mac.pan_id)
-        };
+        let pan_id = self.core().nib.pan_id;
+        // Replaced when the frame is sent
+        let sequence_number = self.mac_sequence_number.load(AtomicOrdering::Relaxed);
 
         Ieee802154Frame::Command(Ieee802154CommandFrame {
             header: Ieee802154FrameHeader {
