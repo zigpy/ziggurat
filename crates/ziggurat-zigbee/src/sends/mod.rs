@@ -605,8 +605,9 @@ impl<F: SendFrame, E: From<SendFailure>> Sends<F, E> {
     }
 
     /// The source address match table the radio should hold.
-    pub fn poll_addresses(&self, address_map: &FlatMap<Eui64, Nwk>) -> SrcMatchTable {
-        self.unicasts.poll_addresses(address_map)
+    /// `short_address` is the address a device polls with besides its EUI64.
+    pub fn poll_addresses(&self, short_address: impl Fn(Eui64) -> Option<Nwk>) -> SrcMatchTable {
+        self.unicasts.poll_addresses(short_address)
     }
 
     /// Whether a device has a frame awaiting its poll under this exact address.

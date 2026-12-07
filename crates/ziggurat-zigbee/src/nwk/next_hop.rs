@@ -388,7 +388,8 @@ mod tests {
     use crate::nwk::activity::ActivityParams;
     use crate::nwk::commands::{NwkCommand, NwkRouteRecordCommand, NwkRouteRequestManyToOne};
     use crate::nwk::frame::{Nsdu, NwkFrameControl, NwkHeader, NwkPayload};
-    use crate::nwk::neighbors::{ChildDescriptor, Relationship};
+    use crate::nwk::neighbors::ChildDescriptor;
+    use crate::nwk::security::Authenticated;
 
     const OWN: Nwk = Nwk(0x0000);
     const CONCENTRATOR: Nwk = Nwk(0x1111);
@@ -429,11 +430,11 @@ mod tests {
                 device_type: NwkDeviceType::EndDevice,
                 rx_on_when_idle: false,
                 device_timeout: Some(Duration::from_secs(60)),
-                relationship: Relationship::Child,
             },
             None,
             NOW,
             ACTIVITY,
+            &Authenticated::new(CHILD_EUI64),
         );
         neighbors
     }

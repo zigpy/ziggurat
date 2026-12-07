@@ -459,7 +459,10 @@ impl<F: SendFrame, E: From<SendFailure>> Unicasts<F, E> {
         self.records.values().filter_map(Record::next_wake).min()
     }
 
-    pub(super) fn poll_addresses(&self, address_map: &FlatMap<Eui64, Nwk>) -> SrcMatchTable {
+    pub(super) fn poll_addresses(
+        &self,
+        short_address: impl Fn(Eui64) -> Option<Nwk>,
+    ) -> SrcMatchTable {
         let mut table = SrcMatchTable::default();
 
         for address in self.records.values().filter_map(Record::pending_for) {
@@ -467,8 +470,8 @@ impl<F: SendFrame, E: From<SendFailure>> Unicasts<F, E> {
                 Ieee802154Address::Eui64(eui64) => {
                     table.extended_addresses.insert(eui64);
 
-                    if let Some(nwk) = address_map.get(&eui64) {
-                        table.short_addresses.insert(*nwk);
+                    if let Some(nwk) = short_address(eui64) {
+                        table.short_addresses.insert(nwk);
                     }
                 }
                 Ieee802154Address::Nwk(nwk) => {

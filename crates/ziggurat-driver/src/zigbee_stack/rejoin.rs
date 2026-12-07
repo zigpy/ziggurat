@@ -15,17 +15,13 @@ use ziggurat_ieee_802154::{
 use ziggurat_nwk_join::discovery::ChannelMask;
 use ziggurat_nwk_join::{Action, RadioSetup, Rejoin, RejoinConfig, RejoinError, Rejoined};
 use ziggurat_phy::{RadioError, RadioPhy, TxFrame, TxResult};
-use ziggurat_zigbee::aps::frame::{
-    ApsCommandFrameCommand, ApsFrame, ApsStandardKeyType, ApsTransportKeyDescriptor,
-    parse_aps_frame,
-};
-use ziggurat_zigbee::aps::security::{AppliedKey, KeyAttributes};
+use ziggurat_zigbee::aps::security::KeyAttributes;
 use ziggurat_zigbee::constants::APS_SECURITY_TIMEOUT;
 use ziggurat_zigbee::nwk::commands::{
     NwkCommand, NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
     NwkRejoinCapabilityInformationPowerSource, NwkRejoinRequestCommand, NwkRejoinResponseCommand,
 };
-use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId, OutgoingNwkFrame};
+use ziggurat_zigbee::nwk::frame::{NwkFrame, OutgoingNwkFrame};
 use ziggurat_zigbee::zdp::{NodeDescReq, NodeDescRsp, ZdpCommand};
 
 use super::key_exchange::TRUST_CENTER_NWK;
@@ -396,18 +392,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Self::serialize_psdu(&frame).expect("a rejoin request fits in a frame")
     }
 
-    /// A beacon, for the scans of our rejoin.
-    pub(super) fn handle_rejoin_beacon(
-        &self,
-        frame: &Ieee802154Frame<&[u8]>,
-        channel: u8,
-        lqi: u8,
-    ) {
-        if let Some(active) = self.core().rejoin.as_mut() {
-            active.rejoin.handle_frame(frame, channel, lqi);
-        }
-    }
-
     /// Spec 3.6.1.6.1.2: a rejoin response counts only if it names us as its
     /// destination.
     #[allow(clippy::significant_drop_tightening)] // the rejoin is used under the core lock
@@ -441,61 +425,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 secured,
             );
         }
-        self.rejoin_wake.notify_one();
-    }
-
-    /// Spec 4.6.3.3: after a trust center rejoin, the trust center sends the network key
-    /// unsecured at the NWK layer, encrypted with the key-transport key of our link key
-    /// with it. Only our verified link key counts, never the well-known one.
-    pub(super) fn handle_rejoin_network_key(&self, aps_payload: &[u8]) {
-        let Ok(ApsFrame::EncryptedCommand(encrypted)) = parse_aps_frame(aps_payload) else {
-            return;
-        };
-
-        let mut guard = self.core();
-        let core = &mut *guard;
-        let trust_center = core.aib.trust_center_address;
-        if encrypted.aux_header.security_control.key_id != NwkSecurityHeaderKeyId::KeyTransportKey
-            || encrypted.aux_header.extended_source != Some(trust_center)
-        {
-            return;
-        }
-
-        let network_key = core.nib.nwk_security.network_key();
-        let unkeyed = ZigbeeCore::unkeyed_link_key(core.trust_center.as_ref(), trust_center);
-        let Some((command_frame, applied_key)) =
-            core.aib
-                .aps_security
-                .decrypt_command(trust_center, &encrypted, &network_key, unkeyed)
-        else {
-            tracing::warn!("Could not decrypt a key transport from the trust center");
-            return;
-        };
-        if applied_key != AppliedKey::Device {
-            return;
-        }
-
-        let ApsCommandFrameCommand::TransportKey(transport_key) = command_frame.command else {
-            return;
-        };
-        let ApsTransportKeyDescriptor::NetworkKey(descriptor) = transport_key.key_descriptor else {
-            return;
-        };
-        if transport_key.standard_key_type != ApsStandardKeyType::StandardNetworkKey
-            || descriptor.destination_address != self.state.ieee_address
-            || descriptor.source_address != trust_center
-        {
-            return;
-        }
-
-        // The rejoin may have ended since the caller checked
-        let Some(active) = core.rejoin.as_mut() else {
-            return;
-        };
-        active
-            .rejoin
-            .handle_network_key(descriptor.key, descriptor.sequence_number);
-        drop(guard);
         self.rejoin_wake.notify_one();
     }
 

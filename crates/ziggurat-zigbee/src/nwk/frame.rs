@@ -17,6 +17,7 @@ use educe::Educe;
 use crate::ParseError;
 use crate::constants::MAX_DEPTH;
 use crate::nwk::commands::NwkCommand;
+use crate::nwk::security::Authenticated;
 
 use crate::crypto::{DecryptionError, MIC_LENGTH, decrypt_ccm, encrypt_ccm, split_mic};
 
@@ -520,7 +521,7 @@ impl<'a> EncryptedNwkFrame<'a> {
 
     /// The ciphertext is copied into the payload of the decrypted frame and decrypted
     /// there.
-    pub fn decrypt(&self, key: &Key) -> Result<NwkFrame, DecryptionError> {
+    pub fn decrypt(&self, key: &Key) -> Result<(NwkFrame, Authenticated), DecryptionError> {
         let aux_header = self.get_modified_aux_header(NwkSecurityLevel::EncMic32);
         let nonce = self.get_nonce(&aux_header);
 
@@ -536,11 +537,17 @@ impl<'a> EncryptedNwkFrame<'a> {
         decrypt_ccm(key, &nonce, &auth_data, &mut plaintext, mic)?;
         let payload = NwkPayload::from_bytes(self.nwk_header.frame_control.frame_type, plaintext);
 
-        Ok(NwkFrame {
+        // The nonce names the device that secured the frame
+        let sender = aux_header
+            .extended_source
+            .or(self.nwk_header.source_ieee)
+            .expect("the nonce was built from it");
+        let frame = NwkFrame {
             nwk_header: self.nwk_header.clone(),
             aux_header: self.aux_header.clone(),
             payload,
-        })
+        };
+        Ok((frame, Authenticated::new(sender)))
     }
 }
 
@@ -723,7 +730,7 @@ mod test {
         assert_eq!(nwk_frame, expected_nwk_frame);
 
         let key = Key::from_hex("e8785a1ed5996b3ef715cb3fbdd69187");
-        let decrypted_nwk_frame = nwk_frame.decrypt(&key).unwrap();
+        let (decrypted_nwk_frame, _) = nwk_frame.decrypt(&key).unwrap();
 
         let expected_decrypted_nwk_frame = NwkFrame {
             nwk_header: expected_nwk_frame.nwk_header,
@@ -748,7 +755,8 @@ mod test {
         let mut frame = EncryptedNwkFrame::from_bytes(&bytes)
             .unwrap()
             .decrypt(&key)
-            .unwrap();
+            .unwrap()
+            .0;
 
         for length in 0..=MAX_NSDU_SIZE {
             frame.payload = NwkPayload::Opaque(Nsdu::from_slice(&vec![0; length]).unwrap());
@@ -810,7 +818,7 @@ mod test {
         assert_eq!(nwk_frame, expected_nwk_frame);
 
         let key = Key::from_hex("31908c7c51c2f01552bc90cc16e5443d");
-        let decrypted_nwk_frame = nwk_frame.decrypt(&key).unwrap();
+        let (decrypted_nwk_frame, _) = nwk_frame.decrypt(&key).unwrap();
 
         let expected_decrypted_nwk_frame = NwkFrame {
             nwk_header: expected_nwk_frame.nwk_header,

@@ -214,6 +214,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) fn poll_address(nib: &Nib, next_hop: Nwk) -> Option<Ieee802154Address> {
         nib.neighbors
             .sleepy_child_eui64(next_hop)
+            .or_else(|| nib.unauthenticated_children.sleepy_eui64(next_hop))
             .map(Ieee802154Address::Eui64)
     }
 

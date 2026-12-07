@@ -1,5 +1,5 @@
 use crate::runtime::Runtime;
-use crate::ziggurat_ieee_802154::{Ieee802154Address, Ieee802154CommandFrame};
+use crate::ziggurat_ieee_802154::Ieee802154Address;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::{RadioError, RadioPhy};
 
@@ -10,65 +10,6 @@ use super::{
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
-    /// 802.15.4 spec 6.7.3: a MAC Data Request extracts the oldest frame awaiting the
-    /// polling device. The poll doubles as the child keepalive (spec 3.6.10.4).
-    /// `acked_frame_pending` is the frame-pending bit the radio put in its ACK to the
-    /// poll.
-    pub(super) fn handle_data_request(
-        &self,
-        command_frame: &Ieee802154CommandFrame,
-        acked_frame_pending: bool,
-    ) {
-        // Polls during association use extended addressing (the device has no short
-        // address yet); joined children poll with their short address
-        let poll_source = command_frame.header.src_address;
-
-        let (source_eui64, source_nwk) = match poll_source {
-            Some(Ieee802154Address::Eui64(eui64)) => {
-                let nwk = self.core().nib.address_map.nwk_for(eui64);
-
-                (Some(eui64), nwk)
-            }
-            Some(Ieee802154Address::Nwk(nwk)) => {
-                let eui64 = self.core().nib.address_map.eui64_for(nwk);
-
-                (eui64, Some(nwk))
-            }
-            _ => return,
-        };
-
-        // Spec 3.6.10.4: a poll from a known device refreshes its keepalive deadline
-        let known_device = self.core().nib.neighbors.refresh_child_timeout(
-            source_eui64,
-            source_nwk,
-            self.core_now(),
-        );
-
-        // A device acked with frame-pending=0 is already asleep again; its frames wait
-        // for the next poll
-        let now = self.core_now();
-        let delivered = acked_frame_pending && {
-            let mut core = self.core();
-            let queued = core.sends.poll(source_eui64, source_nwk, now);
-            self.commit_sends(core);
-            queued
-        };
-
-        if delivered {
-            tracing::debug!("Delivering queued indirect frame to {poll_source:?}");
-        }
-
-        // Spec 3.6.10.4: polls from devices without a neighbor table entry are
-        // answered with an indirectly delivered leave, steering the stale child
-        // toward a rejoin
-        if !known_device
-            && !delivered
-            && let Some(nwk) = source_nwk
-        {
-            self.queue_leave_for_stale_child(nwk);
-        }
-    }
-
     /// Fail the frames awaiting a device's poll under `nwk`, and under `eui64` when
     /// given: it is no longer a child, or it rejoined.
     pub(super) fn drop_indirect_transactions(&self, eui64: Option<Eui64>, nwk: Nwk) {
@@ -80,7 +21,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Spec 3.6.10.4: a poll from a device with no neighbor table entry is answered
     /// with an indirectly delivered leave (request=1, rejoin=1), telling the stale
     /// child to re-attach through the rejoin path.
-    fn queue_leave_for_stale_child(&self, nwk: Nwk) {
+    pub(super) fn queue_leave_for_stale_child(&self, nwk: Nwk) {
         let destination = Ieee802154Address::Nwk(nwk);
 
         // One queued leave at a time, or every poll until extraction would add one
@@ -137,7 +78,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) async fn write_src_match_table(&self) -> Result<(), RadioError> {
         let table = {
             let core = self.core();
-            core.sends.poll_addresses(core.nib.address_map.map())
+            core.sends
+                .poll_addresses(|eui64| core.nib.poll_short_address(eui64))
         };
 
         if *self.src_match_written.lock() == table {
@@ -169,8 +111,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) async fn child_timeout_task(&self) {
         loop {
             self.evict_timed_out_children();
+            self.expire_unauthenticated_children();
 
-            let next_timeout = self.core().nib.neighbors.next_child_timeout();
+            let (keepalive, security_timer) = {
+                let core = self.core();
+                (
+                    core.nib.neighbors.next_child_timeout(),
+                    core.nib.unauthenticated_children.next_security_timer(),
+                )
+            };
+            let next_timeout = keepalive.into_iter().chain(security_timer).min();
             match next_timeout {
                 Some(deadline) => {
                     let _ = self
@@ -178,6 +128,27 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         .await;
                 }
                 None => self.maintenance_wake.notified().await,
+            }
+        }
+    }
+
+    /// Spec 3.6.1.4.1.1: delete the unauthenticated children whose SecurityTimer ran
+    /// out. A trust center may refuse a device by sending nothing (spec 4.6.3.2.2).
+    /// Nothing but the entry and the frames waiting for its poll was kept for it.
+    fn expire_unauthenticated_children(&self) {
+        let expired = self
+            .core()
+            .nib
+            .unauthenticated_children
+            .expire(self.core_now());
+
+        for entry in expired {
+            let (eui64, nwk) = (entry.child.eui64, entry.child.network_address);
+            tracing::warn!("Child {eui64:?} ({nwk:?}) did not authenticate in time, deleting it");
+
+            // A device that is our child after all keeps the frames that wait for it
+            if self.core().nib.neighbors.child(eui64).is_none() {
+                self.drop_indirect_transactions(Some(eui64), nwk);
             }
         }
     }

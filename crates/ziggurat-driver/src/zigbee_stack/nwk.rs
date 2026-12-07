@@ -21,6 +21,7 @@ use ziggurat_zigbee::nwk::frame::{
     OutgoingNwkFrame,
 };
 use ziggurat_zigbee::nwk::next_hop::{self, NextHop};
+use ziggurat_zigbee::nwk::security::Authenticated;
 use ziggurat_zigbee::sends::{Unicast as UnicastRecord, UnroutedUnicast};
 
 use super::{
@@ -34,7 +35,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// A device joined or rejoined as `nwk`: the address starts a new session. The
     /// mapping and the state it replaces change under one lock, so no send can be
     /// enqueued against the old session in between.
-    pub(super) fn update_nwk_eui64_mapping(&self, nwk: Nwk, eui64: Eui64) {
+    pub(super) fn update_nwk_eui64_mapping(
+        &self,
+        nwk: Nwk,
+        eui64: Eui64,
+        authenticated: &Authenticated,
+    ) {
         let mut core = self.core();
 
         // `nwk` belongs to another device, whose state must stay
@@ -42,7 +48,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         if core
             .nib
             .address_map
-            .update_mapping(network_address, eui64, nwk)
+            .update_mapping(network_address, eui64, nwk, authenticated)
         {
             drop(core);
             self.handle_address_conflict(nwk, AddrConflictSource::Local);
@@ -174,6 +180,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub fn handle_decrypted_frame(
         &self,
         nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
         sender_nwk: Nwk,
         lqi: u8,
         rssi: i8,
@@ -209,11 +216,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // its session state.
         if let Some(src_eui64) = nwk_frame.nwk_header.source_ieee {
             let source = nwk_frame.nwk_header.source;
-            let conflict =
-                self.core()
-                    .nib
-                    .address_map
-                    .update_mapping(network_address, src_eui64, source);
+            let conflict = self.core().nib.address_map.update_mapping(
+                network_address,
+                src_eui64,
+                source,
+                authenticated,
+            );
 
             if conflict {
                 self.handle_address_conflict(source, AddrConflictSource::Local);
@@ -301,7 +309,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     self.handle_route_request(nwk_frame, cmd.clone(), sender_nwk);
                 }
                 NwkCommand::RejoinRequest(cmd) => {
-                    self.handle_rejoin_request(nwk_frame, cmd.clone(), true, lqi);
+                    self.handle_rejoin_request(nwk_frame, cmd.clone(), Some(authenticated), lqi);
                 }
                 NwkCommand::RejoinResponse(cmd) => {
                     self.handle_rejoin_response(nwk_frame, cmd, true)

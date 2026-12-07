@@ -23,5 +23,9 @@ num_enum = { version = "0.7.6", default-features = false }
 once_cell = { version = "1", default-features = false, features = ["race", "alloc"] }
 thiserror = { version = "2.0.20", default-features = false }
 
+[features]
+# Lets other crates' tests create proofs of authentication
+test-support = []
+
 [dev-dependencies]
 hex-literal = "1.1.0"

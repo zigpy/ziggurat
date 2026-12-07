@@ -7,7 +7,7 @@ use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::nwk::NwkDeviceType;
-use ziggurat_zigbee::nwk::neighbors::{ChildDescriptor, Relationship};
+use ziggurat_zigbee::nwk::neighbors::ChildDescriptor;
 use ziggurat_zigbee::zcl::application::Application;
 
 use super::{
@@ -297,7 +297,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         rx_on_when_idle,
                         device_timeout: (device_type == NwkDeviceType::EndDevice)
                             .then(|| timeout.unwrap_or(RESTORED_CHILD_TIMEOUT)),
-                        relationship: Relationship::Child,
                     },
                     now,
                     activity,
@@ -305,13 +304,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 let network_address = core.nib.network_address;
                 core.nib
                     .address_map
-                    .update_mapping(network_address, ieee, nwk);
+                    .restore_mapping(network_address, ieee, nwk);
             }
             Persisted::Address { ieee, nwk } => {
                 let network_address = core.nib.network_address;
                 core.nib
                     .address_map
-                    .update_mapping(network_address, ieee, nwk);
+                    .restore_mapping(network_address, ieee, nwk);
             }
             Persisted::Route {
                 destination,

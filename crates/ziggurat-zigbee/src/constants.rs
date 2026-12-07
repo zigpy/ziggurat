@@ -276,6 +276,8 @@ tunables! {
     transaction_persistence_time: Duration = Duration::from_millis(7680),
     max_source_route: u8 = 12,
     max_children: u8 = 32,
+    /// How many devices may be attaching to us without the network key at once.
+    max_unauthenticated_children: u8 = 16,
 
     /// Trust center policy: allow an unsecured (trust center) rejoin from a device that
     /// has not established a unique link key. Off by default — such a rejoin

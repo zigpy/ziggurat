@@ -3,6 +3,8 @@ use crate::flat_map::FlatMap;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 
 use crate::nwk::neighbors::Neighbors;
+use crate::nwk::security::Authenticated;
+use crate::nwk::unauthenticated_children::UnauthenticatedChildren;
 
 /// The EUI64-to-network-address map (the spec's `nwkAddressMap`), with the invariant
 /// that a network address has a single owner.
@@ -38,10 +40,25 @@ impl AddressMap {
             .filter(move |&(_, nwk)| nwk != own_address)
     }
 
-    /// Record a mapping learned from a frame. Returns true when the network address
-    /// is already claimed by a second IEEE address — an address conflict
-    /// (spec 3.6.1.10.2); the mapping is left untouched in that case.
-    pub fn update_mapping(&mut self, own_address: Nwk, eui64: Eui64, nwk: Nwk) -> bool {
+    /// Record a mapping learned from an authenticated frame. Returns true when the
+    /// network address is already claimed by a second IEEE address — an address
+    /// conflict (spec 3.6.1.10.2); the mapping is left untouched in that case.
+    pub fn update_mapping(
+        &mut self,
+        own_address: Nwk,
+        eui64: Eui64,
+        nwk: Nwk,
+        _authenticated: &Authenticated,
+    ) -> bool {
+        self.insert_mapping(own_address, eui64, nwk)
+    }
+
+    /// Restore a mapping the client stored, like [`Self::update_mapping`].
+    pub fn restore_mapping(&mut self, own_address: Nwk, eui64: Eui64, nwk: Nwk) -> bool {
+        self.insert_mapping(own_address, eui64, nwk)
+    }
+
+    fn insert_mapping(&mut self, own_address: Nwk, eui64: Eui64, nwk: Nwk) -> bool {
         if self.map.get(&eui64) == Some(&nwk) {
             return false;
         }
@@ -70,26 +87,33 @@ impl AddressMap {
                 .any(|(&other_eui64, &other_nwk)| other_nwk == nwk && other_eui64 != eui64)
     }
 
-    /// The network address for a joining device: its previous one if it has joined
-    /// before, otherwise a fresh unused one.
+    /// The network address for a joining device: the one it is attaching with already,
+    /// its previous one if it has joined before, otherwise a fresh unused one.
     pub fn allocate(
         &self,
         own_address: Nwk,
         eui64: Eui64,
         neighbors: &Neighbors,
+        unauthenticated_children: &UnauthenticatedChildren,
         candidates: impl Iterator<Item = Nwk>,
     ) -> Nwk {
-        self.nwk_for(eui64)
-            .unwrap_or_else(|| self.generate_unused(own_address, neighbors, candidates))
+        unauthenticated_children
+            .child(eui64)
+            .map(|entry| entry.child.network_address)
+            .or_else(|| self.nwk_for(eui64))
+            .unwrap_or_else(|| {
+                self.generate_unused(own_address, neighbors, unauthenticated_children, candidates)
+            })
     }
 
     /// The first candidate address that lies in the assigned range (0x0001-0xFFF7)
-    /// and is not in use by us, the map, or the neighbor table. The candidate stream
-    /// is the caller's randomness.
+    /// and is not in use by us, the map, the neighbor table, or a device attaching to
+    /// us. The candidate stream is the caller's randomness.
     pub fn generate_unused(
         &self,
         own_address: Nwk,
         neighbors: &Neighbors,
+        unauthenticated_children: &UnauthenticatedChildren,
         mut candidates: impl Iterator<Item = Nwk>,
     ) -> Nwk {
         candidates
@@ -99,6 +123,7 @@ impl AddressMap {
                     && candidate != own_address
                     && !self.map.values().any(|&nwk| nwk == candidate)
                     && !neighbors.has_network_address(candidate)
+                    && !unauthenticated_children.has_network_address(candidate)
             })
             .expect("Candidate address stream ended")
     }

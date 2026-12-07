@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::flat_map::Entry;
+use ziggurat_zigbee::nwk::security::Authenticated;
 
 use super::TrafficClass;
 use super::{
@@ -499,6 +500,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub fn handle_encrypted_aps_command_frame(
         &self,
         nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
         encrypted_command_frame: &EncryptedApsCommandFrame,
     ) {
         let Some(extended_source) = encrypted_command_frame.aux_header.extended_source else {
@@ -525,6 +527,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 self.note_replay_floor(extended_source, applied_key);
                 self.handle_aps_command_frame(
                     nwk_frame,
+                    authenticated,
                     &command_frame,
                     Some(extended_source),
                     Some(applied_key),
@@ -549,6 +552,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub fn handle_aps_command_frame(
         &self,
         nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
         command_frame: &ApsCommandFrame,
         aps_source_ieee: Option<Eui64>,
         // Which key decrypted this command, when it was APS-secured.
@@ -569,7 +573,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
             ApsCommandFrameCommand::UpdateDevice(cmd) => {
                 if is_trust_center {
-                    self.handle_update_device(nwk_frame, cmd, aps_source_ieee.is_some());
+                    self.handle_update_device(
+                        nwk_frame,
+                        authenticated,
+                        cmd,
+                        aps_source_ieee.is_some(),
+                    );
                 } else {
                     tracing::debug!("Ignoring update-device from {source:?}: not the trust center");
                 }
@@ -581,6 +590,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 if is_trust_center {
                     self.handle_request_key(
                         nwk_frame,
+                        authenticated,
                         command_frame,
                         cmd,
                         aps_source_ieee,
@@ -598,7 +608,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
             ApsCommandFrameCommand::VerifyKey(cmd) => {
                 if is_trust_center {
-                    self.handle_verify_key(nwk_frame, cmd);
+                    self.handle_verify_key(nwk_frame, authenticated, cmd);
                 } else {
                     tracing::debug!("Ignoring verify-key from {source:?}: not the trust center");
                 }

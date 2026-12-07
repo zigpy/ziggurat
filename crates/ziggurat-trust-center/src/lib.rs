@@ -150,12 +150,16 @@ impl TrustCenter {
 
     /// The key a factory-new joiner shares with us before any key exchange: its
     /// provisional install-code key if one was registered, otherwise the well-known
-    /// key. A joiner never holds a seed-derived key yet.
+    /// key. A joiner never holds a seed-derived key yet, nor a key it was issued before:
+    /// those stay stored until the join is admitted.
     pub fn join_link_key(&self, aps_security: &ApsSecurity, eui64: Eui64) -> Key {
-        aps_security.device_key(eui64).map_or_else(
-            || aps_security.global_link_key().clone(),
-            |link_key| link_key.key.clone(),
-        )
+        aps_security
+            .device_key(eui64)
+            .filter(|link_key| link_key.attributes == KeyAttributes::Provisional)
+            .map_or_else(
+                || aps_security.global_link_key().clone(),
+                |link_key| link_key.key.clone(),
+            )
     }
 
     /// Whether a device shares a key with us other than the well-known one. With a

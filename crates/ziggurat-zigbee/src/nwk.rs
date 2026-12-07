@@ -9,6 +9,7 @@ pub mod neighbors;
 pub mod next_hop;
 pub mod routing;
 pub mod security;
+pub mod unauthenticated_children;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NwkDeviceType {

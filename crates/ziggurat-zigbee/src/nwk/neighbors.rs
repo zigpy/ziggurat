@@ -6,6 +6,7 @@ use crate::Instant;
 use crate::nwk::activity::{Activity, ActivityParams, take_decay_steps};
 use crate::nwk::commands::{NwkLinkStatus, NwkLinkStatusCommand};
 use crate::nwk::frame::NwkHeader;
+use crate::nwk::security::Authenticated;
 use crate::ring_buffer::RingBuffer;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
@@ -144,10 +145,7 @@ impl TableEntry {
     }
 
     pub const fn is_child(&self) -> bool {
-        matches!(
-            self.relationship,
-            Relationship::Child | Relationship::UnauthenticatedChild
-        )
+        matches!(self.relationship, Relationship::Child)
     }
 
     /// Take the link to a router child as symmetric: its outgoing cost becomes the
@@ -171,7 +169,7 @@ pub enum Relationship {
     Sibling = 0x02,
     NoneOfTheAbove = 0x03, // NotParentChildOrSibling?
     PreviousChild = 0x04,
-    UnauthenticatedChild = 0x05,
+    // 0x05, an unauthenticated child, is kept apart in `UnauthenticatedChildren`
     UnauthorizedChildWithRelayAllowed = 0x06,
     LostChild = 0x07,
     AddressConflictChild = 0x08,
@@ -180,14 +178,13 @@ pub enum Relationship {
 
 /// The attachment-time identity of a joining or rejoining child, for
 /// [`Neighbors::upsert_child`], or of the parent we joined through.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildDescriptor {
     pub eui64: Eui64,
     pub network_address: Nwk,
     pub device_type: NwkDeviceType,
     pub rx_on_when_idle: bool,
     pub device_timeout: Option<Duration>,
-    pub relationship: Relationship,
 }
 
 /// A snapshot of the radio link to one neighbor, for routing cost computations.
@@ -330,10 +327,7 @@ impl Neighbors {
         self.table.values().find_map(|entry| {
             if entry.network_address == nwk
                 && matches!(entry.device_type, NwkDeviceType::EndDevice)
-                && matches!(
-                    entry.relationship,
-                    Relationship::Child | Relationship::UnauthenticatedChild
-                )
+                && entry.relationship == Relationship::Child
             {
                 Some(entry.extended_address)
             } else {
@@ -619,22 +613,21 @@ impl Neighbors {
     /// are refreshed even on existing entries: a device may re-attach with different
     /// capabilities (e.g. re-flashed from router to end device). `lqi` is the link
     /// quality of the frame the child attached with, if known.
+    /// Only an authenticated frame may make a device our child (spec 4.3.1.2 step 8).
     pub fn upsert_child(
         &mut self,
         child: ChildDescriptor,
         lqi: Option<u8>,
         now: Instant,
         activity: ActivityParams,
+        _authenticated: &Authenticated,
     ) {
         let eui64 = child.eui64;
-        let authenticated = child.relationship == Relationship::Child;
         self.changed_children.push(eui64);
-        self.upsert(child, now, Some(now), activity);
+        self.upsert(child, Relationship::Child, now, Some(now), activity);
 
-        // Only a frame secured with the network key may give a link: a NWK-secured
-        // rejoin here. Any other child gets its link from its first NWK-secured frame
-        // instead (`note_nwk_secured_frame`).
-        if authenticated && let Some(lqi) = lqi {
+        // The child authenticated with this frame, so it may give a link
+        if let Some(lqi) = lqi {
             self.table
                 .get_mut(&eui64)
                 .expect("the child was just added")
@@ -665,9 +658,8 @@ impl Neighbors {
             device_type,
             rx_on_when_idle: true,
             device_timeout: None,
-            relationship: Relationship::Parent,
         };
-        self.upsert(parent, now, Some(now), activity);
+        self.upsert(parent, Relationship::Parent, now, Some(now), activity);
 
         // A link quality measured while joining, so our link status lists it at once
         self.table
@@ -685,12 +677,13 @@ impl Neighbors {
         now: Instant,
         activity: ActivityParams,
     ) {
-        self.upsert(child, now, None, activity);
+        self.upsert(child, Relationship::Child, now, None, activity);
     }
 
     fn upsert(
         &mut self,
         child: ChildDescriptor,
+        relationship: Relationship,
         now: Instant,
         attached_at: Option<Instant>,
         activity: ActivityParams,
@@ -730,7 +723,7 @@ impl Neighbors {
         entry.rx_on_when_idle = child.rx_on_when_idle;
         entry.device_timeout = child.device_timeout;
         entry.timeout_at = child.device_timeout.map(|timeout| now + timeout);
-        entry.relationship = child.relationship;
+        entry.relationship = relationship;
     }
 
     /// Remove a neighbor. Returns whether it was our child.
@@ -748,30 +741,6 @@ impl Neighbors {
     /// The entry of `eui64`, if it is our child.
     pub fn child(&self, eui64: Eui64) -> Option<&TableEntry> {
         self.table.get(&eui64).filter(|entry| entry.is_child())
-    }
-
-    /// The address of a child that joined but has no network key yet. Only such a
-    /// child may be sent the key the trust center tunnels to it (spec 4.6.3.2.1).
-    pub fn unauthenticated_child_nwk(&self, eui64: Eui64) -> Option<Nwk> {
-        self.table
-            .get(&eui64)
-            .filter(|entry| entry.relationship == Relationship::UnauthenticatedChild)
-            .map(|entry| entry.network_address)
-    }
-
-    /// Spec 4.3.1.2 step 8: a frame from `eui64` passed NWK security processing, so
-    /// an unauthenticated child entry for it becomes a child. A router child also gets
-    /// a symmetric link, measured from the frame's `lqi`. Returns whether the entry
-    /// was promoted.
-    pub fn note_nwk_secured_frame(&mut self, eui64: Eui64, lqi: u8, now: Instant) -> bool {
-        match self.table.get_mut(&eui64) {
-            Some(entry) if entry.relationship == Relationship::UnauthenticatedChild => {
-                entry.relationship = Relationship::Child;
-                entry.assume_symmetric_link(lqi, now);
-                true
-            }
-            _ => false,
-        }
     }
 
     /// Whether any router neighbor has established a bidirectional link with us,
@@ -1125,11 +1094,11 @@ mod test {
                 device_type,
                 rx_on_when_idle: false,
                 device_timeout: Some(Duration::from_secs(60)),
-                relationship: Relationship::Child,
             },
             None,
             Instant::from_micros(0),
             ACTIVITY,
+            &Authenticated::new(Eui64([0; 8])),
         );
         neighbors
     }
@@ -1515,11 +1484,11 @@ mod test {
                 device_type: NwkDeviceType::Router,
                 rx_on_when_idle: true,
                 device_timeout: None,
-                relationship: Relationship::Child,
             },
             None,
             now,
             ACTIVITY,
+            &Authenticated::new(Eui64([0; 8])),
         );
 
         // A new router's link status from that address: the receive path records the
@@ -1624,7 +1593,6 @@ mod test {
                 device_type: NwkDeviceType::Router,
                 rx_on_when_idle: true,
                 device_timeout: None,
-                relationship: Relationship::Child,
             },
             created,
             ACTIVITY,
@@ -1657,11 +1625,11 @@ mod test {
                 device_type: NwkDeviceType::Router,
                 rx_on_when_idle: true,
                 device_timeout: Some(Duration::from_secs(30)),
-                relationship: Relationship::Child,
             },
             None,
             Instant::from_micros(0),
             ACTIVITY,
+            &Authenticated::new(Eui64([0; 8])),
         );
 
         assert_eq!(
@@ -1678,70 +1646,8 @@ mod test {
         assert_eq!(neighbors.next_child_timeout(), None);
     }
 
-    fn relationship_of(neighbors: &Neighbors, eui64: Eui64) -> Relationship {
-        neighbors
-            .entries()
-            .find(|entry| entry.extended_address == eui64)
-            .unwrap()
-            .relationship
-    }
-
     #[test]
-    fn test_nwk_secured_frame_authenticates_unauthenticated_child() {
-        let eui64 = Eui64::from_hex("00:11:22:33:44:55:66:77");
-        let mut neighbors = Neighbors::default();
-        neighbors.upsert_child(
-            ChildDescriptor {
-                eui64,
-                network_address: CHILD_NWK,
-                device_type: NwkDeviceType::EndDevice,
-                rx_on_when_idle: false,
-                device_timeout: Some(Duration::from_secs(60)),
-                relationship: Relationship::UnauthenticatedChild,
-            },
-            None,
-            Instant::from_micros(0),
-            ACTIVITY,
-        );
-
-        // Still a child for parent duties while unauthenticated
-        assert_eq!(neighbors.end_device_child_eui64(CHILD_NWK), Some(eui64));
-        assert_eq!(
-            relationship_of(&neighbors, eui64),
-            Relationship::UnauthenticatedChild
-        );
-
-        assert!(neighbors.note_nwk_secured_frame(eui64, 200, Instant::from_micros(0)));
-        assert_eq!(relationship_of(&neighbors, eui64), Relationship::Child);
-
-        // Already authenticated: nothing left to promote
-        assert!(!neighbors.note_nwk_secured_frame(eui64, 200, Instant::from_micros(0)));
-        assert_eq!(relationship_of(&neighbors, eui64), Relationship::Child);
-
-        // Associating again makes it unauthenticated until its next secured frame
-        neighbors.upsert_child(
-            ChildDescriptor {
-                eui64,
-                network_address: CHILD_NWK,
-                device_type: NwkDeviceType::EndDevice,
-                rx_on_when_idle: false,
-                device_timeout: Some(Duration::from_secs(60)),
-                relationship: Relationship::UnauthenticatedChild,
-            },
-            None,
-            Instant::from_micros(0),
-            ACTIVITY,
-        );
-        assert_eq!(
-            relationship_of(&neighbors, eui64),
-            Relationship::UnauthenticatedChild
-        );
-        assert!(neighbors.note_nwk_secured_frame(eui64, 200, Instant::from_micros(0)));
-        assert_eq!(relationship_of(&neighbors, eui64), Relationship::Child);
-    }
-
-    #[test]
-    fn test_router_child_gets_a_link_only_from_a_nwk_secured_frame() {
+    fn test_router_child_gets_a_link_from_its_attaching_frame() {
         let eui64 = Eui64::from_hex("00:11:22:33:44:55:66:77");
         let now = Instant::from_micros(0);
         let mut neighbors = Neighbors::default();
@@ -1752,36 +1658,16 @@ mod test {
                 device_type: NwkDeviceType::Router,
                 rx_on_when_idle: true,
                 device_timeout: None,
-                relationship: Relationship::UnauthenticatedChild,
             },
             Some(200),
             now,
             ACTIVITY,
+            &Authenticated::new(Eui64([0; 8])),
         );
 
-        // An unsecured association or rejoin gives no link
-        assert_eq!(neighbors.link(CHILD_NWK).unwrap().outgoing_cost, 0);
-
-        assert!(neighbors.note_nwk_secured_frame(eui64, 200, now));
         assert_eq!(
             neighbors.link(CHILD_NWK).unwrap().outgoing_cost,
             lqi_to_link_cost(200)
         );
-    }
-
-    #[test]
-    fn test_nwk_secured_frame_leaves_other_neighbors_alone() {
-        let child = Eui64::from_hex("00:11:22:33:44:55:66:77");
-        let mut neighbors = neighbors_with(NwkDeviceType::Router);
-
-        // Unknown senders gain no entry, and authenticated children stay children
-        assert!(!neighbors.note_nwk_secured_frame(
-            Eui64::from_hex("88:99:aa:bb:cc:dd:ee:ff"),
-            200,
-            Instant::from_micros(0)
-        ));
-        assert!(!neighbors.note_nwk_secured_frame(child, 200, Instant::from_micros(0)));
-        assert_eq!(neighbors.entries().count(), 1);
-        assert_eq!(relationship_of(&neighbors, child), Relationship::Child);
     }
 }

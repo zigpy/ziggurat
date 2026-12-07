@@ -1,8 +1,6 @@
 use crate::ziggurat_ieee_802154::{Ieee802154Address, Ieee802154Frame, ParseError};
 
 use crate::runtime::{Elapsed, RtInstant, Runtime, Spawn};
-use abstract_bits::AbstractBits;
-use arbitrary_int::prelude::*;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_phy::{
     ExclusiveRadio, RadioConfig, RadioError, RadioPhy, Receiver, RxFrame, TxFrame, TxResult,
@@ -11,7 +9,6 @@ use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
 use ziggurat_zigbee::aps::key_exchange::TrustCenterKeyExchange;
 use ziggurat_zigbee::aps::security::AppliedKey;
-use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::zcl::application::Application;
 use ziggurat_zigbee::zdp::descriptors::Descriptors;
 
@@ -31,6 +28,7 @@ use ziggurat_zigbee::debouncer::Debouncer;
 use ziggurat_zigbee::flat_map::FlatMap;
 use ziggurat_zigbee::nwk::activity::ActivityParams;
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
+use ziggurat_zigbee::nwk::unauthenticated_children::UnauthenticatedChildren;
 
 mod address_conflicts;
 mod aps;
@@ -49,6 +47,9 @@ mod send_handle;
 mod sends;
 mod tasklets;
 mod trust_center;
+mod unauthenticated;
+
+use unauthenticated::Unauthenticated;
 mod zcl;
 mod zdp;
 
@@ -393,6 +394,9 @@ pub struct Nib {
 
     /// The neighbor table: link quality accounting, link status digestion, aging
     pub neighbors: Neighbors,
+    /// The devices attaching to us without the network key, kept apart from the
+    /// neighbor table and the address map until their first secured frame
+    pub unauthenticated_children: UnauthenticatedChildren,
     /// When the next link status broadcast is due
     pub link_status_debouncer: Debouncer,
     /// How many more link status periods last `fast_link_status_period`
@@ -427,6 +431,22 @@ impl Nib {
     pub const fn next_sequence_number(&mut self) -> u8 {
         self.sequence_number = self.sequence_number.wrapping_add(1);
         self.sequence_number
+    }
+
+    /// The short address a device polls with. A device attaching to us polls with the
+    /// one we gave it, which the address map does not know yet.
+    pub fn poll_short_address(&self, eui64: Eui64) -> Option<Nwk> {
+        self.unauthenticated_children
+            .child(eui64)
+            .map(|entry| entry.child.network_address)
+            .or_else(|| self.address_map.nwk_for(eui64))
+    }
+
+    /// The device that polls with `nwk`.
+    pub fn poll_source_eui64(&self, nwk: Nwk) -> Option<Eui64> {
+        self.unauthenticated_children
+            .eui64_for(nwk)
+            .or_else(|| self.address_map.eui64_for(nwk))
     }
 }
 
@@ -631,6 +651,7 @@ impl State {
                     device_type: config.device_type,
                     tx_total: 0,
                     neighbors: Neighbors::default(),
+                    unauthenticated_children: UnauthenticatedChildren::default(),
                     link_status_debouncer: Debouncer::default(),
                     fast_link_statuses: 0,
                     gratuitous_link_status_at: None,
@@ -1286,7 +1307,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 ziggurat_ieee_802154::Ieee802154Frame::Beacon(_)
             ) {
                 // Allow through all IEEE 802.15.4 beacon frames
-                self.handle_rejoin_beacon(&ieee802154_frame, packet.channel, packet.lqi);
+                self.handle_rejoin_beacon(
+                    Unauthenticated::new(&ieee802154_frame),
+                    packet.channel,
+                    packet.lqi,
+                );
             } else if ieee802154_frame.header().src_address
                 == Some(Ieee802154Address::Nwk(self.core().nib.network_address))
             {
@@ -1303,11 +1328,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         packet.timestamp_us,
                     );
 
-                    if maybe_nwk_frame.is_none() {
+                    let Some((nwk_frame, authenticated)) = maybe_nwk_frame else {
                         continue;
-                    }
-
-                    let nwk_frame = maybe_nwk_frame.unwrap();
+                    };
 
                     let Some(aps_payload) = nwk_frame.payload.as_opaque() else {
                         continue;
@@ -1343,11 +1366,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                                 continue;
                             }
                             Ok(ApsFrame::Command(cmd)) => {
-                                self.handle_aps_command_frame(&nwk_frame, &cmd, None, None);
+                                self.handle_aps_command_frame(
+                                    &nwk_frame,
+                                    &authenticated,
+                                    &cmd,
+                                    None,
+                                    None,
+                                );
                                 continue;
                             }
                             Ok(ApsFrame::EncryptedCommand(encrypted_cmd)) => {
-                                self.handle_encrypted_aps_command_frame(&nwk_frame, &encrypted_cmd);
+                                self.handle_encrypted_aps_command_frame(
+                                    &nwk_frame,
+                                    &authenticated,
+                                    &encrypted_cmd,
+                                );
                                 continue;
                             }
                             Err(e) => {
@@ -1408,10 +1441,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 }
                 ziggurat_ieee_802154::Ieee802154Frame::Ack(_ack_frame) => {}
                 ziggurat_ieee_802154::Ieee802154Frame::Beacon(beacon_frame) => {
-                    self.handle_beacon(&beacon_frame, packet.channel, packet.lqi, packet.rssi);
+                    self.handle_beacon(
+                        Unauthenticated::new(&beacon_frame),
+                        packet.channel,
+                        packet.lqi,
+                        packet.rssi,
+                    );
                 }
                 ziggurat_ieee_802154::Ieee802154Frame::Command(command_frame) => {
-                    self.process_802154_command_frame(&command_frame, packet.acked_frame_pending);
+                    self.handle_mac_command(
+                        Unauthenticated::new(&command_frame),
+                        packet.acked_frame_pending,
+                    );
                 }
             }
         }
@@ -1610,7 +1651,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     async fn reconfigure_radio(&self, setup: &RadioSetup) -> Result<(), RadioError> {
         let (config, table) = {
             let core = self.core();
-            let table = core.sends.poll_addresses(core.nib.address_map.map());
+            let table = core
+                .sends
+                .poll_addresses(|eui64| core.nib.poll_short_address(eui64));
 
             let config = RadioConfig {
                 channel: setup.channel,
@@ -1675,59 +1718,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             tracing::info!("Radio reprogrammed, resuming normal operation");
         }
-    }
-
-    /// Decode a received beacon and, if a network scan is in flight, collect it into
-    /// the scan's outbox for the collector to drain. Beacons received outside a scan
-    /// are dropped.
-    fn handle_beacon(
-        &self,
-        beacon: &ziggurat_ieee_802154::Ieee802154BeaconFrame,
-        channel: u8,
-        lqi: u8,
-        rssi: i8,
-    ) {
-        // Skip the decode entirely when no scan is collecting.
-        if !self.scan_active.load(AtomicOrdering::Relaxed) {
-            return;
-        }
-        self.scan_beacon_frames
-            .fetch_add(1, AtomicOrdering::Relaxed);
-
-        let payload = match ZigbeeBeacon::from_abstract_bytes(&beacon.beacon_payload) {
-            Ok(payload) => payload,
-            Err(e) => {
-                tracing::debug!("Ignoring non-Zigbee beacon: {e:?}");
-                return;
-            }
-        };
-
-        let source = match beacon.header.src_address {
-            Some(Ieee802154Address::Nwk(nwk)) => Some(nwk),
-            Some(Ieee802154Address::Eui64(_)) | None => None,
-        };
-        let Some(pan_id) = beacon.header.src_pan_id else {
-            return;
-        };
-
-        let network_beacon = NetworkBeacon {
-            channel,
-            source,
-            pan_id,
-            extended_pan_id: payload.extended_pan_id,
-            permit_joining: beacon.superframe_specification.association_permit,
-            stack_profile: payload.stack_profile.value(),
-            protocol_version: payload.protocol_version.value(),
-            router_capacity: payload.router_capacity,
-            end_device_capacity: payload.end_device_capacity,
-            device_depth: payload.device_depth.value(),
-            update_id: payload.update_id,
-            lqi,
-            rssi,
-        };
-
-        self.scan_beacons.lock().push_back(network_beacon);
-        self.scan_beacon_wake.notify_one();
     }
 
     /// Open the beacon-collection window for an active scan. The scan state serves one

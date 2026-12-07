@@ -11,10 +11,8 @@ use ziggurat_zigbee::aps::frame::{
     ApsCommandFrame, ApsCommandFrameCommand, ApsRemoveDeviceCommandFrame, ApsTunnelCommandFrame,
     ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus,
 };
-use ziggurat_zigbee::constants::APS_SECURITY_TIMEOUT;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand};
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
-use ziggurat_zigbee::nwk::neighbors::Relationship;
 
 use super::key_exchange::{TRUST_CENTER_NWK, aps_command_control};
 use super::{Confirm, NwkSecurityMode, SendMode, TxPolicy, Unicast, ZigbeeCore, ZigbeeStack};
@@ -100,9 +98,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    /// A remote trust center tunnels the network key for a child that joined through us.
-    /// It is relayed, unsecured at the NWK layer, while the child is still
-    /// unauthenticated, and the join is announced once it is relayed.
+    /// A remote trust center tunnels the network key for a device attaching through us.
+    /// It is relayed unsecured at the NWK layer: the device has no network key yet.
     pub(super) fn handle_tunnel(
         &self,
         nwk_frame: &NwkFrame,
@@ -120,10 +117,23 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         let eui64 = tunnel.destination_address;
-        let Some(child) = self.core().nib.neighbors.unauthenticated_child_nwk(eui64) else {
+        let Some(child) = self
+            .core()
+            .nib
+            .unauthenticated_children
+            .child(eui64)
+            .map(|entry| entry.child.network_address)
+        else {
             tracing::warn!("Ignoring a tunnel command for {eui64:?}: not a joining child");
             return;
         };
+
+        // Spec 3.6.1.4.1.1: the child's authorization goes on
+        let now = self.core_now();
+        self.core()
+            .nib
+            .unauthenticated_children
+            .reset_security_timer(eui64, now);
 
         let network_address = self.core().nib.network_address;
         let frame = self
@@ -136,70 +146,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             policy: TxPolicy::STACK_CRITICAL,
             confirm: Confirm::OnHandoff,
         });
-        let handle = match sent {
-            Ok(handle) => handle,
-            Err(err) => {
-                tracing::warn!("Failed to relay the network key to {eui64:?}: {err}");
-                return;
-            }
-        };
-
-        let stack = self
-            .self_weak
-            .upgrade()
-            .expect("Unable to upgrade self reference");
-        self.push_tasklet(async move {
-            if let Err(err) = handle.delivered().await {
-                tracing::warn!("Relayed network key to {eui64:?} was not delivered ({err})");
-                return;
-            }
-            stack.announce_join(child, eui64);
-        });
-    }
-
-    /// Spec 4.6.3.2.1: report a child without the network key to a remote trust center,
-    /// and remove the child unless the trust center authorizes it in time.
-    pub(super) fn report_unauthenticated_child(
-        &self,
-        trust_center: Eui64,
-        nwk: Nwk,
-        eui64: Eui64,
-        status: ApsUpdateDeviceStatus,
-    ) {
-        self.send_update_device(trust_center, nwk, eui64, status);
-
-        let attached_at = self
-            .core()
-            .nib
-            .neighbors
-            .child(eui64)
-            .and_then(|entry| entry.attached_at);
-        let stack = self
-            .self_weak
-            .upgrade()
-            .expect("Unable to upgrade self reference");
-        // The trust center sends the key through us, and the child's first NWK-secured
-        // frame authenticates it. A trust center may refuse a child by sending nothing
-        // (spec 4.6.3.2.2). The wait is twice the child's own, so a key that comes at
-        // the end of that still leaves the child time to send a frame.
-        self.push_tasklet(async move {
-            R::sleep(APS_SECURITY_TIMEOUT * 2).await;
-
-            // A later attachment of the same device has a timer of its own
-            let unauthorized = stack
-                .core()
-                .nib
-                .neighbors
-                .child(eui64)
-                .is_some_and(|entry| {
-                    entry.relationship == Relationship::UnauthenticatedChild
-                        && entry.attached_at == attached_at
-                });
-            if unauthorized {
-                tracing::warn!("The trust center did not authorize our child {eui64:?}");
-                stack.remove_child(eui64);
-            }
-        });
+        if let Err(err) = sent {
+            tracing::warn!("Failed to relay the network key to {eui64:?}: {err}");
+        }
     }
 
     /// Spec 4.6.3.6.2: the trust center asks us to remove one of our children, or
@@ -228,6 +177,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.leave_on_request(false, false, None);
             return;
         }
+        // A device still attaching has no network key to read a leave with
+        let unauthenticated = self.core().nib.unauthenticated_children.remove(target);
+        if let Some(entry) = unauthenticated {
+            tracing::info!("The trust center refuses the joining device {target:?}");
+            self.drop_indirect_transactions(Some(target), entry.child.network_address);
+            return;
+        }
         if self.core().nib.neighbors.child(target).is_none() {
             tracing::warn!("Ignoring a remove device for {target:?}: not our child");
             return;
@@ -237,25 +193,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.remove_child(target);
     }
 
-    /// Spec 3.6.1.11.2: remove a child from the network for good. An authenticated
-    /// child is asked to leave, and forgotten once the request is out. An
-    /// unauthenticated child has no network key to read the request with, so it is
-    /// forgotten at once.
+    /// Spec 3.6.1.11.2: remove a child from the network for good. It is asked to leave,
+    /// and forgotten once the request is out.
     pub(super) fn remove_child(&self, eui64: Eui64) {
-        let Some((nwk, relationship)) = self
+        let Some(nwk) = self
             .core()
             .nib
             .neighbors
             .child(eui64)
-            .map(|entry| (entry.network_address, entry.relationship))
+            .map(|entry| entry.network_address)
         else {
             return;
         };
-
-        if relationship == Relationship::UnauthenticatedChild {
-            self.forget_child(eui64, nwk);
-            return;
-        }
 
         let network_address = self.core().nib.network_address;
         let frame = self
