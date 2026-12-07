@@ -4,7 +4,7 @@
 use alloc::collections::VecDeque;
 use core::time::Duration;
 
-use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
+use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_ieee_802154::{
     Ieee802154Address, Ieee802154AssociationStatus, Ieee802154CommandPayload, Ieee802154Frame,
 };
@@ -164,11 +164,12 @@ impl Attach {
                     self.network_key(frame, address, parent_ieee, ieee_address, tc_link_key)?;
                 Some(Ok(joined))
             }
-            State::RequestSent
-            | State::ResponseWait { .. }
-            | State::PollSent
-            | State::AwaitingResponse { .. } => {
-                let (address, parent_ieee, status) = association_response(frame, ieee_address)?;
+            // 802.15.4 6.4.1: the response is sent indirectly, after our poll. One
+            // before it is late, from an earlier attempt.
+            State::RequestSent | State::ResponseWait { .. } => None,
+            State::PollSent | State::AwaitingResponse { .. } => {
+                let (address, parent_ieee, status) =
+                    association_response(frame, ieee_address, self.parent.pan_id)?;
 
                 if status != Ieee802154AssociationStatus::AssociationSuccessful {
                     return Some(Err(AttachError::Denied(status)));
@@ -270,16 +271,19 @@ impl Attach {
 }
 
 /// The address we are given, the parent's extended address and the status, from an
-/// association response addressed to us. 802.15.4 7.5.3 sends it from the parent's
-/// extended address.
+/// association response addressed to us on `pan_id`. 802.15.4 7.5.3 sends it from the
+/// parent's extended address.
 fn association_response(
     frame: &Ieee802154Frame<&[u8]>,
     ieee_address: Eui64,
+    pan_id: PanId,
 ) -> Option<(Nwk, Eui64, Ieee802154AssociationStatus)> {
     let Ieee802154Frame::Command(command_frame) = frame else {
         return None;
     };
-    if command_frame.header.dest_address != Some(Ieee802154Address::Eui64(ieee_address)) {
+    if command_frame.header.dest_address != Some(Ieee802154Address::Eui64(ieee_address))
+        || command_frame.header.dest_pan_id != Some(pan_id)
+    {
         return None;
     }
     let Ieee802154CommandPayload::AssociationResponse(response) = &command_frame.command_payload
