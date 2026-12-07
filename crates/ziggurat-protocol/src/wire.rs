@@ -873,7 +873,8 @@ pub struct SteerPayload {
     /// `bdbcfSecondaryChannelList`, scanned when no network on the primary channels
     /// could be joined
     pub secondary_channels: u32,
-    /// `bdbcfScanDuration`: each channel is scanned for 15.36 ms * (2^n + 1)
+    /// `bdbcfScanDuration`, from 3 to 14: each channel is scanned for
+    /// 15.36 ms * (2^n + 1)
     pub scan_duration: u8,
 }
 

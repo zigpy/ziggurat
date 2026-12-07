@@ -17,6 +17,9 @@ use crate::{Action, BASE_SUPERFRAME_DURATION, NO_SHORT_ADDRESS, RadioSetup};
 /// nwkDiscoveryTableSize default.
 pub const DISCOVERY_TABLE_SIZE: usize = 6;
 
+/// The values bdbcfScanDuration may take (BDB Table 4).
+pub const SCAN_DURATIONS: core::ops::RangeInclusive<u8> = 0x03..=0x0E;
+
 /// nwkGoodParentLQA: parents heard at or above this LQI are tried first.
 pub const GOOD_PARENT_LQI: u8 = 75;
 

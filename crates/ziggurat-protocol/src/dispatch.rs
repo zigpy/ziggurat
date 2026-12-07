@@ -21,6 +21,7 @@ use ziggurat_driver::zigbee_stack::{
 use ziggurat_driver::ziggurat::{
     Busy, CaptureError, StartError, SteerError, Subscription, Ziggurat,
 };
+use ziggurat_driver::ziggurat_nwk_join::discovery::SCAN_DURATIONS;
 use ziggurat_driver::ziggurat_nwk_join::{ChannelMask, SteeringConfig};
 use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
 
@@ -647,6 +648,10 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
 
     /// Join a network as a router and start it. The reply is the joined network.
     async fn handle_steer(&self, request: SteerPayload) -> Result<Response, Error> {
+        if !SCAN_DURATIONS.contains(&request.scan_duration) {
+            return Err(Status::InvalidRequest.into());
+        }
+
         let config = SteeringConfig {
             ieee_address: request.ieee_address,
             tc_link_key: request.tc_link_key,
