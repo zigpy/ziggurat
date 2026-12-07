@@ -109,8 +109,12 @@ struct Attempt {
 /// What an attempt waits for.
 #[derive(Debug)]
 enum Awaiting {
-    /// The ack of the rejoin request.
-    Ack,
+    /// The transmit result of the rejoin request. A response can come before it:
+    /// `refused` holds a refusal until then, so the next attempt never takes this
+    /// attempt's transmit result.
+    Ack {
+        refused: bool,
+    },
     Response {
         deadline: Instant,
     },
@@ -175,7 +179,7 @@ impl Rejoin {
                 ..
             } => Some(*deadline),
             Phase::Requesting {
-                awaiting: Awaiting::Ack,
+                awaiting: Awaiting::Ack { .. },
                 ..
             }
             | Phase::Done => None,
@@ -204,13 +208,17 @@ impl Rejoin {
 
     pub fn handle_transmitted(&mut self, now: Instant, acked: bool) {
         let Phase::Requesting {
-            awaiting: awaiting @ Awaiting::Ack,
+            awaiting: awaiting @ Awaiting::Ack { .. },
             ..
         } = &mut self.phase
         else {
             return;
         };
 
+        if matches!(awaiting, Awaiting::Ack { refused: true }) {
+            self.fail_attempt(now);
+            return;
+        }
         if !acked {
             tracing::debug!("Rejoin request was not acked");
             self.fail_attempt(now);
@@ -244,7 +252,7 @@ impl Rejoin {
     ) {
         let Phase::Requesting {
             attempt,
-            awaiting: awaiting @ (Awaiting::Ack | Awaiting::Response { .. }),
+            awaiting: awaiting @ (Awaiting::Ack { .. } | Awaiting::Response { .. }),
             ..
         } = &mut self.phase
         else {
@@ -256,14 +264,20 @@ impl Rejoin {
             return;
         }
 
-        if status != Nwk802154AssociationStatus::AssociationSuccessful {
+        let refused = if status != Nwk802154AssociationStatus::AssociationSuccessful {
             tracing::debug!("Rejoin denied by {source:?}: {status:?}");
-            self.fail_attempt(now);
-            return;
-        }
-        if !is_assignable(network_address) {
+            true
+        } else if !is_assignable(network_address) {
             tracing::warn!("Rejoin by {source:?} gave us an invalid address {network_address:?}");
-            self.fail_attempt(now);
+            true
+        } else {
+            false
+        };
+        if refused {
+            match awaiting {
+                Awaiting::Ack { refused } => *refused = true,
+                _ => self.fail_attempt(now),
+            }
             return;
         }
 
@@ -392,7 +406,7 @@ impl Rejoin {
         });
         self.phase = Phase::Requesting {
             attempt,
-            awaiting: Awaiting::Ack,
+            awaiting: Awaiting::Ack { refused: false },
             next_attempts: attempts,
         };
     }
@@ -577,5 +591,29 @@ mod tests {
             drain(&mut rejoin),
             [Action::RejoinDone(Err(RejoinError::NoParent))]
         );
+    }
+
+    #[test]
+    fn refusal_before_transmit_result_waits_for_it() {
+        let now = Instant::from_micros(0);
+        let mut rejoin = Rejoin::new(config(false), now);
+
+        scan_to_primary_channel(&mut rejoin, 2);
+        assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(true)]);
+
+        // The refusal lands before the radio reports the request's transmit result
+        rejoin.handle_rejoin_response(
+            now,
+            Nwk(0xABCD),
+            Eui64([1; 8]),
+            Nwk(0xFFFF),
+            Nwk802154AssociationStatus::PanAtCapacity,
+            true,
+        );
+        assert_eq!(drain(&mut rejoin), []);
+
+        // That result ends the refused attempt, not the trust center rejoin after it
+        rejoin.handle_transmitted(now, false);
+        assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(false)]);
     }
 }
