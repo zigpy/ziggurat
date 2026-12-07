@@ -2,15 +2,18 @@
 //!
 //! Who decides comes from `apsTrustCenterAddress`. When we are the trust center, the
 //! parent's Update-Device is delivered locally. When another node is, it goes to that
-//! node over the air, and the parent relays the network key it tunnels back.
+//! node over the air, and the parent relays the network key it tunnels back. That node
+//! can also have us remove a child (spec 4.6.3.6.2).
 
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::aps::frame::{
-    ApsCommandFrame, ApsCommandFrameCommand, ApsTunnelCommandFrame, ApsUpdateDeviceCommandFrame,
-    ApsUpdateDeviceStatus,
+    ApsCommandFrame, ApsCommandFrameCommand, ApsRemoveDeviceCommandFrame, ApsTunnelCommandFrame,
+    ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus,
 };
+use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand};
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
+use ziggurat_zigbee::nwk::neighbors::Relationship;
 
 use super::key_exchange::{TRUST_CENTER_NWK, aps_command_control};
 use super::{Confirm, NwkSecurityMode, SendMode, TxPolicy, Unicast, ZigbeeCore, ZigbeeStack};
@@ -151,5 +154,105 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
             stack.announce_join(child, eui64);
         });
+    }
+
+    /// Spec 4.6.3.6.2: the trust center asks us to remove one of our children, or
+    /// ourselves. A command secured with the network key only comes from the trust
+    /// center's network address.
+    pub(super) fn handle_remove_device(
+        &self,
+        source: Nwk,
+        remove: &ApsRemoveDeviceCommandFrame,
+        aps_source_ieee: Option<Eui64>,
+    ) {
+        let from_trust_center = match self.authorization() {
+            Authorization::Remote(trust_center) => {
+                aps_source_ieee.map_or(source == TRUST_CENTER_NWK, |ieee| ieee == trust_center)
+            }
+            Authorization::Local => false,
+        };
+        if !from_trust_center {
+            tracing::warn!("Ignoring a remove device from {source:?}: not the trust center");
+            return;
+        }
+
+        let target = remove.target_address;
+        if target == self.state.ieee_address {
+            tracing::info!("The trust center removes us from the network");
+            self.leave_on_request(false, false, None);
+            return;
+        }
+        if self.core().nib.neighbors.child(target).is_none() {
+            tracing::warn!("Ignoring a remove device for {target:?}: not our child");
+            return;
+        }
+
+        tracing::info!("The trust center removes our child {target:?}");
+        self.remove_child(target);
+    }
+
+    /// Spec 3.6.1.11.2: remove a child from the network for good. An authenticated
+    /// child is asked to leave, and forgotten once the request is out. An
+    /// unauthenticated child has no network key to read the request with, so it is
+    /// forgotten at once.
+    pub(super) fn remove_child(&self, eui64: Eui64) {
+        let Some((nwk, relationship)) = self
+            .core()
+            .nib
+            .neighbors
+            .child(eui64)
+            .map(|entry| (entry.network_address, entry.relationship))
+        else {
+            return;
+        };
+
+        if relationship == Relationship::UnauthenticatedChild {
+            self.forget_child(eui64, nwk);
+            return;
+        }
+
+        let network_address = self.core().nib.network_address;
+        let frame = self
+            .nwk_command_frame(
+                network_address,
+                nwk,
+                NwkCommand::Leave(NwkLeaveCommand {
+                    rejoin: false,
+                    request: true,
+                    remove_children: false,
+                }),
+            )
+            .with_radius(1);
+        let sent = self.send_unicast(Unicast {
+            frame,
+            security: NwkSecurityMode::NetworkKey,
+            mode: SendMode::Direct,
+            policy: TxPolicy::STACK_CRITICAL,
+            confirm: Confirm::OnHandoff,
+        });
+
+        let stack = self
+            .self_weak
+            .upgrade()
+            .expect("Unable to upgrade self reference");
+        self.push_tasklet(async move {
+            match sent {
+                Ok(handle) => {
+                    if let Err(err) = handle.handed_off().await {
+                        tracing::warn!("Our child {eui64:?} did not take the leave: {err}");
+                    }
+                }
+                Err(err) => tracing::warn!("Failed to ask our child {eui64:?} to leave: {err}"),
+            }
+            stack.forget_child(eui64, nwk);
+        });
+    }
+
+    /// Drop a removed child: its entry, the frames waiting for it, and its routes. The
+    /// address map entry stays, as for a child that left on its own.
+    fn forget_child(&self, eui64: Eui64, nwk: Nwk) {
+        self.core().nib.neighbors.take_child(eui64);
+        self.drop_indirect_transactions(Some(eui64), nwk);
+        self.forget_nwk_state(nwk);
     }
 }

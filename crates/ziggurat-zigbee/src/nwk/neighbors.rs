@@ -745,6 +745,11 @@ impl Neighbors {
         was_child
     }
 
+    /// The entry of `eui64`, if it is our child.
+    pub fn child(&self, eui64: Eui64) -> Option<&TableEntry> {
+        self.table.get(&eui64).filter(|entry| entry.is_child())
+    }
+
     /// The address of a child that joined but has no network key yet. Only such a
     /// child may be sent the key the trust center tunnels to it (spec 4.6.3.2.1).
     pub fn unauthenticated_child_nwk(&self, eui64: Eui64) -> Option<Nwk> {

@@ -575,7 +575,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 }
             }
             ApsCommandFrameCommand::RemoveDevice(cmd) => {
-                tracing::warn!("Remove device from {source:?} is not yet handled: {cmd:?}");
+                self.handle_remove_device(source, cmd, aps_source_ieee);
             }
             ApsCommandFrameCommand::RequestKey(cmd) => {
                 if is_trust_center {
