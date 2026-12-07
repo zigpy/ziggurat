@@ -9,6 +9,7 @@ use ziggurat_phy::{
 };
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
+use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::zcl::application::Application;
 use ziggurat_zigbee::zdp::descriptors::Descriptors;
@@ -29,24 +30,27 @@ use ziggurat_zigbee::flat_map::FlatMap;
 use ziggurat_zigbee::nwk::activity::ActivityParams;
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
 
+mod address_conflicts;
 mod aps;
 mod indirect;
-mod joining;
 mod mac;
 mod neighbor;
 mod nwk;
+mod parent;
 mod route;
 mod send_handle;
 mod sends;
 mod tasklets;
+mod trust_center;
 mod zcl;
 mod zdp;
 
 use send_handle::SendWatches;
 pub use send_handle::{SendHandle, SendProgress};
 
+pub use ziggurat_trust_center::{JoinKind, TclkFlavor, TclkSeed, TrustCenter};
 pub use ziggurat_zigbee::aps::security as aps_security;
-pub use ziggurat_zigbee::aps::security::{ApsSecurity, TclkSeed};
+pub use ziggurat_zigbee::aps::security::ApsSecurity;
 pub use ziggurat_zigbee::constants::{
     MAX_DEPTH, PROTOCOL_VERSION, STACK_PROFILE, TunableError, Tunables, WELL_KNOWN_LINK_KEY,
 };
@@ -212,17 +216,6 @@ pub enum ApsAck {
 /// The APS counter of a frame we originate.
 pub type ApsCounter = u8;
 
-/// Whether a device is attaching fresh or rejoining.
-///
-/// Selects the link key that protects the transported network key: a fresh joiner only
-/// holds the well-known (or install-code) key, while a rejoining device holds the key it
-/// was last issued.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinKind {
-    New,
-    Rejoin,
-}
-
 #[derive(Debug)]
 pub enum NwkCapabilityInformationDeviceType {
     EndDevice = 0,
@@ -274,6 +267,8 @@ pub struct NetworkConfig {
     pub extended_pan_id: Eui64,
     pub network_address: Nwk,
     pub ieee_address: Eui64,
+    /// `apsTrustCenterAddress`: ours when we are the trust center
+    pub trust_center_address: Eui64,
     pub network_key: Key,
     pub network_key_seq_number: u8,
     pub network_key_tx_counter: u32,
@@ -367,6 +362,15 @@ pub struct Nib {
     pub sequence_number: u8,
     pub update_id: u8,
 
+    /// `nwkNetworkAddress`
+    pub network_address: Nwk,
+    /// `nwkExtendedPANID`
+    pub extended_pan_id: Eui64,
+    /// Our tree depth, advertised in beacons. The coordinator is the root, at 0.
+    pub depth: u8,
+    /// Our logical device type
+    pub device_type: NwkDeviceType,
+
     /// A count of Unicast transmissions made by the NWK layer on this device.
     /// Each time the NWK layer transmits a Unicast frame, by invoking the
     /// MCPS-state.request primitive of the MAC sub-layer, it SHALL increment
@@ -394,6 +398,9 @@ pub struct Nib {
     pub manager_address: Nwk,
     /// A channel change the network manager asked for has not happened yet
     pub channel_change_pending: bool,
+    /// `nwkNextChannelChange`: the channel a channel change must name, as a channel page
+    /// structure (spec Table 3-7). 0 allows any channel. Nothing in the stack sets it yet.
+    pub next_channel_change: u32,
     /// `nwkIsConcentrator`: we advertise many-to-one routes to ourselves and
     /// source-route through the route records they bring back. Whoever controls the
     /// node decides, at any time.
@@ -416,10 +423,11 @@ pub struct Aib {
     /// sends. Randomly seeded, since a restart must not reuse the counters a peer still
     /// holds in its duplicate-rejection table.
     pub aps_counter: u8,
-    /// APS-layer security material and operations (`apsDeviceKeyPairSet`, link-key
-    /// derivation, command encryption). Holds the non-spec TCLK seed used to derive
-    /// keys when the network was taken over from a microcontroller stack.
+    /// APS-layer security material and operations (`apsDeviceKeyPairSet`, frame
+    /// counters, command encryption)
     pub aps_security: ApsSecurity,
+    /// `apsTrustCenterAddress`: our own EUI64 when we are the trust center
+    pub trust_center_address: Eui64,
     /// `apsChannelMaskList`: the channels the network may use, for a router that has
     /// to find it again after missing a channel change
     pub channel_mask: u32,
@@ -465,15 +473,40 @@ pub struct ZigbeeCore {
     /// renewals extend the window. `None` or past means direct joins are denied.
     pub permitting_joins_until: Option<CoreInstant>,
 
-    /// Deadline until which the trust center authorizes new devices joining through a
-    /// router. Opened on every permit, independent of the beacon window, so a steered
-    /// join completes while the coordinator's own beacon stays closed. Rejoins are
-    /// never gated by this.
-    pub trust_center_joins_until: Option<CoreInstant>,
-
     /// While set and in the future, the beacon-spam reactor sends a beacon every 5 ms
     /// (the `hack_beacon_spam_duration` hack). Each beacon request extends it.
     pub beacon_spam_until: Option<CoreInstant>,
+
+    /// The trust center's key state and policy, present when `apsTrustCenterAddress`
+    /// is our own EUI64.
+    pub trust_center: Option<TrustCenter>,
+}
+
+impl ZigbeeCore {
+    /// The `unkeyed` argument of [`ApsSecurity`]'s methods: the link key a peer with no
+    /// stored key shares with us, with the key-pair entry it counts as. The trust center
+    /// decides it when we hold one; otherwise it is the well-known key. It borrows only
+    /// the trust center, so it can be passed while the key table is borrowed.
+    #[allow(clippy::option_if_let_else)]
+    pub fn unkeyed_link_key(
+        trust_center: Option<&TrustCenter>,
+        eui64: Eui64,
+    ) -> impl FnOnce(&ApsSecurity) -> (Key, AppliedKey) + '_ {
+        move |aps_security| match trust_center {
+            Some(trust_center) => trust_center.unkeyed_link_key(aps_security, eui64),
+            None => (aps_security.global_link_key().clone(), AppliedKey::Global),
+        }
+    }
+
+    /// Whether a device shares a key with us other than the well-known one.
+    #[allow(clippy::option_if_let_else)]
+    pub fn has_unique_link_key(&self, eui64: Eui64) -> bool {
+        let aps_security = &self.aib.aps_security;
+        match &self.trust_center {
+            Some(trust_center) => trust_center.has_unique_link_key(aps_security, eui64),
+            None => aps_security.device_key(eui64).is_some(),
+        }
+    }
 }
 
 /// Guard over the protocol [`ZigbeeCore`], obtained from [`ZigbeeStack::core`]. It encodes
@@ -520,14 +553,8 @@ pub struct State {
     /// much slower but ensures that routing logic is always followed.
     pub hack_force_route_discovery: bool,
 
-    pub role: NwkDeviceType,
     pub capability_information: NwkCapabilityInformation,
-    /// Our tree depth, advertised in beacons. The coordinator is the root, at 0.
-    pub depth: u8,
-
     pub ieee_address: Eui64,
-    pub network_address: Nwk,
-    pub extended_pan_id: Eui64,
 
     pub security_level: u8,
 
@@ -553,8 +580,7 @@ pub struct State {
 
 impl State {
     pub fn new(config: &NetworkConfig, application: Application, aps_counter: u8) -> Self {
-        let mut descriptors =
-            Descriptors::new(config.network_address, config.ieee_address, config.role);
+        let mut descriptors = Descriptors::new(config.ieee_address);
         for descriptor in application.simple_descriptors() {
             descriptors.add_endpoint(descriptor);
         }
@@ -568,7 +594,6 @@ impl State {
         let mut aps_security = ApsSecurity::new(
             config.tc_link_key.clone(),
             config.ieee_address,
-            config.tclk_seed.clone(),
             FRAME_COUNTER_NOTIFY_INTERVAL,
         );
         aps_security.restore_outgoing_frame_counter(config.aps_frame_counter);
@@ -578,6 +603,13 @@ impl State {
                 nib: Nib {
                     sequence_number: 0,
                     update_id: config.update_id,
+                    network_address: config.network_address,
+                    extended_pan_id: config.extended_pan_id,
+                    depth: match config.role {
+                        NwkDeviceType::Coordinator => 0,
+                        NwkDeviceType::Router | NwkDeviceType::EndDevice => config.depth,
+                    },
+                    device_type: config.role,
                     tx_total: 0,
                     neighbors: Neighbors::default(),
                     link_status_debouncer: Debouncer::default(),
@@ -593,11 +625,13 @@ impl State {
                     address_map: AddressMap::new(config.network_address, config.ieee_address),
                     manager_address: Nwk(0x0000),
                     channel_change_pending: false,
+                    next_channel_change: 0,
                     is_concentrator: config.concentrator,
                 },
                 aib: Aib {
                     aps_counter,
                     aps_security,
+                    trust_center_address: config.trust_center_address,
                     channel_mask: ALL_2400_MHZ_CHANNELS,
                 },
                 mac: MacState {
@@ -611,8 +645,9 @@ impl State {
                 descriptors,
                 application,
                 permitting_joins_until: None,
-                trust_center_joins_until: None,
                 beacon_spam_until: None,
+                trust_center: (config.trust_center_address == config.ieee_address)
+                    .then(|| TrustCenter::new(config.tclk_seed.clone())),
             }),
             aps_duplicates: Mutex::new(FlatMap::new()),
 
@@ -620,11 +655,6 @@ impl State {
             hack_disable_tx: false,
             hack_force_route_discovery: false,
 
-            role: config.role,
-            depth: match config.role {
-                NwkDeviceType::Coordinator => 0,
-                NwkDeviceType::Router | NwkDeviceType::EndDevice => config.depth,
-            },
             capability_information: NwkCapabilityInformation {
                 alternate_pan_coordinator: false,
                 device_type: match config.role {
@@ -640,8 +670,6 @@ impl State {
                 security_capability: NwkSecurityCapability::Capable,
                 allocate_address: true,
             },
-            network_address: config.network_address,
-            extended_pan_id: config.extended_pan_id,
             security_level: 5,
             time_stamp: false,
             leave_request_allowed: false,
@@ -833,7 +861,6 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     start_time: R::Instant,
 
     pub state: State,
-    pub config: NetworkConfig,
     pub tunables: Tunables,
     pub radio: Arc<P>,
     notifications: Arc<Notifications>,
@@ -942,6 +969,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         CoreInstant::from_micros(micros as u64)
     }
 
+    /// Whether we are the trust center. Takes the core so that it can be read under a
+    /// guard the caller already holds.
+    pub(crate) const fn is_trust_center(&self, core: &ZigbeeCore) -> bool {
+        core.trust_center.is_some()
+    }
+
     pub fn core_now(&self) -> CoreInstant {
         self.to_core_instant(R::now())
     }
@@ -1011,7 +1044,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self_weak: weak_self.clone(),
             start_time: R::now(),
             state: State::new(&config, application, crate::rng::random_u8::<R>()),
-            config,
             tunables,
             radio,
             notifications: Arc::new(Notifications::default()),
@@ -1125,7 +1157,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             ) {
                 // Allow through all IEEE 802.15.4 beacon frames
             } else if ieee802154_frame.header().src_address
-                == Some(Ieee802154Address::Nwk(self.state.network_address))
+                == Some(Ieee802154Address::Nwk(self.core().nib.network_address))
             {
                 tracing::debug!("Ignoring our own packet");
                 continue;
@@ -1302,7 +1334,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let _ = link_status.handed_off().await;
         }
 
-        if self.state.role != NwkDeviceType::Coordinator
+        let device_type = self.core().nib.device_type;
+        if device_type != NwkDeviceType::Coordinator
             || !self.tunables.hack_skip_coordinator_device_annce()
         {
             self.send_device_annce();
@@ -1390,7 +1423,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             let config = RadioConfig {
                 channel: core.mac.channel,
-                short_address: self.state.network_address,
+                short_address: core.nib.network_address,
                 extended_address: self.state.ieee_address,
                 pan_id: core.mac.pan_id,
                 promiscuous: self.state.hack_disable_tx,

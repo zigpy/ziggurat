@@ -73,6 +73,7 @@ pub enum ZdpStatus {
     NotActive = 0x83,
     NotSupported = 0x84,
     NoDescriptor = 0x89,
+    NotAuthorized = 0x8D,
 }
 
 /// The RequestType of a NWK_addr_req or IEEE_addr_req (spec Table 2-47).

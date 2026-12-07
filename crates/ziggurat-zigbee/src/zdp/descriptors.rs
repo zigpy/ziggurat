@@ -52,24 +52,21 @@ pub struct ManufacturerCode {
     pub code: u16,
 }
 
-/// The local node as ZDP describes it: its addresses and role, its endpoints, and the
-/// manufacturer codes it reports.
+/// The local node as ZDP describes it: its EUI64, its endpoints, and the manufacturer
+/// codes it reports. Each answer takes our network address and device type from the
+/// NIB, where they live.
 #[derive(Debug)]
 pub struct Descriptors {
-    nwk: Nwk,
     ieee: Eui64,
-    role: NwkDeviceType,
     /// Sorted by endpoint.
     endpoints: Vec<SimpleDescriptor>,
     manufacturer_codes: Vec<ManufacturerCode>,
 }
 
 impl Descriptors {
-    pub const fn new(nwk: Nwk, ieee: Eui64, role: NwkDeviceType) -> Self {
+    pub const fn new(ieee: Eui64) -> Self {
         Self {
-            nwk,
             ieee,
-            role,
             endpoints: Vec::new(),
             manufacturer_codes: Vec::new(),
         }
@@ -123,10 +120,13 @@ impl Descriptors {
     }
 
     /// Spec 2.3.2.3.6: our MAC capability flags, also announced in our Device_annce.
-    pub const fn mac_capability(&self) -> NwkRejoinCapabilityInformation {
+    pub const fn mac_capability(
+        &self,
+        device_type: NwkDeviceType,
+    ) -> NwkRejoinCapabilityInformation {
         NwkRejoinCapabilityInformation {
             alternate_pan_coordinator: false,
-            device_type: match self.role {
+            device_type: match device_type {
                 NwkDeviceType::EndDevice => NwkRejoinCapabilityInformationDeviceType::EndDevice,
                 NwkDeviceType::Coordinator | NwkDeviceType::Router => {
                     NwkRejoinCapabilityInformationDeviceType::Router
@@ -143,9 +143,14 @@ impl Descriptors {
 
     /// Spec 2.3.2.3: our node descriptor. The buffer sizes describe no APS
     /// fragmentation.
-    pub fn node_descriptor(&self, manufacturer_code: u16) -> NodeDescriptor {
+    pub const fn node_descriptor(
+        &self,
+        device_type: NwkDeviceType,
+        trust_center: bool,
+        manufacturer_code: u16,
+    ) -> NodeDescriptor {
         NodeDescriptor {
-            logical_type: match self.role {
+            logical_type: match device_type {
                 NwkDeviceType::Coordinator => LogicalType::Coordinator,
                 NwkDeviceType::Router => LogicalType::Router,
                 NwkDeviceType::EndDevice => LogicalType::EndDevice,
@@ -154,12 +159,12 @@ impl Descriptors {
             user_descriptor_available: false,
             aps_flags: 0,
             frequency_band: FREQUENCY_BAND_2400_MHZ,
-            mac_capability_flags: self.mac_capability(),
+            mac_capability_flags: self.mac_capability(device_type),
             manufacturer_code,
             maximum_buffer_size: 82,
             maximum_incoming_transfer_size: 128,
             server_mask: ServerMask {
-                primary_trust_center: self.role == NwkDeviceType::Coordinator,
+                primary_trust_center: trust_center,
                 backup_trust_center: false,
                 network_manager: false,
                 stack_compliance_revision: STACK_COMPLIANCE_REVISION,
@@ -172,12 +177,13 @@ impl Descriptors {
     /// Spec 2.4.3.1.1.2: answer for ourselves or for one of our end device children.
     pub fn nwk_addr_rsp(
         &self,
+        own_address: Nwk,
         request: &NwkAddrReq,
         neighbors: &Neighbors,
         broadcast: bool,
     ) -> Option<NwkAddrRsp> {
         let (nwk, is_local) = if request.ieee_addr == self.ieee {
-            (self.nwk, true)
+            (own_address, true)
         } else if let Some(nwk) = neighbors.end_device_child_nwk(request.ieee_addr) {
             (nwk, false)
         } else if broadcast {
@@ -223,13 +229,14 @@ impl Descriptors {
     /// Spec 2.4.3.1.2.2: answer for ourselves or for one of our end device children.
     pub fn ieee_addr_rsp(
         &self,
+        own_address: Nwk,
         request: &IeeeAddrReq,
         neighbors: &Neighbors,
         broadcast: bool,
     ) -> Option<IeeeAddrRsp> {
         let nwk = request.nwk_addr_of_interest;
 
-        let (ieee, is_local) = if nwk == self.nwk {
+        let (ieee, is_local) = if nwk == own_address {
             (self.ieee, true)
         } else if let Some(ieee) = neighbors.end_device_child_eui64(nwk) {
             (ieee, false)
@@ -276,8 +283,12 @@ impl Descriptors {
     /// Spec 2.4.4.2.3. The manufacturer code depends on the requester (`requester` is
     /// its EUI64, if known): some devices finish joining only if they see their own
     /// vendor's.
+    #[allow(clippy::too_many_arguments)]
     pub fn node_desc_rsp(
         &self,
+        own_address: Nwk,
+        device_type: NwkDeviceType,
+        trust_center: bool,
         request: &NodeDescReq,
         neighbors: &Neighbors,
         broadcast: bool,
@@ -285,16 +296,20 @@ impl Descriptors {
     ) -> Option<NodeDescRsp> {
         let nwk = request.nwk_addr_of_interest;
 
-        if nwk == self.nwk {
+        if nwk == own_address {
             return Some(NodeDescRsp {
                 status: ZdpStatus::Success,
                 nwk_addr_of_interest: nwk,
-                node_descriptor: Some(self.node_descriptor(self.manufacturer_code(requester))),
+                node_descriptor: Some(self.node_descriptor(
+                    device_type,
+                    trust_center,
+                    self.manufacturer_code(requester),
+                )),
             });
         }
 
         (!broadcast).then(|| NodeDescRsp {
-            status: self.other_device_status(nwk, neighbors),
+            status: self.other_device_status(device_type, nwk, neighbors),
             nwk_addr_of_interest: nwk,
             node_descriptor: None,
         })
@@ -303,13 +318,15 @@ impl Descriptors {
     /// Spec 2.4.4.2.4.1.
     pub fn power_desc_rsp(
         &self,
+        own_address: Nwk,
+        device_type: NwkDeviceType,
         request: &PowerDescReq,
         neighbors: &Neighbors,
         broadcast: bool,
     ) -> Option<PowerDescRsp> {
         let nwk = request.nwk_addr_of_interest;
 
-        if nwk == self.nwk {
+        if nwk == own_address {
             return Some(PowerDescRsp {
                 status: ZdpStatus::Success,
                 nwk_addr_of_interest: nwk,
@@ -318,17 +335,23 @@ impl Descriptors {
         }
 
         (!broadcast).then(|| PowerDescRsp {
-            status: self.other_device_status(nwk, neighbors),
+            status: self.other_device_status(device_type, nwk, neighbors),
             nwk_addr_of_interest: nwk,
             power_descriptor: None,
         })
     }
 
     /// Spec 2.4.4.2.6.1. We keep no discovery cache, so other devices are not found.
-    pub fn active_ep_rsp(&self, request: &ActiveEpReq, broadcast: bool) -> Option<ActiveEpRsp> {
+    pub fn active_ep_rsp(
+        &self,
+        own_address: Nwk,
+        device_type: NwkDeviceType,
+        request: &ActiveEpReq,
+        broadcast: bool,
+    ) -> Option<ActiveEpRsp> {
         let nwk = request.nwk_addr_of_interest;
 
-        if nwk == self.nwk {
+        if nwk == own_address {
             return Some(ActiveEpRsp {
                 status: ZdpStatus::Success,
                 nwk_addr_of_interest: nwk,
@@ -341,7 +364,7 @@ impl Descriptors {
         }
 
         (!broadcast).then(|| ActiveEpRsp {
-            status: if self.role == NwkDeviceType::EndDevice {
+            status: if device_type == NwkDeviceType::EndDevice {
                 ZdpStatus::InvRequestType
             } else {
                 ZdpStatus::DeviceNotFound
@@ -355,6 +378,8 @@ impl Descriptors {
     #[allow(clippy::option_if_let_else)]
     pub fn simple_desc_rsp(
         &self,
+        own_address: Nwk,
+        device_type: NwkDeviceType,
         request: &SimpleDescReq,
         neighbors: &Neighbors,
         broadcast: bool,
@@ -367,8 +392,9 @@ impl Descriptors {
             simple_descriptor: None,
         };
 
-        if nwk != self.nwk {
-            return (!broadcast).then(|| failure(self.other_device_status(nwk, neighbors)));
+        if nwk != own_address {
+            return (!broadcast)
+                .then(|| failure(self.other_device_status(device_type, nwk, neighbors)));
         }
 
         if !(1..=254).contains(&request.endpoint) {
@@ -395,16 +421,18 @@ impl Descriptors {
     /// Spec 2.4.4.2.7.1.
     pub fn match_desc_rsp(
         &self,
+        own_address: Nwk,
+        device_type: NwkDeviceType,
         request: &MatchDescReq,
         neighbors: &Neighbors,
         broadcast: bool,
     ) -> Option<MatchDescRsp> {
         let nwk = request.nwk_addr_of_interest;
 
-        if nwk != self.nwk && !is_broadcast(nwk) {
+        if nwk != own_address && !is_broadcast(nwk) {
             // We keep no descriptors of our children, so nothing of theirs can match
             return (!broadcast).then(|| MatchDescRsp {
-                status: self.other_device_status(nwk, neighbors),
+                status: self.other_device_status(device_type, nwk, neighbors),
                 nwk_addr_of_interest: nwk,
                 match_list: Vec::new(),
             });
@@ -423,15 +451,20 @@ impl Descriptors {
 
         Some(MatchDescRsp {
             status: ZdpStatus::Success,
-            nwk_addr_of_interest: self.nwk,
+            nwk_addr_of_interest: own_address,
             match_list,
         })
     }
 
     /// The status for a descriptor request about another device (spec 2.4.4.2.4.1). We
     /// keep no descriptors of our children.
-    fn other_device_status(&self, nwk: Nwk, neighbors: &Neighbors) -> ZdpStatus {
-        if self.role == NwkDeviceType::EndDevice {
+    fn other_device_status(
+        &self,
+        device_type: NwkDeviceType,
+        nwk: Nwk,
+        neighbors: &Neighbors,
+    ) -> ZdpStatus {
+        if device_type == NwkDeviceType::EndDevice {
             ZdpStatus::InvRequestType
         } else if neighbors.end_device_child_eui64(nwk).is_some() {
             ZdpStatus::NoDescriptor

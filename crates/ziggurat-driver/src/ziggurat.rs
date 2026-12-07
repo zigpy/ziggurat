@@ -47,6 +47,14 @@ pub enum StartError {
     Stack(#[from] StackError),
 }
 
+#[derive(Error, Debug)]
+pub enum CaptureError {
+    #[error("a network runs")]
+    NetworkRunning,
+    #[error(transparent)]
+    Radio(#[from] RadioError),
+}
+
 pub struct Ziggurat<P: RadioPhy, R: Runtime> {
     radio: Arc<P>,
     /// Each stack gets a clone.
@@ -153,16 +161,23 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>> Ziggurat<P, R> {
 
     /// Program the radio to capture on `channel`, and open a stream of every received
     /// frame. Dropping the stream ends the capture.
-    pub async fn capture(&self, channel: u8) -> Result<P::RxStream, RadioError> {
+    pub async fn capture(&self, channel: u8) -> Result<P::RxStream, CaptureError> {
         let frames = self.radio.subscribe_rx();
         self.set_capture_channel(channel).await?;
 
         Ok(frames)
     }
 
-    /// Program the radio to capture on `channel`.
-    pub async fn set_capture_channel(&self, channel: u8) -> Result<(), RadioError> {
-        self.radio.reconfigure(&capture_config(channel)).await
+    /// Program the radio to capture on `channel`. Refused while a network runs, since it
+    /// would overwrite the network's radio settings.
+    pub async fn set_capture_channel(&self, channel: u8) -> Result<(), CaptureError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if matches!(self.state(), StackState::Running(_)) {
+            return Err(CaptureError::NetworkRunning);
+        }
+
+        self.radio.reconfigure(&capture_config(channel)).await?;
+        Ok(())
     }
 }
 

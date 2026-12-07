@@ -5,14 +5,15 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 
 use ziggurat_zigbee::nwk::NwkDeviceType;
-use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLinkStatusCommand};
+use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand, NwkLinkStatusCommand};
 use ziggurat_zigbee::nwk::frame::{BROADCAST_ALL_ROUTERS_AND_COORDINATOR, NwkFrame};
 use ziggurat_zigbee::nwk::next_hop;
 
 use super::TrafficClass;
 
 use super::{
-    Broadcast, EnqueueError, NwkSecurityMode, SendHandle, TxPolicy, TxPriority, ZigbeeStack,
+    Broadcast, DeviceLeaveReason, EnqueueError, NwkSecurityMode, SendHandle, TxPolicy, TxPriority,
+    ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -35,7 +36,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // Coordinator only. Routers must not run this as it is: every router that
         // hears a new neighbor would send within the same half second, each with its
         // whole list, and most of those frames would collide.
-        if self.state.role == NwkDeviceType::Coordinator {
+        if self.core().nib.device_type == NwkDeviceType::Coordinator {
             self.request_early_link_status();
         }
     }
@@ -130,15 +131,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         };
 
-        let outcome = self.core().nib.neighbors.on_link_status(
-            self.state.network_address,
-            source_ieee,
-            nwk_frame.nwk_header.source,
-            lqi,
-            &link_status_cmd,
-            self.core_now(),
-            self.activity_params(),
-        );
+        let outcome = {
+            let mut core = self.core();
+            let network_address = core.nib.network_address;
+            core.nib.neighbors.on_link_status(
+                network_address,
+                source_ieee,
+                nwk_frame.nwk_header.source,
+                lqi,
+                &link_status_cmd,
+                self.core_now(),
+                self.activity_params(),
+            )
+        };
 
         // The neighbor no longer answers at its old address, so routes through it
         // there would only fail on their next frame. Another neighbor at that address
@@ -169,7 +174,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub fn send_link_status_broadcast(&self, empty: bool) -> Result<SendHandle, EnqueueError> {
         tracing::debug!("Sending periodic link status broadcast");
 
-        if self.state.network_address == Nwk(0xFFFF) {
+        let network_address = self.core().nib.network_address;
+        if network_address == Nwk(0xFFFF) {
             tracing::debug!("Skipping, stack has not been initialized yet");
             return Err(EnqueueError::NotStarted);
         }
@@ -188,6 +194,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let total = link_statuses.len();
         let build_frame = |start: usize, end: usize| {
             self.nwk_command_frame(
+                network_address,
                 BROADCAST_ALL_ROUTERS_AND_COORDINATOR,
                 NwkCommand::LinkStatus(NwkLinkStatusCommand {
                     is_first_frame: start == 0,
@@ -275,5 +282,44 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 let _ = link_status.delivered().await;
             }
         }
+    }
+
+    /// Zigbee spec 3.6.1.10.3: a device announces that it is leaving the network, or
+    /// asks us to leave (which a coordinator ignores).
+    pub(super) fn handle_leave(&self, nwk_frame: &NwkFrame, leave_cmd: NwkLeaveCommand) {
+        let source = nwk_frame.nwk_header.source;
+
+        if leave_cmd.request {
+            // Spec 3.6.1.10.3.1: coordinators drop leave requests
+            tracing::warn!("Ignoring leave request from {source:?}: {leave_cmd:?}");
+            return;
+        }
+
+        tracing::info!(
+            "Device {source:?} is leaving the network (rejoin: {})",
+            leave_cmd.rejoin
+        );
+
+        let source_ieee = nwk_frame
+            .nwk_header
+            .source_ieee
+            .or_else(|| self.core().nib.address_map.eui64_for(source));
+
+        if let Some(source_ieee) = source_ieee {
+            self.core().nib.neighbors.remove(source_ieee);
+        }
+
+        // The address map entry and any negotiated link key are kept around so that the
+        // device can rejoin later
+        self.drop_indirect_transactions(source_ieee, source);
+        self.forget_nwk_state(source);
+
+        self.push_notification(ZigbeeNotification::DeviceLeft {
+            nwk: source,
+            ieee: source_ieee,
+            reason: DeviceLeaveReason::Announced {
+                rejoin: leave_cmd.rejoin,
+            },
+        });
     }
 }
