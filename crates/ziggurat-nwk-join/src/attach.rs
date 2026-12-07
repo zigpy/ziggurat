@@ -317,3 +317,314 @@ fn association_response(
         response.association_status,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use ziggurat_ieee_802154::commands::Ieee802154AssociationResponseCommand;
+    use ziggurat_ieee_802154::types::PanId;
+    use ziggurat_ieee_802154::{
+        Ieee802154AddressingMode, Ieee802154CommandFrame, Ieee802154DataFrame,
+        Ieee802154FrameControl, Ieee802154FrameHeader, Ieee802154FrameType, Ieee802154FrameVersion,
+    };
+    use ziggurat_zigbee::aps::frame::{
+        ApsAuxHeader, ApsCommandFrame, ApsDeliveryMode, ApsFrameControl, ApsNetworkKeyDescriptor,
+        ApsTransportKeyCommandFrame,
+    };
+    use ziggurat_zigbee::nwk::frame::{
+        NwkFrameControl, NwkHeader, NwkRouteDiscovery, NwkSecurityHeaderControlField,
+        NwkSecurityLevel,
+    };
+
+    use super::*;
+
+    const OUR_IEEE: Eui64 = Eui64([0x11; 8]);
+    const PARENT_IEEE: Eui64 = Eui64([0x22; 8]);
+    const TRUST_CENTER: Eui64 = Eui64([0x33; 8]);
+    const PAN_ID: PanId = PanId(0x1234);
+    const PARENT: Nwk = Nwk(0xABCD);
+    const ADDRESS: Nwk = Nwk(0x2222);
+    const NETWORK_KEY: Key = Key([0x44; 16]);
+
+    fn tc_link_key() -> Key {
+        Key::from_hex("5a6967426565416c6c69616e63653039")
+    }
+
+    fn parent() -> PotentialParent {
+        PotentialParent {
+            extended_pan_id: Eui64([0x55; 8]),
+            channel: 15,
+            pan_id: PAN_ID,
+            address: PARENT,
+            lqi: 200,
+            update_id: 0,
+            depth: 0,
+        }
+    }
+
+    /// 802.15.4 7.5.3: from the parent's extended address to ours.
+    fn association_response(
+        pan_id: PanId,
+        short_address: Nwk,
+        association_status: Ieee802154AssociationStatus,
+    ) -> Ieee802154Frame<&'static [u8]> {
+        Ieee802154Frame::Command(Ieee802154CommandFrame {
+            header: Ieee802154FrameHeader {
+                frame_control: Ieee802154FrameControl {
+                    frame_type: Ieee802154FrameType::Command,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    reserved1: false,
+                    sequence_number_suppression: false,
+                    information_elements_present: false,
+                    dest_addr_mode: Ieee802154AddressingMode::Long,
+                    frame_version: Ieee802154FrameVersion::Ieee2003,
+                    src_addr_mode: Ieee802154AddressingMode::Long,
+                },
+                sequence_number: Some(1),
+                dest_pan_id: Some(pan_id),
+                dest_address: Some(Ieee802154Address::Eui64(OUR_IEEE)),
+                src_pan_id: None,
+                src_address: Some(Ieee802154Address::Eui64(PARENT_IEEE)),
+            },
+            command_payload: Ieee802154CommandPayload::AssociationResponse(
+                Ieee802154AssociationResponseCommand {
+                    short_address,
+                    association_status,
+                },
+            ),
+            fcs: 0x0000,
+        })
+    }
+
+    /// Spec 4.6.3.2: the network key from `source_address`, through the parent, under
+    /// the key-transport key of our link key. Returns the MAC payload.
+    fn network_key_transport(source_address: Eui64) -> Vec<u8> {
+        let command = ApsCommandFrame {
+            frame_control: ApsFrameControl {
+                frame_type: ApsFrameType::Command,
+                delivery_mode: ApsDeliveryMode::Unicast,
+                reserved1: 0,
+                security: true,
+                ack_request: false,
+                extended_header: false,
+            },
+            counter: 1,
+            command: ApsCommandFrameCommand::TransportKey(ApsTransportKeyCommandFrame {
+                standard_key_type: ApsStandardKeyType::StandardNetworkKey,
+                key_descriptor: ApsTransportKeyDescriptor::NetworkKey(ApsNetworkKeyDescriptor {
+                    key: NETWORK_KEY,
+                    sequence_number: 0,
+                    destination_address: OUR_IEEE,
+                    source_address,
+                }),
+            }),
+        };
+        let aux_header = ApsAuxHeader {
+            security_control: NwkSecurityHeaderControlField {
+                security_level: NwkSecurityLevel::NoSecurity,
+                key_id: NwkSecurityHeaderKeyId::KeyTransportKey,
+                extended_nonce: true,
+                require_verified_frame_counter: false,
+            },
+            frame_counter: 1,
+            extended_source: Some(TRUST_CENTER),
+            key_sequence_number: None,
+        };
+
+        let nwk_header = NwkHeader {
+            frame_control: NwkFrameControl {
+                frame_type: NwkFrameType::Data,
+                protocol_version: 2,
+                discover_route: NwkRouteDiscovery::Suppress,
+                multicast: false,
+                security: false,
+                source_route: false,
+                destination: false,
+                extended_source: false,
+                end_device_initiator: false,
+                reserved1: 0,
+            },
+            destination: ADDRESS,
+            source: PARENT,
+            radius: 1,
+            sequence_number: 1,
+            destination_ieee: None,
+            source_ieee: None,
+            multicast_control: None,
+            source_route: None,
+        };
+
+        let mut bytes = nwk_header.to_bytes().to_vec();
+        bytes.extend_from_slice(&command.encrypt(&key_transport_key(&tc_link_key()), &aux_header));
+        bytes
+    }
+
+    fn data_frame(payload: &[u8]) -> Ieee802154Frame<&[u8]> {
+        Ieee802154Frame::Data(Ieee802154DataFrame {
+            header: Ieee802154FrameHeader {
+                frame_control: Ieee802154FrameControl {
+                    frame_type: Ieee802154FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    reserved1: false,
+                    sequence_number_suppression: false,
+                    information_elements_present: false,
+                    dest_addr_mode: Ieee802154AddressingMode::Short,
+                    frame_version: Ieee802154FrameVersion::Ieee2003,
+                    src_addr_mode: Ieee802154AddressingMode::Short,
+                },
+                sequence_number: Some(2),
+                dest_pan_id: Some(PAN_ID),
+                dest_address: Some(Ieee802154Address::Nwk(ADDRESS)),
+                src_pan_id: None,
+                src_address: Some(Ieee802154Address::Nwk(PARENT)),
+            },
+            payload,
+            fcs: 0x0000,
+        })
+    }
+
+    /// An attempt whose association request was acked, with the actions so far.
+    fn attach_requested(now: Instant) -> (Attach, VecDeque<Action>) {
+        let mut actions = VecDeque::new();
+        let mut attach = Attach::start(parent(), Duration::from_millis(500), &mut actions);
+        assert_eq!(attach.handle_transmitted(now, true), None);
+        actions.clear();
+        (attach, actions)
+    }
+
+    /// An attempt whose data request was acked: the response may come now.
+    fn attach_polled(now: Instant) -> (Attach, VecDeque<Action>) {
+        let (mut attach, mut actions) = attach_requested(now);
+        let poll_at = attach.next_timeout().unwrap();
+        assert_eq!(attach.handle_timeout(poll_at, &mut actions), None);
+        assert_eq!(
+            take(&mut actions),
+            [Action::SendDataRequest {
+                pan_id: PAN_ID,
+                parent: PARENT,
+            }]
+        );
+        assert_eq!(attach.handle_transmitted(poll_at, true), None);
+        (attach, actions)
+    }
+
+    fn take(actions: &mut VecDeque<Action>) -> Vec<Action> {
+        core::mem::take(actions).into()
+    }
+
+    const fn associated_radio() -> Action {
+        Action::Radio(RadioSetup {
+            channel: 15,
+            pan_id: PAN_ID,
+            short_address: ADDRESS,
+            promiscuous: false,
+        })
+    }
+
+    fn handle(
+        attach: &mut Attach,
+        now: Instant,
+        frame: &Ieee802154Frame<&[u8]>,
+        actions: &mut VecDeque<Action>,
+    ) -> Option<Result<Joined, AttachError>> {
+        attach.handle_frame(now, frame, OUR_IEEE, &tc_link_key(), actions)
+    }
+
+    #[test]
+    fn response_before_the_poll_is_ignored() {
+        let now = Instant::from_micros(0);
+        let (mut attach, mut actions) = attach_requested(now);
+
+        // Sent indirectly, a response can only follow our poll: this one is from an
+        // earlier attempt
+        let response = association_response(
+            PAN_ID,
+            ADDRESS,
+            Ieee802154AssociationStatus::AssociationSuccessful,
+        );
+        assert_eq!(handle(&mut attach, now, &response, &mut actions), None);
+        assert!(actions.is_empty());
+
+        // The attempt still polls for its own response
+        let poll_at = attach.next_timeout().unwrap();
+        assert_eq!(attach.handle_timeout(poll_at, &mut actions), None);
+        assert_eq!(
+            take(&mut actions),
+            [Action::SendDataRequest {
+                pan_id: PAN_ID,
+                parent: PARENT,
+            }]
+        );
+    }
+
+    #[test]
+    fn response_on_another_pan_is_ignored() {
+        let now = Instant::from_micros(0);
+        let (mut attach, mut actions) = attach_polled(now);
+
+        let response = association_response(
+            PanId(0x9999),
+            ADDRESS,
+            Ieee802154AssociationStatus::AssociationSuccessful,
+        );
+        assert_eq!(handle(&mut attach, now, &response, &mut actions), None);
+        assert!(actions.is_empty());
+
+        let response = association_response(
+            PAN_ID,
+            ADDRESS,
+            Ieee802154AssociationStatus::AssociationSuccessful,
+        );
+        assert_eq!(handle(&mut attach, now, &response, &mut actions), None);
+        assert_eq!(take(&mut actions), [associated_radio()]);
+    }
+
+    #[test]
+    fn unassignable_address_fails_the_attempt() {
+        let now = Instant::from_micros(0);
+        let (mut attach, mut actions) = attach_polled(now);
+
+        let response = association_response(
+            PAN_ID,
+            Nwk(0xFFFE),
+            Ieee802154AssociationStatus::AssociationSuccessful,
+        );
+        assert_eq!(
+            handle(&mut attach, now, &response, &mut actions),
+            Some(Err(AttachError::InvalidAddress(Nwk(0xFFFE))))
+        );
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn network_key_of_a_distributed_network_is_ignored() {
+        let now = Instant::from_micros(0);
+        let (mut attach, mut actions) = attach_polled(now);
+        let response = association_response(
+            PAN_ID,
+            ADDRESS,
+            Ieee802154AssociationStatus::AssociationSuccessful,
+        );
+        assert_eq!(handle(&mut attach, now, &response, &mut actions), None);
+
+        let distributed = network_key_transport(DISTRIBUTED_TRUST_CENTER);
+        let frame = data_frame(&distributed);
+        assert_eq!(handle(&mut attach, now, &frame, &mut actions), None);
+
+        let centralized = network_key_transport(TRUST_CENTER);
+        let frame = data_frame(&centralized);
+        let joined = handle(&mut attach, now, &frame, &mut actions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(joined.trust_center, TRUST_CENTER);
+        assert_eq!(joined.network_key, NETWORK_KEY);
+        assert_eq!(joined.parent_ieee, PARENT_IEEE);
+    }
+}
