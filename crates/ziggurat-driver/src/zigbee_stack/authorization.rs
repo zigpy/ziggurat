@@ -11,6 +11,7 @@ use ziggurat_zigbee::aps::frame::{
     ApsCommandFrame, ApsCommandFrameCommand, ApsRemoveDeviceCommandFrame, ApsTunnelCommandFrame,
     ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus,
 };
+use ziggurat_zigbee::constants::APS_SECURITY_TIMEOUT;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand};
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
 use ziggurat_zigbee::nwk::neighbors::Relationship;
@@ -153,6 +154,51 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 return;
             }
             stack.announce_join(child, eui64);
+        });
+    }
+
+    /// Spec 4.6.3.2.1: report a child without the network key to a remote trust center,
+    /// and remove the child unless the trust center authorizes it in time.
+    pub(super) fn report_unauthenticated_child(
+        &self,
+        trust_center: Eui64,
+        nwk: Nwk,
+        eui64: Eui64,
+        status: ApsUpdateDeviceStatus,
+    ) {
+        self.send_update_device(trust_center, nwk, eui64, status);
+
+        let attached_at = self
+            .core()
+            .nib
+            .neighbors
+            .child(eui64)
+            .and_then(|entry| entry.attached_at);
+        let stack = self
+            .self_weak
+            .upgrade()
+            .expect("Unable to upgrade self reference");
+        // The trust center sends the key through us, and the child's first NWK-secured
+        // frame authenticates it. A trust center may refuse a child by sending nothing
+        // (spec 4.6.3.2.2). The wait is twice the child's own, so a key that comes at
+        // the end of that still leaves the child time to send a frame.
+        self.push_tasklet(async move {
+            R::sleep(APS_SECURITY_TIMEOUT * 2).await;
+
+            // A later attachment of the same device has a timer of its own
+            let unauthorized = stack
+                .core()
+                .nib
+                .neighbors
+                .child(eui64)
+                .is_some_and(|entry| {
+                    entry.relationship == Relationship::UnauthenticatedChild
+                        && entry.attached_at == attached_at
+                });
+            if unauthorized {
+                tracing::warn!("The trust center did not authorize our child {eui64:?}");
+                stack.remove_child(eui64);
+            }
         });
     }
 

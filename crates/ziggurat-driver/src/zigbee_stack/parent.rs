@@ -150,7 +150,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 self.carry_out_child_join(actions).await;
             }
             Authorization::Remote(trust_center) => {
-                self.send_update_device(trust_center, short_address, eui64, status);
+                self.report_unauthenticated_child(trust_center, short_address, eui64, status);
             }
         }
     }
@@ -445,9 +445,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             // A remote trust center tunnels the key to us, and the join is announced once
             // it is relayed
             Authorization::Remote(trust_center) => {
-                self.send_update_device(trust_center, assigned_nwk, source_ieee, status);
                 if secured {
+                    self.send_update_device(trust_center, assigned_nwk, source_ieee, status);
                     self.announce_join(assigned_nwk, source_ieee);
+                } else {
+                    self.report_unauthenticated_child(
+                        trust_center,
+                        assigned_nwk,
+                        source_ieee,
+                        status,
+                    );
                 }
             }
         }
