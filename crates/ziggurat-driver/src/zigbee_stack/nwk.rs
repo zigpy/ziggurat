@@ -417,7 +417,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     // The guard is moved into `commit_sends`; the lint misreads the `?` return path
     #[allow(clippy::significant_drop_tightening)]
     pub(super) fn send_unicast(&self, send: Unicast) -> Result<SendHandle, EnqueueError> {
-        self.admit_on_network()?;
         let Unicast {
             frame: mut nwk_frame,
             security,
@@ -828,7 +827,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     // The guard is moved into `commit_sends`; the lint misses the move
     #[allow(clippy::significant_drop_tightening)]
     pub(super) fn send_broadcast(&self, send: Broadcast) -> Result<SendHandle, EnqueueError> {
-        self.admit_on_network()?;
         let Broadcast {
             frame: mut nwk_frame,
             security,
@@ -906,7 +904,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         &self,
         send: Broadcast,
     ) -> Result<SendHandle, EnqueueError> {
-        self.admit_on_network()?;
         let Broadcast {
             frame: mut nwk_frame,
             security,
@@ -917,19 +914,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Ok(self.enqueue_broadcast(Frame::nwk(nwk_frame, security), policy, Schedule::Once))
     }
 
-    /// Whether we are on the network: not while our rejoin runs.
+    /// Whether we are on the network: not during a trip of our rejoin. Frames we
+    /// originate meanwhile wait in the queue.
     pub(super) fn on_network(&self) -> bool {
-        !self.rejoining.load(AtomicOrdering::Acquire)
-    }
-
-    /// Spec 3.6.2.1: only a device on its network sends NWK frames. Every NWK frame we
-    /// originate passes here. The rejoin's own frames go to the radio directly.
-    fn admit_on_network(&self) -> Result<(), EnqueueError> {
-        if self.on_network() {
-            Ok(())
-        } else {
-            Err(EnqueueError::NotOnNetwork)
-        }
+        !self.away.load(AtomicOrdering::Acquire)
     }
 
     /// Encrypt and broadcast a single copy of a frame.

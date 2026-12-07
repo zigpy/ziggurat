@@ -85,7 +85,9 @@ pub(crate) async fn steer<P: RadioPhy, R: Runtime>(
                     continue;
                 }
                 Action::Done(result) => return Ok(result),
-                Action::SendRejoinRequest { .. } | Action::RejoinDone(_) => {
+                Action::SendRejoinRequest { .. }
+                | Action::ReturnToNetwork
+                | Action::RejoinDone(_) => {
                     unreachable!("steering does not rejoin")
                 }
             };

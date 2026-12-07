@@ -116,9 +116,6 @@ pub enum EnqueueError {
     RouteDiscoverySuppressed,
     #[error("network not started")]
     NotStarted,
-    /// We rejoin the network, so we are not on it
-    #[error("not on the network")]
-    NotOnNetwork,
 }
 
 /// A radio failure, or the stack shutting down before the work was done.
@@ -953,8 +950,14 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// Wakes our rejoin when a rejoin response or the network key came
     rejoin_wake: Notify,
     /// Set from the start of our rejoin until it succeeds, including the waits between
-    /// attempts. We are not on the network meanwhile.
+    /// attempts
     rejoining: AtomicBool,
+    /// Set during a trip of our rejoin, while the radio is set up for another channel
+    /// or parent. We are not on our network meanwhile.
+    away: AtomicBool,
+    /// Held by the sender task across each transmit. A trip of our rejoin takes it
+    /// once to wait out the transmit in flight.
+    transmit_gate: AsyncMutex<()>,
     /// The TSN of the node descriptor request the trust center contact check waits on
     trust_center_contact_tsn: Mutex<Option<u8>>,
     /// Wakes the trust center contact check when its response came
@@ -1148,6 +1151,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             leave_wake: Notify::new(),
             rejoin_wake: Notify::new(),
             rejoining: AtomicBool::new(false),
+            away: AtomicBool::new(false),
+            transmit_gate: AsyncMutex::new(()),
             trust_center_contact_tsn: Mutex::new(None),
             trust_center_contact_wake: Notify::new(),
             mtorr_wake: Notify::new(),
@@ -1574,16 +1579,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Err(RadioError::Timeout)
     }
 
-    /// Program the radio with our network parameters, or while our rejoin runs, with
-    /// the setup it asked for. A radio reset wipes all of this, so it must be re-applied
-    /// after every reset.
+    /// Program the radio with our network parameters, or during a trip of our rejoin,
+    /// with the setup the trip asked for. A radio reset wipes all of this, so it must be
+    /// re-applied after every reset.
     async fn apply_radio_configuration(&self) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
         #[allow(clippy::option_if_let_else)]
         let setup = {
             let core = self.core();
-            match &core.rejoin {
-                Some(rejoin) => rejoin.radio.clone(),
+            match core.rejoin.as_ref().and_then(|rejoin| rejoin.radio.clone()) {
+                Some(trip) => trip,
                 None => RadioSetup {
                     channel: core.nib.channel,
                     pan_id: core.nib.pan_id,

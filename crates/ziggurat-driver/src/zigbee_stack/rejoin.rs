@@ -53,13 +53,14 @@ const ROUTER_CAPABILITY: NwkRejoinCapabilityInformation = NwkRejoinCapabilityInf
     allocate_address: true,
 };
 
-/// Our rejoin while it runs: the machine, and the radio setup it last asked for.
-// Meanwhile, received frames are filtered by that setup's PAN ID and short address
+/// Our rejoin while it runs: the machine, and during a trip, the radio setup the trip
+/// asked for.
+// During a trip, received frames are filtered by that setup's PAN ID and short address
 // instead of ours, and radio recovery programs that setup.
 #[derive(Debug)]
 pub struct ActiveRejoin {
     pub rejoin: Rejoin,
-    pub radio: RadioSetup,
+    pub radio: Option<RadioSetup>,
 }
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -89,6 +90,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             match self.run_rejoin(trust_center_lost).await {
                 Ok(Ok(())) => {
                     tracing::info!("Rejoined the network");
+                    self.rejoining.store(false, AtomicOrdering::Release);
                     return;
                 }
                 Ok(Err(error)) => tracing::warn!("Rejoin failed: {error:?}, retrying in {delay:?}"),
@@ -112,20 +114,34 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let outcome = self.drive_rejoin().await;
         self.core().rejoin = None;
 
-        match outcome {
-            Ok(Ok(rejoined)) => {
-                self.apply_rejoin(rejoined).await?;
-                Ok(Ok(()))
-            }
-            Ok(Err(error)) => {
-                self.apply_radio_configuration().await?;
-                Ok(Err(error))
-            }
-            Err(error) => {
-                self.apply_radio_configuration().await?;
-                Err(error.into())
-            }
+        let result = match outcome {
+            Ok(Ok(rejoined)) => self.apply_rejoin(rejoined).await.map(Ok),
+            Ok(Err(error)) => match self.apply_radio_configuration().await {
+                Ok(()) => Ok(Err(error)),
+                Err(e) => Err(e.into()),
+            },
+            Err(error) => match self.apply_radio_configuration().await {
+                Ok(()) => Err(error.into()),
+                Err(e) => Err(e.into()),
+            },
+        };
+        // However the last trip ended, we are back on our network
+        self.end_trip();
+        result
+    }
+
+    /// Leave our network for a trip, once the transmit in flight is done. No other
+    /// transmit starts until the trip ends.
+    async fn start_trip(&self) {
+        if !self.away.swap(true, AtomicOrdering::AcqRel) {
+            drop(self.transmit_gate.lock().await);
         }
+    }
+
+    /// Back on our network after a trip: what waited in the queue goes out.
+    fn end_trip(&self) {
+        self.away.store(false, AtomicOrdering::Release);
+        self.send_wake.notify_one();
     }
 
     #[allow(clippy::significant_drop_tightening)] // the rejoin is built under the core lock
@@ -149,16 +165,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             secondary_channels: ChannelMask(ChannelMask::BDB_SECONDARY.0 & channel_mask),
             scan_duration: SCAN_DURATION,
             mac_response_wait_time: self.tunables.mac_response_wait_time(),
-        };
-        let radio = RadioSetup {
-            channel: core.nib.channel,
-            pan_id: core.nib.pan_id,
-            short_address: core.nib.network_address,
-            promiscuous: self.state.hack_disable_tx,
+            rest: self.tunables.rejoin_rest(),
         };
         core.rejoin = Some(ActiveRejoin {
             rejoin: Rejoin::new(config, now),
-            radio,
+            radio: None,
         });
     }
 
@@ -265,11 +276,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             match action {
                 Some(Action::Radio(setup)) => {
+                    self.start_trip().await;
                     // Recovery reads the setup under the same lock, so it never programs
                     // an older one over this
                     let _settings = self.radio_settings.lock().await;
-                    self.core().rejoin.as_mut().expect("the rejoin runs").radio = setup.clone();
+                    self.core().rejoin.as_mut().expect("the rejoin runs").radio =
+                        Some(setup.clone());
                     self.reconfigure_radio(&setup).await?;
+                }
+                Some(Action::ReturnToNetwork) => {
+                    self.core().rejoin.as_mut().expect("the rejoin runs").radio = None;
+                    self.apply_radio_configuration().await?;
+                    self.end_trip();
                 }
                 Some(Action::SendBeaconRequest) => {
                     let acked = self
@@ -539,8 +557,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
         self.apply_radio_configuration().await?;
 
-        // Back on the network: we send again, starting with what follows
-        self.rejoining.store(false, AtomicOrdering::Release);
         self.add_parent(rejoined.parent_ieee, rejoined.parent, rejoined.parent_lqi);
         self.send_device_annce();
         Ok(())

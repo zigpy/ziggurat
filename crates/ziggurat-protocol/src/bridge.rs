@@ -486,7 +486,6 @@ fn enqueue_error(e: &EnqueueError) -> Error {
         EnqueueError::PayloadTooLong => Status::PayloadTooLong.into(),
         EnqueueError::SecurityUnavailable => Status::SecurityUnavailable.into(),
         EnqueueError::RouteDiscoverySuppressed => Status::NoRoute.into(),
-        EnqueueError::NotOnNetwork => Status::NotOnNetwork.into(),
     }
 }
 

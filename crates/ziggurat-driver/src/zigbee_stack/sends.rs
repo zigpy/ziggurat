@@ -272,6 +272,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) async fn sender_task(&self) {
         loop {
             loop {
+                // During a trip of our rejoin, frames wait in the table until it ends
+                let _gate = self.transmit_gate.lock().await;
+                if !self.on_network() {
+                    break;
+                }
+
                 // The frame leaves the table on loan, so the core is unlocked across the
                 // transmit
                 let now = self.core_now();

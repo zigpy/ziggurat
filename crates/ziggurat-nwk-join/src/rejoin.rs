@@ -1,6 +1,10 @@
 //! The rejoin procedure (BDB 10.1): find our network again, on the current channel and
 //! then on the other channels, and rejoin it through a NWK rejoin request (spec
 //! 3.6.1.6.1).
+//!
+//! A router keeps routing for its neighbors while it rejoins. So the procedure is a
+//! series of short trips away from our network, each one scan of one channel or one
+//! rejoin request, with a rest on our network after each.
 
 use alloc::collections::VecDeque;
 use core::time::Duration;
@@ -37,6 +41,8 @@ pub struct RejoinConfig {
     pub scan_duration: u8,
     /// macResponseWaitTime: the wait for a rejoin response
     pub mac_response_wait_time: Duration,
+    /// How long we stay on our network after each trip away from it
+    pub rest: Duration,
 }
 
 impl RejoinConfig {
@@ -128,6 +134,7 @@ enum Awaiting {
 
 #[derive(Debug)]
 enum Phase {
+    /// A trip: one channel of the step
     Scanning(Scan),
     Requesting {
         attempt: Attempt,
@@ -135,17 +142,26 @@ enum Phase {
         /// The attempts still to make after this one
         next_attempts: VecDeque<Attempt>,
     },
+    /// On our network until `until`, then the next attempt, or the next channel once
+    /// `attempts` is empty
+    Resting {
+        until: Instant,
+        attempts: VecDeque<Attempt>,
+    },
     Done,
 }
 
 /// The rejoin procedure of BDB 10.1, steps 1 to 4.
-// Each step scans for our network and tries the best parents it found. NWK security is
-// the driver's: it secures the requests, and passes in rejoin responses and the network
-// key decrypted.
+// Each step scans its channels one at a time, and tries the best parents found on each
+// channel before it scans the next. A network is on one channel only, so this finds the
+// parents a scan of all the step's channels would. NWK security is the driver's: it
+// secures the requests, and passes in rejoin responses and the network key decrypted.
 #[derive(Debug)]
 pub struct Rejoin {
     config: RejoinConfig,
     step: Step,
+    /// The channels of the step still to scan
+    channels: VecDeque<u8>,
     phase: Phase,
     actions: VecDeque<Action>,
 }
@@ -159,6 +175,7 @@ impl Rejoin {
         let mut rejoin = Self {
             config,
             step,
+            channels: VecDeque::new(),
             phase: Phase::Done,
             actions: VecDeque::new(),
         };
@@ -177,6 +194,9 @@ impl Rejoin {
             Phase::Requesting {
                 awaiting: Awaiting::Response { deadline } | Awaiting::NetworkKey { deadline, .. },
                 ..
+            }
+            | Phase::Resting {
+                until: deadline, ..
             } => Some(*deadline),
             Phase::Requesting {
                 awaiting: Awaiting::Ack { .. },
@@ -192,7 +212,7 @@ impl Rejoin {
                 if let Some(mut table) = scan.handle_timeout(now, &mut self.actions) {
                     let parents = table.parents(self.config.extended_pan_id);
                     let attempts = self.attempts(&parents);
-                    self.start_next_attempt(now, attempts);
+                    self.rest(now, attempts);
                 }
             }
             Phase::Requesting {
@@ -202,7 +222,11 @@ impl Rejoin {
                 tracing::debug!("Rejoin attempt timed out");
                 self.fail_attempt(now);
             }
-            Phase::Requesting { .. } | Phase::Done => {}
+            Phase::Resting { until, attempts } if now >= *until => {
+                let attempts = core::mem::take(attempts);
+                self.start_next_attempt(now, attempts);
+            }
+            Phase::Requesting { .. } | Phase::Resting { .. } | Phase::Done => {}
         }
     }
 
@@ -339,9 +363,21 @@ impl Rejoin {
         };
 
         self.step = step;
+        self.channels = channels.channels().collect();
+        self.scan_next_channel(now);
+    }
+
+    /// A trip to scan the step's next channel, or the next step once every channel was
+    /// scanned.
+    fn scan_next_channel(&mut self, now: Instant) {
+        let Some(channel) = self.channels.pop_front() else {
+            self.start_next_step(now);
+            return;
+        };
+
         self.phase = Phase::Scanning(Scan::new(
             now,
-            channels,
+            ChannelMask(1 << channel),
             self.config.scan_duration,
             ScanPurpose::Rejoin {
                 extended_pan_id: self.config.extended_pan_id,
@@ -384,7 +420,7 @@ impl Rejoin {
     /// Spec 3.4.6.1: the request goes from our network address, on the parent's PAN.
     fn start_next_attempt(&mut self, now: Instant, mut attempts: VecDeque<Attempt>) {
         let Some(attempt) = attempts.pop_front() else {
-            self.start_next_step(now);
+            self.scan_next_channel(now);
             return;
         };
 
@@ -417,7 +453,16 @@ impl Rejoin {
         else {
             unreachable!("only an attempt fails");
         };
-        self.start_next_attempt(now, next_attempts);
+        self.rest(now, next_attempts);
+    }
+
+    /// End a trip: back on our network, then `attempts` after the rest.
+    fn rest(&mut self, now: Instant, attempts: VecDeque<Attempt>) {
+        self.actions.push_back(Action::ReturnToNetwork);
+        self.phase = Phase::Resting {
+            until: now + self.config.rest,
+            attempts,
+        };
     }
 
     fn start_next_step(&mut self, now: Instant) {
@@ -486,6 +531,7 @@ mod tests {
             secondary_channels: ChannelMask(0),
             scan_duration: 3,
             mac_response_wait_time: crate::BASE_SUPERFRAME_DURATION * 32,
+            rest: Duration::from_secs(1),
         }
     }
 
@@ -517,17 +563,25 @@ mod tests {
         }
     }
 
+    /// The end of a trip: back on our network until the rest is over.
+    fn rest(rejoin: &mut Rejoin) {
+        assert_eq!(drain(rejoin), [Action::ReturnToNetwork]);
+        rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+    }
+
     /// Scan the current channel, then the primary channel, where the beacon is heard.
     fn scan_to_primary_channel(rejoin: &mut Rejoin, current_channel_scans: usize) {
         for _ in 0..current_channel_scans {
             assert_eq!(drain(rejoin), [scan_radio(15), Action::SendBeaconRequest]);
             rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+            rest(rejoin);
         }
         assert_eq!(drain(rejoin), [scan_radio(11), Action::SendBeaconRequest]);
 
         let beacon = Ieee802154Frame::from_bytes_without_fcs(&BEACON).unwrap();
         rejoin.handle_frame(&beacon, 11, 200);
         rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+        rest(rejoin);
     }
 
     #[test]
@@ -584,9 +638,11 @@ mod tests {
         assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(true)]);
 
         rejoin.handle_transmitted(now, false);
+        rest(&mut rejoin);
         assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(false)]);
 
         rejoin.handle_transmitted(now, false);
+        rest(&mut rejoin);
         assert_eq!(
             drain(&mut rejoin),
             [Action::RejoinDone(Err(RejoinError::NoParent))]
@@ -614,6 +670,7 @@ mod tests {
 
         // That result ends the refused attempt, not the trust center rejoin after it
         rejoin.handle_transmitted(now, false);
+        rest(&mut rejoin);
         assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(false)]);
     }
 }

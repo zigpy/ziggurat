@@ -73,6 +73,9 @@ pub enum Action {
     },
     /// Steering is over. No actions follow.
     Done(Result<Joined, SteeringError>),
+    /// Program the radio for our own network again, and operate on it as usual until
+    /// the next `Radio`.
+    ReturnToNetwork,
     /// The rejoin is over. No actions follow.
     RejoinDone(Result<Rejoined, RejoinError>),
 }

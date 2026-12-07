@@ -408,6 +408,10 @@ tunables! {
     rejoin_retry_initial_delay: Duration = Duration::from_secs(60),
     rejoin_retry_max_delay: Duration = Duration::from_secs(60 * 60),
 
+    /// How long a rejoining router stays on its network after each trip away from it:
+    /// one scan of one channel, or one rejoin request.
+    rejoin_rest: Duration = Duration::from_secs(1),
+
     /// How many join attempts one network gets during steering before the next network
     /// is tried (BDB 9.8 step 7). The default is bdbcRecSameNetworkRetryAttempts. BDB
     /// allows up to bdbcMaxSameNetworkRetryAttempts (10).

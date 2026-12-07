@@ -275,12 +275,17 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return None;
         }
 
-        // While our rejoin runs, the radio has the PAN ID and short address it gave it
+        // During a trip of our rejoin, the radio has the PAN ID and short address the
+        // trip gave it
         #[allow(clippy::option_if_let_else)]
         let (pan_id, network_address) = {
             let core = self.core();
-            match &core.rejoin {
-                Some(rejoin) => (rejoin.radio.pan_id, rejoin.radio.short_address),
+            match core
+                .rejoin
+                .as_ref()
+                .and_then(|rejoin| rejoin.radio.as_ref())
+            {
+                Some(trip) => (trip.pan_id, trip.short_address),
                 None => (core.nib.pan_id, core.nib.network_address),
             }
         };
