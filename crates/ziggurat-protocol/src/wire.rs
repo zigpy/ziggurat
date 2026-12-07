@@ -857,6 +857,8 @@ pub struct TrustCenterAddressPayload {
 }
 
 /// Off-network steering (BDB 9.8): scan, join a network as a router, and start it.
+/// Write the outgoing NWK frame counter first: the joined network cannot start without
+/// one.
 #[abstract_bits]
 #[derive(Debug, Clone)]
 pub struct SteerPayload {
