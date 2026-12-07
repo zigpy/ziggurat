@@ -87,7 +87,13 @@ impl OutgoingFrameCounter {
             return None;
         }
 
-        let reservation = self.counter.checked_add(RESERVATION_SIZE).unwrap();
+        // Spec 4.3.1.2: the last counter, u32::MAX, is never used. Once it is reserved
+        // up to, nothing is left to reserve
+        let reservation = self.counter.saturating_add(RESERVATION_SIZE);
+        if reservation <= self.limit {
+            return None;
+        }
+
         self.requested = Some(reservation);
         Some(reservation)
     }
