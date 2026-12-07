@@ -246,3 +246,66 @@ impl TrustCenterKeyExchange {
         self.actions.push_back(Action::Done(result));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nwk::commands::{
+        NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
+        NwkRejoinCapabilityInformationPowerSource,
+    };
+    use crate::zdp::{FREQUENCY_BAND_2400_MHZ, LogicalType, NodeDescriptor, ServerMask, ZdpStatus};
+
+    /// A Node_Desc_rsp from a coordinator trust center of `stack_compliance_revision`.
+    fn node_desc_rsp(stack_compliance_revision: u8) -> NodeDescRsp {
+        NodeDescRsp {
+            status: ZdpStatus::Success,
+            nwk_addr_of_interest: ziggurat_ieee_802154::types::Nwk(0x0000),
+            node_descriptor: Some(NodeDescriptor {
+                logical_type: LogicalType::Coordinator,
+                complex_descriptor_available: false,
+                user_descriptor_available: false,
+                aps_flags: 0,
+                frequency_band: FREQUENCY_BAND_2400_MHZ,
+                mac_capability_flags: NwkRejoinCapabilityInformation {
+                    alternate_pan_coordinator: false,
+                    device_type: NwkRejoinCapabilityInformationDeviceType::Router,
+                    power_source: NwkRejoinCapabilityInformationPowerSource::MainsPowered,
+                    receiver_on_when_idle: true,
+                    reserved1: 0,
+                    reserved2: 0,
+                    security_capability: false,
+                    allocate_address: true,
+                },
+                manufacturer_code: 0x0000,
+                maximum_buffer_size: 82,
+                maximum_incoming_transfer_size: 128,
+                server_mask: ServerMask {
+                    primary_trust_center: true,
+                    backup_trust_center: false,
+                    network_manager: true,
+                    stack_compliance_revision,
+                },
+                maximum_outgoing_transfer_size: 128,
+                descriptor_capability_field: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn timeout_after_a_reply_finished_the_exchange() {
+        let start = Instant::from_micros(0);
+        let mut exchange = TrustCenterKeyExchange::new(Eui64([1; 8]), Eui64([2; 8]), 1, start);
+        assert_eq!(
+            exchange.poll_action(),
+            Some(Action::SendNodeDescReq { tsn: 1 })
+        );
+
+        exchange.handle_node_desc_rsp(start, 1, &node_desc_rsp(LAST_REVISION_WITHOUT_KEY_EXCHANGE));
+        assert_eq!(exchange.poll_action(), Some(Action::Done(Ok(None))));
+
+        // The driver still wakes at the deadline it was waiting for
+        exchange.handle_timeout(start + ATTEMPT_TIMEOUT);
+        assert_eq!(exchange.poll_action(), None);
+    }
+}
