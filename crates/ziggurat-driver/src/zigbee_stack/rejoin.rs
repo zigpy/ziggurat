@@ -470,9 +470,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         }
 
-        core.rejoin
-            .as_mut()
-            .expect("only a rejoin takes the network key")
+        // The rejoin may have ended since the caller checked
+        let Some(active) = core.rejoin.as_mut() else {
+            return;
+        };
+        active
             .rejoin
             .handle_network_key(descriptor.key, descriptor.sequence_number);
         drop(guard);
