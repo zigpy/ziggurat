@@ -214,7 +214,7 @@ impl Steering {
         self.phase = Phase::Joining {
             networks,
             parents,
-            attempts_left: attempts - 1,
+            attempts_left: attempts.saturating_sub(1),
             attach: Attach::start(
                 parent,
                 self.retries.mac_response_wait_time,
