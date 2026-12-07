@@ -21,9 +21,6 @@ use crate::sync::{Mutex, Notify};
 use super::{Persisted, ZigbeeCore, ZigbeeStack};
 
 /// Non-volatile storage of persisted state.
-// A new network is stored into an erased NVRAM. A `load` that lacks an entry the network
-// needs (see `Persisted::hold_network`) builds no stack, so a network whose storing was
-// cut off never runs.
 pub trait Nvram: Send {
     /// Make the state durable before returning. The caller holds off the action that
     /// depends on it until then.
