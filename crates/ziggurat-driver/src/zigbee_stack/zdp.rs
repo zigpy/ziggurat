@@ -236,7 +236,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 unicast,
                 core.nib.channel_change_pending,
                 core.nib.next_channel_change,
-                core.aib.trust_center_address,
             );
             if matches!(update, Some(NwkUpdate::ChangeChannel { .. })) {
                 core.nib.channel_change_pending = true;

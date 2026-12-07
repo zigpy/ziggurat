@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 use core::time::Duration;
-use ziggurat_ieee_802154::types::{Eui64, Nwk};
+use ziggurat_ieee_802154::types::Nwk;
 
 use super::{MgmtNwkUpdateNotify, MgmtNwkUpdateReq, ZdpStatus};
 
@@ -17,9 +17,6 @@ const CHANNEL_BITS: u32 = !CHANNEL_PAGE_BITS;
 /// 802.15.4 `aBaseSuperframeDuration`, and the 2.4 GHz symbol period.
 const BASE_SUPERFRAME_DURATION_SYMBOLS: u64 = 960;
 const SYMBOL_PERIOD_MICROS: u64 = 16;
-
-/// `apsTrustCenterAddress` in a distributed security network, which has no trust center.
-const DISTRIBUTED_TRUST_CENTER_ADDRESS: Eui64 = Eui64([0xFF; 8]);
 
 /// The largest ScanCount a request may carry. R23.2 allows one (spec 2.4.3.3.9), but
 /// earlier revisions allow five.
@@ -47,14 +44,12 @@ impl NwkUpdate {
     /// refused while an earlier one is still waiting to happen, as EmberZNet does, so a
     /// late request cannot undo a newer one.
     ///
-    /// `next_channel_change` is `nwkNextChannelChange`; `trust_center_address` is
-    /// `apsTrustCenterAddress`.
+    /// `next_channel_change` is `nwkNextChannelChange`.
     pub fn from_request(
         request: &MgmtNwkUpdateReq,
         unicast: bool,
         channel_change_pending: bool,
         next_channel_change: u32,
-        trust_center_address: Eui64,
     ) -> Option<Self> {
         let reject_with = |status| unicast.then_some(Self::Reject(status));
         let reject = || reject_with(ZdpStatus::InvRequestType);
@@ -95,11 +90,9 @@ impl NwkUpdate {
                     .nwk_manager_addr
                     .expect("a manager update carries the manager");
 
-                // Spec 2.4.3.3.9.2 step 4a: in a network with a trust center, the
-                // manager is the coordinator
-                if trust_center_address != DISTRIBUTED_TRUST_CENTER_ADDRESS
-                    && manager != Nwk(0x0000)
-                {
+                // Spec 2.4.3.3.9.2 step 4a: with a trust center, the manager is the
+                // coordinator. We support no network without one
+                if manager != Nwk(0x0000) {
                     return None;
                 }
 
@@ -169,8 +162,6 @@ pub fn scan_report(
 mod tests {
     use super::*;
 
-    const TRUST_CENTER: Eui64 = Eui64([0x11; 8]);
-
     // Spec 2.4.3.3.9.2 steps 3a and 4a
     #[test]
     fn test_requests_refused_by_the_network_settings() {
@@ -184,18 +175,18 @@ mod tests {
 
         // A channel other than the announced next one is not authorized
         assert_eq!(
-            NwkUpdate::from_request(&channel_change, true, false, 1 << 20, TRUST_CENTER),
+            NwkUpdate::from_request(&channel_change, true, false, 1 << 20),
             Some(NwkUpdate::Reject(ZdpStatus::NotAuthorized))
         );
         assert_eq!(
-            NwkUpdate::from_request(&channel_change, true, false, 1 << 15, TRUST_CENTER),
+            NwkUpdate::from_request(&channel_change, true, false, 1 << 15),
             Some(NwkUpdate::ChangeChannel {
                 channel: 15,
                 update_id: 1,
             })
         );
 
-        let manager_update = MgmtNwkUpdateReq {
+        let mut manager_update = MgmtNwkUpdateReq {
             scan_channels: 1 << 15,
             scan_duration: 0xFF,
             scan_count: None,
@@ -203,22 +194,17 @@ mod tests {
             nwk_manager_addr: Some(Nwk(0x1234)),
         };
 
-        // With a trust center, only the coordinator can be the manager
+        // Only the coordinator can be the manager
         assert_eq!(
-            NwkUpdate::from_request(&manager_update, true, false, 0, TRUST_CENTER),
+            NwkUpdate::from_request(&manager_update, true, false, 0),
             None
         );
+        manager_update.nwk_manager_addr = Some(Nwk(0x0000));
         assert_eq!(
-            NwkUpdate::from_request(
-                &manager_update,
-                true,
-                false,
-                0,
-                DISTRIBUTED_TRUST_CENTER_ADDRESS
-            ),
+            NwkUpdate::from_request(&manager_update, true, false, 0),
             Some(NwkUpdate::UpdateManager {
                 channel_mask: 1 << 15,
-                manager: Nwk(0x1234),
+                manager: Nwk(0x0000),
             })
         );
     }

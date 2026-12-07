@@ -21,7 +21,7 @@ use ziggurat_zigbee::nwk::commands::{
 
 use super::{
     Confirm, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy,
-    Unicast, ZigbeeCore, ZigbeeNotification, ZigbeeStack, neighbors,
+    Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -139,39 +139,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         }
 
-        let actions = self.report_child_join(
+        let Some(actions) = self.report_child_join(
             short_address,
             eui64,
             ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
-        );
-        match actions {
-            Some(actions) => self.carry_out_child_join(actions).await,
-            None => self.deliver_key_and_announce(short_address, eui64).await,
-        }
-    }
-
-    /// Without a trust center: deliver the network key under the device's stored link
-    /// key, otherwise the well-known one, and announce the join once the transport lands.
-    async fn deliver_key_and_announce(&self, nwk: Nwk, eui64: Eui64) {
-        let link_key = {
-            let core = self.core();
-            let unkeyed = ZigbeeCore::unkeyed_link_key(None, eui64);
-            core.aib.aps_security.link_key(eui64, unkeyed).0
-        };
-
-        let Some(key_transport) = self.send_network_key(nwk, eui64, &link_key) else {
+        ) else {
+            tracing::warn!("No local trust center to send {eui64:?} the network key");
             return;
         };
-
-        if let Err(err) = key_transport.delivered().await {
-            tracing::warn!(
-                "Network key transport to {eui64:?} was not delivered ({err}); \
-                 the device will retry"
-            );
-            return;
-        }
-
-        self.announce_join(nwk, eui64);
+        self.carry_out_child_join(actions).await;
     }
 
     /// Emit the `DeviceJoined` notification for a device whose key material is in place.
@@ -439,20 +415,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         } else {
             // A trust center rejoin means the device no longer has the network key. The
             // join is announced only once the key transport lands
+            let Some(actions) = actions else {
+                tracing::warn!("No local trust center to send {source_ieee:?} the network key");
+                return;
+            };
+
             let stack = self
                 .self_weak
                 .upgrade()
                 .expect("Unable to upgrade self reference");
 
             self.push_tasklet(async move {
-                match actions {
-                    Some(actions) => stack.carry_out_child_join(actions).await,
-                    None => {
-                        stack
-                            .deliver_key_and_announce(assigned_nwk, source_ieee)
-                            .await
-                    }
-                }
+                stack.carry_out_child_join(actions).await;
             });
         }
     }
