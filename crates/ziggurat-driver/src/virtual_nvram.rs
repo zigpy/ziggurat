@@ -155,7 +155,7 @@ fn write_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
             device_type,
             rx_on_when_idle,
             timeout,
-        } => Some(ZigbeeNotification::Child {
+        } => Some(ZigbeeNotification::ChildChanged {
             ieee: *ieee,
             nwk: *nwk,
             device_type: *device_type,

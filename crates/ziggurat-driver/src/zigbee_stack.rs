@@ -752,7 +752,7 @@ pub enum ZigbeeNotification {
     ChannelMaskChanged { channel_mask: u32 },
     /// An end device child was added or changed; the client persists it to restore the
     /// child as it is
-    Child {
+    ChildChanged {
         ieee: Eui64,
         nwk: Nwk,
         device_type: NwkDeviceType,

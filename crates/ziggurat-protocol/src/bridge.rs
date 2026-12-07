@@ -697,13 +697,13 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
                 channel_mask: *channel_mask,
             })
         }
-        ZigbeeNotification::Child {
+        ZigbeeNotification::ChildChanged {
             ieee,
             nwk,
             device_type,
             rx_on_when_idle,
             timeout,
-        } => Notification::Child(ChildEntry {
+        } => Notification::ChildChanged(ChildEntry {
             ieee: *ieee,
             nwk: *nwk,
             flags: ChildFlags {
