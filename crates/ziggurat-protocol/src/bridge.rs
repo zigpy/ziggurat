@@ -703,6 +703,17 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
                 timeout: timeout_secs(*timeout),
             })
         }
+        ZigbeeNotification::LinkKeyRemoved { ieee } => {
+            Notification::LinkKeyRemoved(LinkKeyRemovedPayload { ieee: *ieee })
+        }
+        ZigbeeNotification::RouteRecordRemoved { destination } => {
+            Notification::RouteRecordRemoved(RouteRecordRemovedPayload {
+                destination: *destination,
+            })
+        }
+        ZigbeeNotification::ChildRemoved { ieee } => {
+            Notification::ChildRemoved(ChildRemovedPayload { ieee: *ieee })
+        }
         ZigbeeNotification::ApsDecryptionFailure {
             source,
             source_ieee,

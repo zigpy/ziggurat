@@ -64,11 +64,14 @@ impl Nvram for VirtualNvram {
     }
 
     async fn erase(&mut self, key: PersistedKey) {
-        // Once a stack runs, the clients learn of removals from the stack itself
-        let Some(staged) = &mut self.staged else {
-            return;
-        };
-        staged.retain(|persisted| persisted.key() != key);
+        match &mut self.staged {
+            Some(staged) => staged.retain(|persisted| persisted.key() != key),
+            None => {
+                if let Some(notification) = erase_notification(key) {
+                    self.notifier.notify(notification);
+                }
+            }
+        }
     }
 
     async fn erase_network(&mut self) {
@@ -177,5 +180,37 @@ fn write_notification(persisted: &Persisted) -> Option<ZigbeeNotification> {
         | Persisted::Child { .. }
         | Persisted::Address { .. }
         | Persisted::Route { .. } => None,
+    }
+}
+
+/// What to tell the clients once a non-critical key is erased.
+fn erase_notification(key: PersistedKey) -> Option<ZigbeeNotification> {
+    match key {
+        PersistedKey::LinkKey(ieee) => Some(ZigbeeNotification::LinkKeyRemoved { ieee }),
+        PersistedKey::SourceRoute(destination) => {
+            Some(ZigbeeNotification::RouteRecordRemoved { destination })
+        }
+        PersistedKey::Child(ieee) => Some(ZigbeeNotification::ChildRemoved { ieee }),
+        PersistedKey::Address(_) | PersistedKey::Route(_) => {
+            unreachable!("{key:?} is rebuilt after a restart, never stored")
+        }
+        PersistedKey::DeviceType
+        | PersistedKey::Depth
+        | PersistedKey::PanId
+        | PersistedKey::ExtendedPanId
+        | PersistedKey::NwkAddress
+        | PersistedKey::IeeeAddress
+        | PersistedKey::NetworkKey
+        | PersistedKey::TcLinkKey
+        | PersistedKey::TclkSeed
+        | PersistedKey::TrustCenterAddress
+        | PersistedKey::Channel
+        | PersistedKey::UpdateId
+        | PersistedKey::TxPower
+        | PersistedKey::Concentrator
+        | PersistedKey::NetworkManager
+        | PersistedKey::ChannelMask
+        | PersistedKey::NwkFrameCounter
+        | PersistedKey::ApsFrameCounter => unreachable!("{key:?} is never erased on its own"),
     }
 }

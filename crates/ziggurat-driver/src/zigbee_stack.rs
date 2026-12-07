@@ -719,6 +719,8 @@ pub enum ZigbeeNotification {
     /// A unique trust center link key was negotiated with a device; the client should
     /// persist it so the device survives a stack restart
     LinkKeyUpdate { ieee: Eui64, key: Key },
+    /// A device's link key was removed; the client stops restoring it
+    LinkKeyRemoved { ieee: Eui64 },
     /// A device joined or rejoined the network, directly or through a router. The
     /// capability is known for direct association/rejoin (our children) and `None` for
     /// joins learned second-hand via an APS Update-Device from a router.
@@ -729,8 +731,10 @@ pub enum ZigbeeNotification {
         device_type: Option<NwkDeviceType>,
         rx_on_when_idle: bool,
     },
-    /// A source route (relay list) to a destination was learned or cleared
+    /// A source route (relay list) to a destination was learned
     RouteRecord { destination: Nwk, relays: Vec<Nwk> },
+    /// A source route to a destination was removed; the client stops restoring it
+    RouteRecordRemoved { destination: Nwk },
     /// A new outgoing APS security frame counter reservation; the client persists it to
     /// prevent a rollback on restart
     ApsFrameCounterUpdate { frame_counter: u32 },
@@ -749,6 +753,8 @@ pub enum ZigbeeNotification {
     /// An end device child's negotiated keepalive timeout; the client persists it to
     /// restore the child with it
     ChildTimeout { ieee: Eui64, timeout: Duration },
+    /// An end device child was removed; the client stops restoring it
+    ChildRemoved { ieee: Eui64 },
     /// A device left the network. The EUI64 is unknown when the leaving device never
     /// made it into the address map. `reason` records how we learned of the departure.
     DeviceLeft {
