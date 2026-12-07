@@ -13,7 +13,6 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::flat_map::FlatMap;
 use ziggurat_zigbee::nwk::NwkDeviceType;
-use ziggurat_zigbee::nwk::routing;
 
 use crate::runtime::{Runtime, Spawn};
 use crate::sync::{Mutex, Notify};
@@ -306,23 +305,8 @@ fn row_value(core: &ZigbeeCore, key: PersistedKey) -> Option<Persisted> {
                 timeout: entry.device_timeout,
             })
         }
-        PersistedKey::Address(ieee) => {
-            let (_, nwk) = core
-                .nib
-                .address_map
-                .entries(core.nib.network_address)
-                .find(|(entry_ieee, _)| *entry_ieee == ieee)?;
-            Some(Persisted::Address { ieee, nwk })
-        }
-        PersistedKey::Route(destination) => {
-            let entry = core.nib.routing.entries().find(|entry| {
-                entry.destination == destination && matches!(entry.status, routing::Status::Active)
-            })?;
-            Some(Persisted::Route {
-                destination,
-                next_hop: entry.next_hop_address,
-                path_cost: entry.path_cost,
-            })
+        PersistedKey::Address(_) | PersistedKey::Route(_) => {
+            unreachable!("{key:?} is rebuilt after a restart, never stored")
         }
         PersistedKey::SourceRoute(destination) => {
             let relays = core.nib.routing.route_record(destination)?.to_vec();
