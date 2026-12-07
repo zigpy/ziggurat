@@ -334,6 +334,13 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         *self.nvram.lock() = Some(nvram);
     }
 
+    /// Erase the network from the NVRAM, keeping the NWK frame counter. No stack runs.
+    async fn erase_network(&self) {
+        let mut nvram = self.take_nvram();
+        nvram.erase_network().await;
+        *self.nvram.lock() = Some(nvram);
+    }
+
     /// Build a stack from what the NVRAM holds, hand it the NVRAM, and start its network.
     async fn start_stack(&self) -> Result<Arc<ZigbeeStack<P, R>>, StartError> {
         if self.stack().is_some() {
@@ -442,6 +449,9 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             return Err(Busy.into());
         }
 
+        // Nothing of an earlier network may carry over into the one we join
+        self.erase_network().await;
+
         let ieee_address = config.ieee_address;
         let tc_link_key = config.tc_link_key.clone();
         let joined = crate::steering::steer::<P, R>(
@@ -458,7 +468,14 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             self.commit(entry).await;
         }
 
-        let stack = self.start_stack().await?;
+        let stack = match self.start_stack().await {
+            Ok(stack) => stack,
+            Err(e) => {
+                // Without its parent and key exchange, the network must not start later
+                self.erase_network().await;
+                return Err(e.into());
+            }
+        };
         stack.add_parent(joined.parent_ieee, joined.parent, joined.parent_lqi);
 
         // BDB 9.8 step 9: a node whose key exchange failed leaves the network again
