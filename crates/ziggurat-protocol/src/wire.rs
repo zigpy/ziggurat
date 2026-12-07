@@ -206,8 +206,6 @@ pub enum Status {
     /// No route to the destination exists, and the request's route control forbade
     /// discovering one.
     NoRoute = 0x24,
-    /// The node rejoins its network, so it is not on it.
-    NotOnNetwork = 0x25,
     // Execution.
     RadioError = 0x30,
     NetworkStartFailed = 0x31,
