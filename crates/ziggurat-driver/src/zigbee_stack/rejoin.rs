@@ -20,7 +20,7 @@ use ziggurat_zigbee::aps::frame::{
     parse_aps_frame,
 };
 use ziggurat_zigbee::aps::security::{AppliedKey, KeyAttributes};
-use ziggurat_zigbee::constants::{APS_SECURITY_TIMEOUT, NO_TRUST_CENTER};
+use ziggurat_zigbee::constants::APS_SECURITY_TIMEOUT;
 use ziggurat_zigbee::nwk::commands::{
     NwkCommand, NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
     NwkRejoinCapabilityInformationPowerSource, NwkRejoinRequestCommand, NwkRejoinResponseCommand,
@@ -579,13 +579,11 @@ const fn rejoin_request_mac_frame<'a>(
     })
 }
 
-/// BDB 10.1: a centralized network, whose trust center link key we have verified.
+/// BDB 10.1: the network counts as centralized once our trust center link key is
+/// verified.
 fn has_verified_trust_center_key(core: &ZigbeeCore) -> bool {
-    let trust_center = core.aib.trust_center_address;
-    trust_center != NO_TRUST_CENTER
-        && core
-            .aib
-            .aps_security
-            .device_key(trust_center)
-            .is_some_and(|key| key.attributes == KeyAttributes::Verified)
+    core.aib
+        .aps_security
+        .device_key(core.aib.trust_center_address)
+        .is_some_and(|key| key.attributes == KeyAttributes::Verified)
 }

@@ -15,7 +15,6 @@ use crate::aps::frame::{
     ApsTrustCenterLinkKeyDescriptor,
 };
 use crate::aps::security::{AppliedKey, ApsSecurity};
-use crate::constants::NO_TRUST_CENTER;
 use crate::crypto::verify_key_hash;
 use crate::zdp::NodeDescRsp;
 
@@ -93,12 +92,7 @@ impl TrustCenterKeyExchange {
             actions: VecDeque::new(),
         };
 
-        // Step 2: a distributed network has no trust center to exchange keys with
-        if trust_center == NO_TRUST_CENTER {
-            exchange.finish(Ok(None));
-        } else {
-            exchange.start_step(now, State::NodeDescriptor { tsn });
-        }
+        exchange.start_step(now, State::NodeDescriptor { tsn });
         exchange
     }
 
