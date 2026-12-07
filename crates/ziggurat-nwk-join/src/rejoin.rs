@@ -650,6 +650,70 @@ mod tests {
     }
 
     #[test]
+    fn each_channel_is_its_own_trip() {
+        let now = Instant::from_micros(0);
+        let mut rejoin = Rejoin::new(
+            RejoinConfig {
+                primary_channels: ChannelMask((1 << 11) | (1 << 20)),
+                ..config(true)
+            },
+            now,
+        );
+
+        assert_eq!(
+            drain(&mut rejoin),
+            [scan_radio(15), Action::SendBeaconRequest]
+        );
+        rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+        rest(&mut rejoin);
+        assert_eq!(
+            drain(&mut rejoin),
+            [scan_radio(11), Action::SendBeaconRequest]
+        );
+
+        // Nothing heard on channel 11: back on our network before channel 20
+        let dwell_end = rejoin.next_timeout().unwrap();
+        rejoin.handle_timeout(dwell_end);
+        assert_eq!(drain(&mut rejoin), [Action::ReturnToNetwork]);
+        assert_eq!(
+            rejoin.next_timeout(),
+            Some(dwell_end + Duration::from_secs(1))
+        );
+        rejoin.handle_timeout(dwell_end);
+        assert_eq!(drain(&mut rejoin), []);
+
+        rejoin.handle_timeout(dwell_end + Duration::from_secs(1));
+        assert_eq!(
+            drain(&mut rejoin),
+            [scan_radio(20), Action::SendBeaconRequest]
+        );
+    }
+
+    #[test]
+    fn unassignable_address_fails_the_attempt() {
+        let now = Instant::from_micros(0);
+        let mut rejoin = Rejoin::new(config(true), now);
+
+        scan_to_primary_channel(&mut rejoin, 1);
+        assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(false)]);
+
+        rejoin.handle_transmitted(now, true);
+        rejoin.handle_rejoin_response(
+            now,
+            Nwk(0xABCD),
+            Eui64([1; 8]),
+            Nwk(0xFFFF),
+            Nwk802154AssociationStatus::AssociationSuccessful,
+            false,
+        );
+        rest(&mut rejoin);
+        assert_eq!(
+            drain(&mut rejoin),
+            [Action::RejoinDone(Err(RejoinError::NoParent))]
+        );
+    }
+
+    #[test]
     fn refusal_before_transmit_result_waits_for_it() {
         let now = Instant::from_micros(0);
         let mut rejoin = Rejoin::new(config(false), now);
