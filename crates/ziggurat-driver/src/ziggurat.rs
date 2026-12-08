@@ -537,6 +537,7 @@ const fn capture_config(channel: u8) -> RadioConfig {
 }
 
 /// A request to [`Ziggurat::run`], with the slot its result goes into.
+#[allow(clippy::type_complexity)]
 enum Command<P: RadioPhy, S: Phy, R: Runtime> {
     Write(Persisted, Reply<Result<(), Busy>>),
     SetChannel(u8, Reply<Result<(), StackError>>),

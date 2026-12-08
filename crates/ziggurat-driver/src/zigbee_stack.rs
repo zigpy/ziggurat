@@ -1143,6 +1143,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
 
     /// `application` holds the endpoints the stack serves itself, on a router. The
     /// coordinator passes an empty one: the client answers ZCL there.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         radio: Arc<P>,
         secondary_phys: Vec<Arc<S>>,

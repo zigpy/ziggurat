@@ -151,6 +151,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Build the stack from the network's identity and restore every other entry, or
     /// `None` if the entries hold no network (see [`Persisted::hold_network`]). Of two
     /// entries with the same key, the later one counts.
+    #[allow(clippy::too_many_arguments)]
     pub fn restored(
         radio: Arc<P>,
         secondary_phys: Vec<Arc<S>>,
