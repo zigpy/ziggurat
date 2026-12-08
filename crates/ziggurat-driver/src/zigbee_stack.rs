@@ -82,7 +82,7 @@ pub use ziggurat_zigbee::nwk::next_hop::{HostRoute, RouteDirective, SendMode};
 pub use ziggurat_zigbee::nwk::routing::Routing;
 pub use ziggurat_zigbee::nwk::security::{Exhausted, NwkSecurity};
 pub use ziggurat_zigbee::nwk::{neighbors, routing};
-pub use ziggurat_zigbee::phy::{PhyIndex, PhySet};
+pub use ziggurat_zigbee::phy::{PhyIndex, PhySet, RxHopInfo};
 pub use ziggurat_zigbee::sends::{
     ApsAckData, Confirm, GpdfTrigger, Schedule, SendFailure, SendFrame, SendId, Sends,
     SrcMatchTable, Transmit, TxPriority,
@@ -1362,7 +1362,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                         packet.timestamp_us,
                     );
 
-                    let Some((nwk_frame, authenticated)) = maybe_nwk_frame else {
+                    let Some((nwk_frame, authenticated, hop)) = maybe_nwk_frame else {
                         continue;
                     };
 
@@ -1466,8 +1466,8 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                         cluster_id: aps_frame.cluster_id,
                         src_ep: aps_frame.source_endpoint,
                         dst_ep: aps_frame.destination_endpoint.unwrap_or(0),
-                        lqi: packet.lqi,
-                        rssi: packet.rssi,
+                        lqi: hop.lqi,
+                        rssi: hop.rssi,
                         aps_encrypted,
                         data: aps_frame.asdu.to_vec(),
                     };

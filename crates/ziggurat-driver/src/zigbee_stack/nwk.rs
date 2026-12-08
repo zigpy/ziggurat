@@ -27,8 +27,8 @@ use ziggurat_zigbee::sends::{Unicast as UnicastRecord, UnroutedUnicast};
 use super::{
     AddrConflictSource, Broadcast, Confirm, CoreGuard, DeliveryError, EnqueueError,
     FailedNwkUnicast, Frame, MAX_DEPTH, Nib, NwkSecurityMode, PROTOCOL_VERSION, PersistedKey,
-    PhyIndex, PhySet, RouteDirective, Schedule, SendHandle, SendId, SendMode, TxPolicy, TxPriority,
-    Unicast, ZigbeeCore, ZigbeeStack,
+    PhyIndex, PhySet, RouteDirective, RxHopInfo, Schedule, SendHandle, SendId, SendMode, TxPolicy,
+    TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
 };
 
 impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
@@ -83,7 +83,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
 
     /// Filter broadcast frames based on the NWK broadcast transaction table. Only a
     /// copy heard on the radio is a passive acknowledgment.
-    pub fn filter_broadcast(&self, nwk_frame: &NwkFrame, sender_nwk: Nwk, phy: PhyIndex) -> bool {
+    pub fn filter_broadcast(&self, nwk_frame: &NwkFrame, hop: RxHopInfo) -> bool {
         let now = self.core_now();
 
         // We cannot handle broadcasts until the network has been running for at least
@@ -102,7 +102,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         let duplicate = nib.broadcasts.filter_received(
             nwk_frame.nwk_header.source,
             nwk_frame.nwk_header.sequence_number,
-            (phy == PhyIndex::Radio).then_some(sender_nwk),
+            (hop.phy == PhyIndex::Radio).then_some(hop.sender),
             || {
                 nib.neighbors
                     .expected_broadcast_relayers(self.tunables.broadcast_relayer_max_link_cost())
@@ -184,10 +184,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         &self,
         nwk_frame: &NwkFrame,
         authenticated: &Authenticated,
-        sender_nwk: Nwk,
-        phy: PhyIndex,
-        lqi: u8,
-        rssi: i8,
+        hop: RxHopInfo,
     ) -> bool {
         let network_address = self.core().nib.network_address;
 
@@ -197,7 +194,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         {
             let old_frame_counter = self.core().nib.nwk_security.note_inbound_frame_counter(
                 relaying_eui64,
-                phy,
+                hop.phy,
                 aux_header.frame_counter,
             );
 
@@ -243,7 +240,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
 
         // Handle LQA calculation
         self.maybe_age_neighbors();
-        self.maybe_recompute_lqa(sender_nwk, phy, lqi, rssi);
+        self.maybe_recompute_lqa(hop);
 
         // Spec 3.6.6: link status and route request broadcasts bypass the broadcast
         // transaction table; route requests have their own cost-comparing dedup logic
@@ -257,7 +254,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             >= BROADCAST_ALL_ROUTERS_AND_COORDINATOR.as_u16()
             && !bypasses_transaction_table
         {
-            if self.filter_broadcast(nwk_frame, sender_nwk, phy) {
+            if self.filter_broadcast(nwk_frame, hop) {
                 tracing::trace!("Filtering broadcast, stopping further processing");
                 return false;
             }
@@ -276,14 +273,14 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             }
 
             // A fresh broadcast is relayed onward to the rest of the mesh
-            self.maybe_relay_broadcast(nwk_frame, phy);
+            self.maybe_relay_broadcast(nwk_frame, hop.phy);
         }
 
         // Handle NWK commands
         if let NwkPayload::Command(command) = &nwk_frame.payload {
             match command {
                 NwkCommand::LinkStatus(cmd) => {
-                    self.handle_link_status(nwk_frame, cmd.clone(), phy, lqi);
+                    self.handle_link_status(nwk_frame, cmd.clone(), hop);
                 }
                 NwkCommand::RouteReply(cmd) => self.handle_route_reply(nwk_frame, cmd.clone()),
                 NwkCommand::RouteRecord(cmd) => {
@@ -312,10 +309,15 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                     }
                 }
                 NwkCommand::RouteRequest(cmd) => {
-                    self.handle_route_request(nwk_frame, cmd.clone(), sender_nwk, phy);
+                    self.handle_route_request(nwk_frame, cmd.clone(), hop);
                 }
                 NwkCommand::RejoinRequest(cmd) => {
-                    self.handle_rejoin_request(nwk_frame, cmd.clone(), Some(authenticated), lqi);
+                    self.handle_rejoin_request(
+                        nwk_frame,
+                        cmd.clone(),
+                        Some(authenticated),
+                        hop.lqi,
+                    );
                 }
                 NwkCommand::RejoinResponse(cmd) => {
                     self.handle_rejoin_response(nwk_frame, cmd, true)
@@ -1002,14 +1004,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Zigbee spec 3.6.4.3: relay a unicast frame addressed to another device.
     // The guard is moved into `commit_sends`; the lint misreads the early return
     #[allow(clippy::significant_drop_tightening)]
-    pub(super) fn relay_unicast_nwk_frame(
-        &self,
-        mut nwk_frame: NwkFrame,
-        sender_nwk: Nwk,
-        phy: PhyIndex,
-        lqi: u8,
-        rssi: i8,
-    ) {
+    pub(super) fn relay_unicast_nwk_frame(&self, mut nwk_frame: NwkFrame, hop: RxHopInfo) {
         // Update the frame counter for the relaying device, exactly as for frames
         // addressed to us
         if let Some(aux_header) = &nwk_frame.aux_header
@@ -1017,18 +1012,18 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         {
             self.core().nib.nwk_security.note_inbound_frame_counter(
                 relaying_eui64,
-                phy,
+                hop.phy,
                 aux_header.frame_counter,
             );
         }
 
         // Transit frames are link quality measurements for the transmitting neighbor
         // just like frames addressed to us
-        self.maybe_recompute_lqa(sender_nwk, phy, lqi, rssi);
+        self.maybe_recompute_lqa(hop);
 
         // Receiving a unicast from a neighbor counts as inbound activity
         self.core().nib.neighbors.record_inbound_activity(
-            sender_nwk,
+            hop.sender,
             self.core_now(),
             self.tunables.link_status_period(),
         );

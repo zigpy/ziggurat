@@ -28,7 +28,7 @@ use super::TrafficClass;
 
 use super::{
     DeliveryError, Frame, GpdfTrigger, NwkDeviceType, PROTOCOL_VERSION, PhyIndex, PhySet,
-    STACK_PROFILE, Schedule, TxPolicy, TxPriority, ZigbeeStack,
+    RxHopInfo, STACK_PROFILE, Schedule, TxPolicy, TxPriority, ZigbeeStack,
 };
 
 /// Spacing between sprayed beacons while a [`hack_beacon_spam_duration`] window is open.
@@ -206,7 +206,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         lqi: u8,
         rssi: i8,
         timestamp_us: u64,
-    ) -> Option<(NwkFrame, Authenticated)> {
+    ) -> Option<(NwkFrame, Authenticated, RxHopInfo)> {
         // 802.15.4 encrypted frames can't be Zigbee NWK
         if data_frame.header.frame_control.security_enabled {
             tracing::debug!("Ignoring frame, 802.15.4 security bit is enabled");
@@ -389,22 +389,22 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             return None;
         }
 
-        self.authenticate_child(&authenticated, source_nwk, lqi);
+        let hop = RxHopInfo {
+            phy,
+            sender: source_nwk,
+            lqi,
+            rssi,
+        };
+
+        self.authenticate_child(&authenticated, hop.sender, hop.lqi);
 
         if is_transit {
-            self.relay_unicast_nwk_frame(decrypted_nwk_frame, source_nwk, phy, lqi, rssi);
+            self.relay_unicast_nwk_frame(decrypted_nwk_frame, hop);
             return None;
         }
 
-        self.handle_decrypted_frame(
-            &decrypted_nwk_frame,
-            &authenticated,
-            source_nwk,
-            phy,
-            lqi,
-            rssi,
-        )
-        .then_some((decrypted_nwk_frame, authenticated))
+        self.handle_decrypted_frame(&decrypted_nwk_frame, &authenticated, hop)
+            .then_some((decrypted_nwk_frame, authenticated, hop))
     }
 
     pub(super) fn assign_mac_sequence_number<Payload: ziggurat_ieee_802154::FramePayload>(

@@ -16,7 +16,7 @@ use super::authorization::Authorization;
 
 use super::{
     Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode, PhyIndex,
-    PhySet, SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
+    PhySet, RxHopInfo, SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
@@ -43,13 +43,13 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         }
     }
 
-    pub(super) fn maybe_recompute_lqa(&self, sender_nwk: Nwk, phy: PhyIndex, lqi: u8, _rssi: i8) {
+    pub(super) fn maybe_recompute_lqa(&self, hop: RxHopInfo) {
         let now = self.core_now();
         let link_status_due = self
             .core()
             .nib
             .neighbors
-            .record_lqa(sender_nwk, phy, lqi, now);
+            .record_lqa(hop.sender, hop.phy, hop.lqi, now);
 
         if link_status_due {
             self.request_link_status_for_new_router();
@@ -156,8 +156,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         &self,
         nwk_frame: &NwkFrame,
         link_status_cmd: NwkLinkStatusCommand,
-        phy: PhyIndex,
-        lqi: u8,
+        hop: RxHopInfo,
     ) {
         tracing::debug!("Link status command frame: {link_status_cmd:?}");
 
@@ -175,8 +174,8 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 network_address,
                 source_ieee,
                 nwk_frame.nwk_header.source,
-                phy,
-                lqi,
+                hop.phy,
+                hop.lqi,
                 &link_status_cmd,
                 self.core_now(),
                 self.activity_params(),

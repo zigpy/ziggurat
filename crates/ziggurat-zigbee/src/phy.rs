@@ -1,12 +1,24 @@
 //! The PHYs a node sends and receives on: the radio, and secondary PHYs such as a
 //! backbone over IP.
 
+use ziggurat_ieee_802154::types::Nwk;
+
 /// The PHY a frame came in on or goes out on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PhyIndex {
     Radio,
     /// An index into the driver's secondary PHYs
     Secondary(u8),
+}
+
+/// The last hop of a received frame: who transmitted it, over which PHY, at what quality.
+#[derive(Debug, Clone, Copy)]
+pub struct RxHopInfo {
+    pub phy: PhyIndex,
+    /// The MAC source, not the NWK source, which may be several hops away
+    pub sender: Nwk,
+    pub lqi: u8,
+    pub rssi: i8,
 }
 
 /// A set of PHYs: bit 0 is the radio, bit `n + 1` is secondary PHY `n`.

@@ -18,7 +18,7 @@ use super::{Persisted, PersistedKey, TrafficClass};
 
 use super::{
     AddrConflictSource, Broadcast, Confirm, EnqueueError, Frame, NwkSecurityMode, PhyIndex,
-    SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
+    RxHopInfo, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
 };
 
 impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
@@ -112,11 +112,11 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         &self,
         nwk_frame: &NwkFrame,
         route_request_cmd: NwkRouteRequestCommand,
-        sender_nwk: Nwk,
-        arrival: PhyIndex,
+        hop: RxHopInfo,
     ) {
         tracing::debug!(
-            "Route request command frame (sender {sender_nwk:?}): {route_request_cmd:?}"
+            "Route request command frame (sender {:?}): {route_request_cmd:?}",
+            hop.sender
         );
 
         let network_address = self.core().nib.network_address;
@@ -125,16 +125,19 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         // Neighbors relay our own route requests back to us. Our discovery entry may
         // already be gone, so it cannot be what filters them.
         if nwk_frame.nwk_header.source == network_address {
-            tracing::debug!("Ignoring our own route request relayed by {sender_nwk:?}");
+            tracing::debug!("Ignoring our own route request relayed by {:?}", hop.sender);
             return;
         }
 
         // We need to know who sent the frame
-        let sender_link = self.core().nib.neighbors.link(sender_nwk);
+        let sender_link = self.core().nib.neighbors.link(hop.sender);
 
         let Some(sender_link) = sender_link else {
             // Can we do anything here? Broadcast an unsolicited link status?
-            tracing::debug!("Route request relayer {sender_nwk:?} not found in neighbor table");
+            tracing::debug!(
+                "Route request relayer {:?} not found in neighbor table",
+                hop.sender
+            );
             return;
         };
 
@@ -158,7 +161,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             nwk_frame.nwk_header.source,
             route_request_cmd.route_request_identifier,
             route_request_cmd.destination_address,
-            sender_nwk,
+            hop.sender,
             updated_path_cost,
             route_request_cmd.many_to_one,
             self.core_now(),
@@ -210,7 +213,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             let route_reply_frame = self
                 .nwk_command_frame(
                     network_address,
-                    sender_nwk,
+                    hop.sender,
                     NwkCommand::RouteReply(NwkRouteReplyCommand {
                         route_request_identifier: route_request_cmd.route_request_identifier,
                         originator_nwk: nwk_frame.nwk_header.source,
@@ -294,7 +297,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         let relay = self.broadcast_route_request(
             &mut core,
             relayed_route_request_cmd,
-            self.relay_phys(arrival),
+            self.relay_phys(hop.phy),
             attempts,
             jitter,
         );
