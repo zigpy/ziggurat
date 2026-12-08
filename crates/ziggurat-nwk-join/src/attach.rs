@@ -22,9 +22,6 @@ use ziggurat_zigbee::nwk::frame::{
 use crate::discovery::PotentialParent;
 use crate::{APS_SECURITY_TIMEOUT, Action, Joined, NO_SHORT_ADDRESS, RadioSetup};
 
-/// The source of the network key in a distributed security network (spec 4.4.2.3).
-const DISTRIBUTED_TRUST_CENTER: Eui64 = Eui64([0xFF; 8]);
-
 /// Why an attempt failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachError {
@@ -263,13 +260,6 @@ impl Attach {
             return None;
         }
 
-        // A distributed security network has no trust center to exchange our link key
-        // with. Its key ends the attempt, so steering moves on to another parent.
-        if descriptor.source_address == DISTRIBUTED_TRUST_CENTER {
-            tracing::warn!("Ignoring the network key of a distributed security network");
-            return None;
-        }
-
         Some(Joined {
             channel: self.parent.channel,
             pan_id: self.parent.pan_id,
@@ -400,9 +390,9 @@ mod tests {
         })
     }
 
-    /// Spec 4.6.3.2: the network key from `source_address`, through the parent, under
+    /// Spec 4.6.3.2: the network key from the trust center, through the parent, under
     /// the key-transport key of our link key. Returns the MAC payload.
-    fn network_key_transport(source_address: Eui64) -> Vec<u8> {
+    fn network_key_transport() -> Vec<u8> {
         let command = ApsCommandFrame {
             frame_control: ApsFrameControl {
                 frame_type: ApsFrameType::Command,
@@ -419,7 +409,7 @@ mod tests {
                     key: NETWORK_KEY,
                     sequence_number: 0,
                     destination_address: OUR_IEEE,
-                    source_address,
+                    source_address: TRUST_CENTER,
                 }),
             }),
         };
@@ -604,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn network_key_of_a_distributed_network_is_ignored() {
+    fn network_key_completes_the_join() {
         let now = Instant::from_micros(0);
         let (mut attach, mut actions) = attach_polled(now);
         let response = association_response(
@@ -614,12 +604,8 @@ mod tests {
         );
         assert_eq!(handle(&mut attach, now, &response, &mut actions), None);
 
-        let distributed = network_key_transport(DISTRIBUTED_TRUST_CENTER);
-        let frame = data_frame(&distributed);
-        assert_eq!(handle(&mut attach, now, &frame, &mut actions), None);
-
-        let centralized = network_key_transport(TRUST_CENTER);
-        let frame = data_frame(&centralized);
+        let transport = network_key_transport();
+        let frame = data_frame(&transport);
         let joined = handle(&mut attach, now, &frame, &mut actions)
             .unwrap()
             .unwrap();
