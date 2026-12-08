@@ -1497,16 +1497,6 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         PhySet::radio_and_secondary(self.secondary_phys.len())
     }
 
-    /// Where a broadcast that came in on `arrival` is relayed. Split horizon: a
-    /// secondary PHY already delivered it to all its peers, so it is not sent back
-    /// there. The radio is not fully meshed, so relaying back onto it is the flood.
-    pub(crate) const fn relay_phys(&self, arrival: PhyIndex) -> PhySet {
-        match arrival {
-            PhyIndex::Radio => self.all_phys(),
-            PhyIndex::Secondary(_) => self.all_phys().without(arrival),
-        }
-    }
-
     /// Wake every PHY's sender: a frame may have become ready for any of them.
     pub(crate) fn wake_senders(&self) {
         for wake in &self.send_wakes {

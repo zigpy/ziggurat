@@ -294,13 +294,8 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         core.nib
             .routing
             .note_route_request_handled(originator, request_id);
-        let relay = self.broadcast_route_request(
-            &mut core,
-            relayed_route_request_cmd,
-            self.relay_phys(hop.phy),
-            attempts,
-            jitter,
-        );
+        let relay =
+            self.broadcast_route_request(&mut core, relayed_route_request_cmd, attempts, jitter);
         core.sends
             .route_request_relayed(originator, request_id, relay);
         self.commit_sends(core);
@@ -627,7 +622,6 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         let request = self.broadcast_route_request(
             core,
             route_request_frame,
-            self.all_phys(),
             self.tunables.initial_rreq_retries().saturating_add(1),
             Duration::ZERO,
         );

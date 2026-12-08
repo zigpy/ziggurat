@@ -121,14 +121,13 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         duplicate
     }
 
-    /// Spec 3.6.4.5.1: broadcast a route request `attempts` times, the first after
-    /// `initial_delay`, at the retry interval. Under a core lock the caller holds and
-    /// commits.
+    /// Spec 3.6.4.5.1: broadcast a route request `attempts` times on every PHY, the
+    /// first after `initial_delay`, at the retry interval. Under a core lock the caller
+    /// holds and commits.
     pub(super) fn broadcast_route_request(
         &self,
         core: &mut ZigbeeCore,
         nwk_frame: NwkFrame,
-        phys: PhySet,
         attempts: u8,
         initial_delay: Duration,
     ) -> SendId {
@@ -144,7 +143,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 copies_remaining: attempts,
                 next_attempt: self.core_now() + initial_delay,
             },
-            phys,
+            self.all_phys(),
         )
         .id()
     }
@@ -273,7 +272,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             }
 
             // A fresh broadcast is relayed onward to the rest of the mesh
-            self.maybe_relay_broadcast(nwk_frame, hop.phy);
+            self.maybe_relay_broadcast(nwk_frame);
         }
 
         // Handle NWK commands
@@ -1242,7 +1241,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     /// retransmits until the passive-ack quorum is heard or attempts run out.
     // The guard is moved into `commit_sends`; the lint misses the move
     #[allow(clippy::significant_drop_tightening)]
-    fn maybe_relay_broadcast(&self, nwk_frame: &NwkFrame, arrival: PhyIndex) {
+    fn maybe_relay_broadcast(&self, nwk_frame: &NwkFrame) {
         // Broadcast NWK commands are not generically relayed: link status and leave
         // frames have a radius of 1, and route requests accumulate path cost in their
         // own relay logic
@@ -1292,6 +1291,9 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         // The first relay waits out the jitter. The passive-ack contract was recorded
         // when we received the frame, so the timer's quorum check already covers
         // relayed broadcasts.
+        //
+        // The relay goes out on every PHY, the one the frame came in on too: like the
+        // radio, a secondary PHY may have peers that cannot reach each other.
         self.enqueue_broadcast(
             Frame::nwk(relayed_frame, NwkSecurityMode::NetworkKey),
             TxPolicy {
@@ -1303,7 +1305,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 copies_remaining: self.tunables.max_broadcast_retries().saturating_add(1),
                 next_attempt: self.core_now() + self.broadcast_jitter(),
             },
-            self.relay_phys(arrival),
+            self.all_phys(),
         );
     }
 }
