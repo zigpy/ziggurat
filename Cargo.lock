@@ -1867,6 +1867,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ziggurat-sim"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "rand",
+ "tracing",
+ "tracing-subscriber",
+ "ziggurat-driver",
+ "ziggurat-ieee-802154",
+ "ziggurat-phy",
+ "ziggurat-runtime",
+]
+
+[[package]]
 name = "ziggurat-spinel"
 version = "0.1.0"
 dependencies = [

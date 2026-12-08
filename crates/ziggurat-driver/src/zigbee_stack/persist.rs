@@ -39,7 +39,7 @@ const REQUIRED_NETWORK_KEYS: [PersistedKey; 15] = [
 ];
 
 /// A piece of state that outlives a restart.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Persisted {
     /// The logical device type
     DeviceType(NwkDeviceType),
