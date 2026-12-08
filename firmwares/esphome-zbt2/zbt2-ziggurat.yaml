@@ -2,19 +2,13 @@
 # stack and drives the EFR32MG24, flashed with stock OpenThread RCP, over Spinel. Wi-Fi only
 # serves the API, OTA, and logs.
 #
-# A client seeds the network over the binary control protocol, which the serial proxy below
-# forwards: Configure (router role, with this unit's NWK address) and StartNetwork. The router
-# keeps that network and its run-time state in NVS, and starts it by itself on later boots.
-# Each unit needs its own name: a second unit includes this file as a package and overrides
-# the substitutions (see zbt2-ziggurat-b.yaml).
-
-substitutions:
-  name: zbt2-ziggurat
-  friendly_name: ZBT-2 Ziggurat
+# A client sets the network up over the binary control protocol, which the serial proxy below
+# forwards. The router keeps the network and its run-time state in NVS, and starts it by
+# itself on later boots.
 
 esphome:
-  name: ${name}
-  friendly_name: ${friendly_name}
+  name: zbt2-ziggurat
+  friendly_name: ZBT-2 Ziggurat
 
 esp32:
   variant: esp32s3
