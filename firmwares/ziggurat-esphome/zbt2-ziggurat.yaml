@@ -1,10 +1,5 @@
 # Ziggurat as a Zigbee router on a Home Assistant Connect ZBT-2: the ESP32-S3 runs the
-# stack and drives the EFR32MG24, flashed with stock OpenThread RCP, over Spinel. Wi-Fi only
-# serves the API, OTA, and logs.
-#
-# A client sets the network up over the binary control protocol, which the serial proxy below
-# forwards. The router keeps the network and its run-time state in NVS, and starts it by
-# itself on later boots.
+# stack and drives the EFR32MG24, flashed with stock OpenThread RCP.
 
 esphome:
   name: zbt2-ziggurat
@@ -25,9 +20,9 @@ logger:
   hardware_uart: USB_SERIAL_JTAG
 
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
   power_save_mode: none
+
+improv_serial:
 
 api:
 
