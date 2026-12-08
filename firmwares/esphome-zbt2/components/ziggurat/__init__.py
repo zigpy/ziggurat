@@ -13,8 +13,8 @@ from esphome.const import CONF_ID
 from esphome.types import ConfigType
 
 # components/ziggurat/__init__.py -> the ziggurat repository root
-CRATE = Path(__file__).resolve().parents[4] / "crates" / "ziggurat-idf"
-STATICLIB = CRATE / "target" / "xtensa-esp32s3-none-elf" / "release" / "libziggurat_idf.a"
+CRATE = Path(__file__).resolve().parents[4] / "crates" / "ziggurat-esp-idf"
+STATICLIB = CRATE / "target" / "xtensa-esp32s3-none-elf" / "release" / "libziggurat_esp_idf.a"
 
 # Cargo runs on every build and does nothing when the crate is unchanged. The crate's
 # rust-toolchain.toml selects the `esp` toolchain.

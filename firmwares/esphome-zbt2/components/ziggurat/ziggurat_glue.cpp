@@ -1,4 +1,4 @@
-// The ESP-IDF platform layer under libziggurat_idf.a (ziggurat_idf.h).
+// The ESP-IDF platform layer under libziggurat_esp_idf.a (ziggurat_esp_idf.h).
 //
 // All Rust code runs on one FreeRTOS task. Other tasks only set notification bits on it:
 // the esp_timer task when the timer fires, a UART event task when the RCP sends bytes, and
@@ -21,7 +21,7 @@
 #include <freertos/task.h>
 #include <nvs.h>
 
-#include "ziggurat_idf.h"
+#include "ziggurat_esp_idf.h"
 #include "esphome/core/application.h"
 #include "esphome/core/log.h"
 

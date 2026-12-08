@@ -1,6 +1,6 @@
 //! The platform layer: everything Ziggurat needs from the ESP-IDF app, as directly-linked
 //! `ziggurat_platform_*` C functions. The glue defines them; a missing implementation is a
-//! link error. `include/ziggurat_idf.h` is generated from this file and `lib.rs` by
+//! link error. `include/ziggurat_esp_idf.h` is generated from this file and `lib.rs` by
 //! cbindgen.
 //!
 //! Every `ziggurat_*` export runs on the one FreeRTOS task the glue runs Ziggurat on.

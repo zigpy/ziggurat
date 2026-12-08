@@ -1,7 +1,7 @@
 //! Ziggurat as a C staticlib for an ESP-IDF app: a router that drives an OpenThread RCP
 //! over Spinel on a UART.
 //!
-//! The glue (see `include/ziggurat_idf.h`) implements the `ziggurat_platform_*` functions
+//! The glue (see `include/ziggurat_esp_idf.h`) implements the `ziggurat_platform_*` functions
 //! and runs one FreeRTOS task. That task calls `ziggurat_start` once, then waits for
 //! notification bits and calls `ziggurat_timer_fired`, `ziggurat_uart_ready`,
 //! `ziggurat_host_ready` or `ziggurat_host_send_ready` for each, followed by

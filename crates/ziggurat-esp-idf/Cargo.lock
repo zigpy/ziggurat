@@ -1334,7 +1334,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ziggurat-idf"
+name = "ziggurat-esp-idf"
 version = "0.1.0"
 dependencies = [
  "cbindgen",
