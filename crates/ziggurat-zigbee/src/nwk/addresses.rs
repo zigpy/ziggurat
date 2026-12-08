@@ -98,12 +98,40 @@ impl AddressMap {
         candidates: impl Iterator<Item = Nwk>,
     ) -> Nwk {
         unauthenticated_children
-            .child(eui64)
-            .map(|entry| entry.child.network_address)
+            .address(eui64, neighbors)
             .or_else(|| self.nwk_for(eui64))
             .unwrap_or_else(|| {
                 self.generate_unused(own_address, neighbors, unauthenticated_children, candidates)
             })
+    }
+
+    /// The network address for a rejoining device: the one it asks for, unless that
+    /// belongs to us, another device, or another device attaching to us.
+    pub fn rejoin_address(
+        &self,
+        own_address: Nwk,
+        eui64: Eui64,
+        requested: Nwk,
+        neighbors: &Neighbors,
+        unauthenticated_children: &UnauthenticatedChildren,
+        candidates: impl Iterator<Item = Nwk>,
+    ) -> Nwk {
+        let taken = self.claimed_by_other(own_address, requested, eui64)
+            || unauthenticated_children
+                .eui64_for(requested)
+                .is_some_and(|other| other != eui64);
+
+        if taken {
+            self.allocate(
+                own_address,
+                eui64,
+                neighbors,
+                unauthenticated_children,
+                candidates,
+            )
+        } else {
+            requested
+        }
     }
 
     /// The first candidate address that lies in the assigned range (0x0001-0xFFF7)

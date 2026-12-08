@@ -2,9 +2,9 @@
 //!
 //! Those are MAC commands, beacons, NWK frames sent without security, and GPDFs. Anyone
 //! in radio range can send them. They may change only what needs no proof of
-//! authentication: the unauthenticated children, the frames waiting for a poll, and our
-//! own rejoin. Every other state change takes an `Authenticated` proof, which only
-//! decryption creates.
+//! authentication: the unauthenticated children, the frames waiting for a poll, a
+//! child's keepalive deadline, and our own rejoin. Every other state change takes an
+//! `Authenticated` proof, which only decryption creates.
 
 use core::sync::atomic::Ordering as AtomicOrdering;
 
@@ -28,6 +28,7 @@ use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::commands::NwkCommand;
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkPayload, NwkSecurityHeaderKeyId};
+use ziggurat_zigbee::nwk::unauthenticated_children::{AttachRefusal, AttachRequest};
 
 use super::{NetworkBeacon, ZigbeeCore, ZigbeeNotification, ZigbeeStack};
 use crate::runtime::Runtime;
@@ -118,7 +119,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
-    #[allow(clippy::significant_drop_tightening)]
     fn process_802154_association_request(
         &self,
         command_frame: &Ieee802154CommandFrame,
@@ -135,59 +135,46 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
         };
 
-        let permitting_joins = self.permitting_joins();
+        if !self.permitting_joins() {
+            tracing::info!(
+                "Denying association request from {source_eui64:?}: not permitting joins"
+            );
+            self.queue_association_response(
+                source_eui64,
+                Nwk(0xFFFF),
+                Ieee802154AssociationStatus::PanAccessDenied,
+            );
+            return;
+        }
 
         let device_type = match request.device_type {
             AssociationRequestDeviceType::FullFunctionDevice => NwkDeviceType::Router,
             AssociationRequestDeviceType::ReducedFunctionDevice => NwkDeviceType::EndDevice,
         };
-
-        // Spec 3.6.1.6.1.3: known devices may always re-attach; new end device
-        // children are admitted only while parent capacity remains. Routers are never
-        // capped: they use us as the network entry point, not as a parent.
-        let (already_known, at_capacity) = {
-            let core = self.core();
-
-            (
-                core.nib.neighbors.contains(source_eui64),
-                core.nib.neighbors.end_device_child_count()
-                    >= usize::from(self.tunables.max_children()),
-            )
+        let attach_request = AttachRequest {
+            eui64: source_eui64,
+            requested_address: None,
+            device_type,
+            rx_on_when_idle: request.receive_on_when_idle,
         };
-
-        let denial_status = if !permitting_joins {
-            Some(Ieee802154AssociationStatus::PanAccessDenied)
-        } else if device_type == NwkDeviceType::EndDevice && !already_known && at_capacity {
-            Some(Ieee802154AssociationStatus::PanAtCapacity)
-        } else {
-            None
-        };
-
-        if let Some(status) = denial_status {
-            tracing::info!("Denying association request from {source_eui64:?}: {status:?}");
-            self.queue_association_response(source_eui64, Nwk(0xFFFF), status);
-            return;
-        }
 
         // Joiners retry association requests if they miss our response, so a retry gets
         // the address of the first attempt
-        let short_address = self.allocate_network_address(source_eui64);
-
-        if !self.insert_unauthenticated_child(
-            source_eui64,
-            short_address,
-            device_type,
-            request.receive_on_when_idle,
-            ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
-        ) {
-            tracing::info!("Denying association request from {source_eui64:?}: too many joins");
-            self.queue_association_response(
-                source_eui64,
-                Nwk(0xFFFF),
-                Ieee802154AssociationStatus::PanAtCapacity,
-            );
-            return;
-        }
+        let status = ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin;
+        let short_address = match self.attach_unauthenticated_child(attach_request, status) {
+            Ok(short_address) => short_address,
+            Err(refusal) => {
+                tracing::info!("Denying association request from {source_eui64:?}: {refusal:?}");
+                let status = match refusal {
+                    AttachRefusal::Mismatch => Ieee802154AssociationStatus::PanAccessDenied,
+                    AttachRefusal::AtCapacity | AttachRefusal::TooManyAttaching => {
+                        Ieee802154AssociationStatus::PanAtCapacity
+                    }
+                };
+                self.queue_association_response(source_eui64, Nwk(0xFFFF), status);
+                return;
+            }
+        };
         tracing::info!("Device {source_eui64:?} is joining as {short_address:?}");
 
         // The rest of the join awaits its way through the remaining steps; every
@@ -230,15 +217,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         };
 
         // Spec 3.6.10.4: a poll from a known device refreshes its keepalive deadline. A
-        // device attaching to us is known too: it polls for its network key.
+        // device attaching to us is known too: it polls for its network key. Polls are
+        // never secured, so anyone can keep a child from timing out this way. This is
+        // on purpose: it is the one neighbor table write without a proof, and it
+        // changes nothing but the deadline.
         let now = self.core_now();
         let mut core = self.core();
         let child = core
             .nib
             .neighbors
             .refresh_child_timeout(source_eui64, source_nwk, now);
-        let unauthenticated = source_eui64
-            .is_some_and(|eui64| core.nib.unauthenticated_children.child(eui64).is_some());
+        let unauthenticated =
+            source_eui64.is_some_and(|eui64| core.nib.unauthenticated_children.contains(eui64));
         drop(core);
         let known_device = child || unauthenticated;
 

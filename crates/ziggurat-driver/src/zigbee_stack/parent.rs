@@ -19,89 +19,100 @@ use ziggurat_zigbee::nwk::commands::{
 };
 
 use super::authorization::Authorization;
+use ziggurat_zigbee::nwk::unauthenticated_children::{AttachRefusal, AttachRequest, NeighborEntry};
+
 use super::{
     Confirm, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy,
     Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
-    /// Keep a device that attached without the network key as an unauthenticated child,
-    /// until its first NWK-secured frame authenticates it (spec 4.3.1.2 step 8).
-    /// `status` is how it attached. Returns false when too many devices are attaching.
-    pub(super) fn insert_unauthenticated_child(
+    /// Spec 3.6.1.6.1.3: keep a device that attached without the network key as an
+    /// unauthenticated child, until its first NWK-secured frame authenticates it (spec
+    /// 4.3.1.2 step 8). `status` is how it attached. Returns the address it gets.
+    #[allow(clippy::option_if_let_else)]
+    pub(super) fn attach_unauthenticated_child(
         &self,
-        eui64: Eui64,
-        network_address: Nwk,
-        device_type: NwkDeviceType,
-        rx_on_when_idle: bool,
+        request: AttachRequest,
         status: ApsUpdateDeviceStatus,
-    ) -> bool {
-        // Spec 3.6.10.5: end device children start with the default keepalive
-        // timeout; router children are not aged
-        let device_timeout = (device_type == NwkDeviceType::EndDevice)
-            .then(|| self.tunables.end_device_timeout_default().duration());
-
+    ) -> Result<Nwk, AttachRefusal> {
+        let (eui64, requested) = (request.eui64, request.requested_address);
         let now = self.core_now();
-        let inserted = self
-            .core()
-            .nib
-            .unauthenticated_children
-            .insert(
-                neighbors::ChildDescriptor {
-                    eui64,
-                    network_address,
-                    device_type,
-                    rx_on_when_idle,
-                    device_timeout,
-                },
-                status,
-                now,
-                usize::from(self.tunables.max_unauthenticated_children()),
-            )
-            .is_ok();
+
+        let mut guard = self.core();
+        let nib = &mut guard.nib;
+        let own_address = nib.network_address;
+        let (address_map, neighbors) = (&nib.address_map, &nib.neighbors);
+        let attached = nib.unauthenticated_children.attach(
+            request,
+            status,
+            neighbors,
+            now,
+            &self.tunables,
+            |children| {
+                let candidates = core::iter::repeat_with(|| Nwk(crate::rng::random_u16::<R>()));
+                match requested {
+                    Some(requested) => address_map.rejoin_address(
+                        own_address,
+                        eui64,
+                        requested,
+                        neighbors,
+                        children,
+                        candidates,
+                    ),
+                    None => {
+                        address_map.allocate(own_address, eui64, neighbors, children, candidates)
+                    }
+                }
+            },
+        );
+        drop(guard);
 
         // Its SecurityTimer may precede everything the maintenance task knows
-        if inserted {
+        if attached.is_ok() {
             self.maintenance_wake.notify_one();
         }
-        inserted
+        attached
     }
 
     /// Spec 4.3.1.2 step 8: the first frame from an unauthenticated child that is
-    /// secured with the network key, sent from `source`. The child authenticated: it
-    /// joins the neighbor table, and its join is announced.
+    /// secured with the network key, sent from `source`. The child authenticated: a new
+    /// device joins the neighbor table, and the join is announced.
     pub(super) fn authenticate_child(&self, authenticated: &Authenticated, source: Nwk, lqi: u8) {
-        let Some(entry) = self
-            .core()
-            .nib
-            .unauthenticated_children
-            .authenticate(authenticated, source)
-        else {
+        let mut guard = self.core();
+        let nib = &mut guard.nib;
+        let attached =
+            nib.unauthenticated_children
+                .authenticate(authenticated, source, &nib.neighbors);
+        drop(guard);
+        let Some(attached) = attached else {
             return;
         };
-        let (child, status) = (entry.child, entry.status);
-        let (eui64, network_address) = (child.eui64, child.network_address);
+        let eui64 = attached.eui64;
         tracing::info!("Child {eui64:?} sent a NWK-secured frame, now authenticated");
 
-        self.update_nwk_eui64_mapping(network_address, eui64, authenticated);
+        self.update_nwk_eui64_mapping(source, eui64, authenticated);
 
-        // The frame also gives a router child its link
-        self.core().nib.neighbors.upsert_child(
-            child,
-            Some(lqi),
-            self.core_now(),
-            self.activity_params(),
-            authenticated,
-        );
+        // The frame also gives a router child its link. A device already in the
+        // neighbor table keeps its entry.
+        if let NeighborEntry::New(child) = attached.entry {
+            self.core().nib.neighbors.upsert_child(
+                child,
+                Some(lqi),
+                self.core_now(),
+                self.activity_params(),
+                authenticated,
+            );
+        }
 
         // A new child deadline may precede everything the maintenance task knows
         self.maintenance_wake.notify_one();
 
         match self.authorization() {
             Authorization::Local => {
-                self.admit_child_to_trust_center(network_address, eui64, status, authenticated);
+                self.admit_child_to_trust_center(source, eui64, attached.status, authenticated);
             }
-            Authorization::Remote(_) => self.announce_join(network_address, eui64),
+            Authorization::Remote(_) => self.announce_join(source, eui64),
         }
     }
 
@@ -181,20 +192,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             Ieee802154AssociationStatus::AssociationSuccessful => Some(handle),
             _ => None,
         }
-    }
-
-    /// Pick an unused random network address for a joining device, reusing the previous
-    /// one if the device has joined before.
-    pub(super) fn allocate_network_address(&self, eui64: Eui64) -> Nwk {
-        let core = self.core();
-
-        core.nib.address_map.allocate(
-            core.nib.network_address,
-            eui64,
-            &core.nib.neighbors,
-            &core.nib.unauthenticated_children,
-            core::iter::repeat_with(|| Nwk(crate::rng::random_u16::<R>())),
-        )
     }
 
     fn build_802154_association_response<Payload>(
@@ -288,68 +285,44 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             NwkRejoinCapabilityInformationDeviceType::EndDevice => NwkDeviceType::EndDevice,
         };
 
-        // Spec 3.6.1.6.1.3: known devices may always re-attach; new end device
-        // children are admitted only while parent capacity remains. Routers are never
-        // capped: they use us as the network entry point, not as a parent.
-        let (already_known, at_capacity) = {
-            let core = self.core();
+        let assigned_nwk = if let Some(authenticated) = authenticated {
+            let has_slot = {
+                let core = self.core();
+                core.nib.unauthenticated_children.has_child_slot_for(
+                    source_ieee,
+                    device_type,
+                    &core.nib.neighbors,
+                    usize::from(self.tunables.max_children()),
+                )
+            };
+            if !has_slot {
+                tracing::info!(
+                    "Denying rejoin request from {source_ieee:?}, no child capacity left"
+                );
+                self.send_rejoin_response(
+                    requested_nwk,
+                    source_ieee,
+                    Nwk(0xFFFF),
+                    Nwk802154AssociationStatus::PanAtCapacity,
+                    secured,
+                );
+                return;
+            }
 
-            (
-                core.nib.neighbors.contains(source_ieee)
-                    || core
-                        .nib
-                        .unauthenticated_children
-                        .child(source_ieee)
-                        .is_some(),
-                core.nib.neighbors.end_device_child_count()
-                    >= usize::from(self.tunables.max_children()),
-            )
-        };
+            let assigned_nwk = {
+                let core = self.core();
+                core.nib.address_map.rejoin_address(
+                    core.nib.network_address,
+                    source_ieee,
+                    requested_nwk,
+                    &core.nib.neighbors,
+                    &core.nib.unauthenticated_children,
+                    core::iter::repeat_with(|| Nwk(crate::rng::random_u16::<R>())),
+                )
+            };
 
-        if device_type == NwkDeviceType::EndDevice && !already_known && at_capacity {
-            tracing::info!("Denying rejoin request from {source_ieee:?}, no child capacity left");
-            self.send_rejoin_response(
-                requested_nwk,
-                source_ieee,
-                Nwk(0xFFFF),
-                Nwk802154AssociationStatus::PanAtCapacity,
-                secured,
-            );
-            return;
-        }
-
-        // The device keeps its requested address unless it collides with another device
-        let conflict = {
-            let core = self.core();
-            core.nib.address_map.claimed_by_other(
-                core.nib.network_address,
-                requested_nwk,
-                source_ieee,
-            ) || core
-                .nib
-                .unauthenticated_children
-                .eui64_for(requested_nwk)
-                .is_some_and(|other| other != source_ieee)
-        };
-
-        let assigned_nwk = if conflict {
-            self.allocate_network_address(source_ieee)
-        } else {
-            requested_nwk
-        };
-
-        tracing::info!("Device {source_ieee:?} is rejoining as {assigned_nwk:?}");
-
-        // A poll the device sent while it had no neighbor entry queued a leave under
-        // its short address, telling it to rejoin. It just did, and a poll extracts the
-        // oldest frame first: a sleepy device would get that leave ahead of its rejoin
-        // response and leave again. Only such leaves wait for a poll under a short
-        // address (every other held frame waits under the EUI64). One meant for another
-        // device claiming the same address is queued again on that device's next poll.
-        self.drop_indirect_transactions(None, requested_nwk);
-
-        if let Some(authenticated) = authenticated {
-            // Spec 3.6.1.6.1.3: a NWK-secured rejoin authenticates the child at once
+            // Spec 3.6.1.6.1.3: a NWK-secured rejoin authenticates the child at once,
+            // and may change its entry
             self.core().nib.unauthenticated_children.remove(source_ieee);
             self.update_nwk_eui64_mapping(assigned_nwk, source_ieee, authenticated);
 
@@ -374,23 +347,45 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             // A new child deadline may precede everything the maintenance task knows
             self.maintenance_wake.notify_one();
-        } else if !self.insert_unauthenticated_child(
-            source_ieee,
-            assigned_nwk,
-            device_type,
-            capability.receiver_on_when_idle,
-            ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin,
-        ) {
-            tracing::info!("Denying rejoin request from {source_ieee:?}: too many joins");
-            self.send_rejoin_response(
-                requested_nwk,
-                source_ieee,
-                Nwk(0xFFFF),
-                Nwk802154AssociationStatus::PanAtCapacity,
-                secured,
-            );
-            return;
-        }
+            assigned_nwk
+        } else {
+            let request = AttachRequest {
+                eui64: source_ieee,
+                requested_address: Some(requested_nwk),
+                device_type,
+                rx_on_when_idle: capability.receiver_on_when_idle,
+            };
+            let status = ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin;
+            match self.attach_unauthenticated_child(request, status) {
+                Ok(assigned_nwk) => assigned_nwk,
+                Err(refusal) => {
+                    tracing::info!("Denying rejoin request from {source_ieee:?}: {refusal:?}");
+                    let status = match refusal {
+                        AttachRefusal::Mismatch => Nwk802154AssociationStatus::PanAccessDenied,
+                        AttachRefusal::AtCapacity | AttachRefusal::TooManyAttaching => {
+                            Nwk802154AssociationStatus::PanAtCapacity
+                        }
+                    };
+                    self.send_rejoin_response(
+                        requested_nwk,
+                        source_ieee,
+                        Nwk(0xFFFF),
+                        status,
+                        secured,
+                    );
+                    return;
+                }
+            }
+        };
+        tracing::info!("Device {source_ieee:?} is rejoining as {assigned_nwk:?}");
+
+        // A poll the device sent while it had no neighbor entry queued a leave under
+        // its short address, telling it to rejoin. It just did, and a poll extracts the
+        // oldest frame first: a sleepy device would get that leave ahead of its rejoin
+        // response and leave again. Only such leaves wait for a poll under a short
+        // address (every other held frame waits under the EUI64). One meant for another
+        // device claiming the same address is queued again on that device's next poll.
+        self.drop_indirect_transactions(None, requested_nwk);
 
         self.send_rejoin_response(
             requested_nwk,

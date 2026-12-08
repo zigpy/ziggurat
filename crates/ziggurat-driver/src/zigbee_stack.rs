@@ -437,8 +437,7 @@ impl Nib {
     /// one we gave it, which the address map does not know yet.
     pub fn poll_short_address(&self, eui64: Eui64) -> Option<Nwk> {
         self.unauthenticated_children
-            .child(eui64)
-            .map(|entry| entry.child.network_address)
+            .address(eui64, &self.neighbors)
             .or_else(|| self.address_map.nwk_for(eui64))
     }
 

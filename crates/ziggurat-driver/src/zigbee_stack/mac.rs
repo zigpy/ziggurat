@@ -43,8 +43,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         // `max_children` caps end device children only; routers always join through
         // us without consuming parent capacity, so router capacity is unconditional.
-        let end_device_capacity = { self.core().nib.neighbors.end_device_child_count() }
-            < usize::from(self.tunables.max_children());
+        let end_device_capacity = {
+            let core = self.core();
+            core.nib
+                .unauthenticated_children
+                .end_device_child_count(&core.nib.neighbors)
+        } < usize::from(self.tunables.max_children());
 
         let (pan_id, update_id, network_address, extended_pan_id, device_type, depth) = {
             let core = self.core();

@@ -13,6 +13,7 @@ use ziggurat_zigbee::aps::frame::{
 };
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand};
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
+use ziggurat_zigbee::nwk::unauthenticated_children::NeighborEntry;
 
 use super::key_exchange::{TRUST_CENTER_NWK, aps_command_control};
 use super::{Confirm, NwkSecurityMode, SendMode, TxPolicy, Unicast, ZigbeeCore, ZigbeeStack};
@@ -117,13 +118,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
 
         let eui64 = tunnel.destination_address;
-        let Some(child) = self
-            .core()
-            .nib
-            .unauthenticated_children
-            .child(eui64)
-            .map(|entry| entry.child.network_address)
-        else {
+        let child = {
+            let core = self.core();
+            core.nib
+                .unauthenticated_children
+                .address(eui64, &core.nib.neighbors)
+        };
+        let Some(child) = child else {
             tracing::warn!("Ignoring a tunnel command for {eui64:?}: not a joining child");
             return;
         };
@@ -177,11 +178,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.leave_on_request(false, false, None);
             return;
         }
-        // A device still attaching has no network key to read a leave with
+        // A new device still attaching has no network key to read a leave with. A
+        // device already in the neighbor table is removed like any child.
         let unauthenticated = self.core().nib.unauthenticated_children.remove(target);
-        if let Some(entry) = unauthenticated {
+        if let Some(NeighborEntry::New(child)) = unauthenticated.map(|attached| attached.entry) {
             tracing::info!("The trust center refuses the joining device {target:?}");
-            self.drop_indirect_transactions(Some(target), entry.child.network_address);
+            self.drop_indirect_transactions(Some(target), child.network_address);
             return;
         }
         if self.core().nib.neighbors.child(target).is_none() {

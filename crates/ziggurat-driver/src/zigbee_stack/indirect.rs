@@ -4,6 +4,7 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::{RadioError, RadioPhy};
 
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand};
+use ziggurat_zigbee::nwk::unauthenticated_children::NeighborEntry;
 
 use super::{
     Confirm, DeviceLeaveReason, Frame, NwkSecurityMode, TxPolicy, ZigbeeNotification, ZigbeeStack,
@@ -136,19 +137,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// out. A trust center may refuse a device by sending nothing (spec 4.6.3.2.2).
     /// Nothing but the entry and the frames waiting for its poll was kept for it.
     fn expire_unauthenticated_children(&self) {
-        let expired = self
-            .core()
-            .nib
-            .unauthenticated_children
-            .expire(self.core_now());
+        let now = self.core_now();
+        let expired = self.core().nib.unauthenticated_children.expire(now);
 
-        for entry in expired {
-            let (eui64, nwk) = (entry.child.eui64, entry.child.network_address);
-            tracing::warn!("Child {eui64:?} ({nwk:?}) did not authenticate in time, deleting it");
+        for attached in expired {
+            let eui64 = attached.eui64;
+            tracing::warn!("Child {eui64:?} did not authenticate in time, deleting it");
 
-            // A device that is our child after all keeps the frames that wait for it
-            if self.core().nib.neighbors.child(eui64).is_none() {
-                self.drop_indirect_transactions(Some(eui64), nwk);
+            // A device already in the neighbor table keeps the frames that wait for it
+            if let NeighborEntry::New(child) = attached.entry {
+                self.drop_indirect_transactions(Some(eui64), child.network_address);
             }
         }
     }
