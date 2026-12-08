@@ -34,8 +34,17 @@ api:
 ota:
   - platform: esphome
 
+# The S3 side of the EFR32MG24's EUSART0, which runs OpenThread RCP with hardware flow
+# control
 ziggurat:
   id: ziggurat_uart
+  uart_port: 1
+  baud_rate: 460800
+  tx_pin: GPIO14 # MG24 PA08 RX
+  rx_pin: GPIO13 # MG24 PA07 TX
+  rts_pin: GPIO11 # MG24 PA05 CTS
+  cts_pin: GPIO12 # MG24 PA00 RTS
+  bootloader_pin: GPIO10 # MG24 PA06, low enters the bootloader
 
 serial_proxy:
   - name: Ziggurat

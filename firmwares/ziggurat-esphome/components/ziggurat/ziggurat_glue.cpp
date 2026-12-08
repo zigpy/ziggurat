@@ -29,17 +29,6 @@ namespace esphome::ziggurat {
 
 static const char *const TAG = "ziggurat";
 
-// ZBT-2: the S3 side of the EFR32MG24's EUSART0, which runs OpenThread RCP at 460800 baud
-// with hardware flow control. The S3's RTS drives the MG24's CTS and the reverse
-static constexpr uart_port_t RCP_UART       = UART_NUM_1;
-static constexpr int         RCP_BAUD_RATE  = 460800;
-static constexpr gpio_num_t  PIN_TX         = GPIO_NUM_14; // MG24 PA08 RX
-static constexpr gpio_num_t  PIN_RX         = GPIO_NUM_13; // MG24 PA07 TX
-static constexpr gpio_num_t  PIN_RTS        = GPIO_NUM_11; // MG24 PA05 CTS
-static constexpr gpio_num_t  PIN_CTS        = GPIO_NUM_12; // MG24 PA00 RTS
-static constexpr gpio_num_t  PIN_MG24_RESET = GPIO_NUM_4;
-static constexpr gpio_num_t  PIN_MG24_BOOT  = GPIO_NUM_10; // MG24 PA06, low enters the bootloader
-
 static constexpr int UART_RX_BUFFER   = 4096;
 static constexpr int UART_TX_BUFFER   = 2048;
 static constexpr int UART_EVENT_QUEUE = 32;
@@ -63,6 +52,7 @@ static esp_timer_handle_t   s_timer;
 static QueueHandle_t        s_uart_events;
 static portMUX_TYPE         s_mux = portMUX_INITIALIZER_UNLOCKED;
 static nvs_handle_t         s_nvs;
+static uart_port_t          s_uart_port;
 
 static void notify(uint32_t bit)
 {
@@ -138,35 +128,34 @@ static void ziggurat_task(void *)
     }
 }
 
-void glue_init_board()
+void glue_init_board(const RcpConfig &rcp)
 {
-    // Both lines high before they become outputs, or the MG24 resets. RESET is open drain
-    // and left released, so a debugger can still drive it
-    gpio_set_level(PIN_MG24_RESET, 1);
-    gpio_set_level(PIN_MG24_BOOT, 1);
+    s_uart_port = rcp.uart_port;
 
-    gpio_config_t boot = {};
-    boot.pin_bit_mask  = 1ULL << PIN_MG24_BOOT;
-    boot.mode          = GPIO_MODE_OUTPUT;
-    boot.pull_up_en    = GPIO_PULLUP_ENABLE;
-    ESP_ERROR_CHECK(gpio_config(&boot));
+    // High before it becomes an output, so the RCP never sees it low and enters its bootloader
+    if (rcp.bootloader_pin != GPIO_NUM_NC)
+    {
+        gpio_set_level(rcp.bootloader_pin, 1);
 
-    gpio_config_t reset = {};
-    reset.pin_bit_mask  = 1ULL << PIN_MG24_RESET;
-    reset.mode          = GPIO_MODE_OUTPUT_OD;
-    ESP_ERROR_CHECK(gpio_config(&reset));
+        gpio_config_t boot = {};
+        boot.pin_bit_mask  = 1ULL << rcp.bootloader_pin;
+        boot.mode          = GPIO_MODE_OUTPUT;
+        boot.pull_up_en    = GPIO_PULLUP_ENABLE;
+        ESP_ERROR_CHECK(gpio_config(&boot));
+    }
 
     uart_config_t uart       = {};
-    uart.baud_rate           = RCP_BAUD_RATE;
+    uart.baud_rate           = rcp.baud_rate;
     uart.data_bits           = UART_DATA_8_BITS;
     uart.parity              = UART_PARITY_DISABLE;
     uart.stop_bits           = UART_STOP_BITS_1;
     uart.flow_ctrl           = UART_HW_FLOWCTRL_CTS_RTS;
     uart.rx_flow_ctrl_thresh = 100;
     uart.source_clk          = UART_SCLK_DEFAULT;
-    ESP_ERROR_CHECK(uart_driver_install(RCP_UART, UART_RX_BUFFER, UART_TX_BUFFER, UART_EVENT_QUEUE, &s_uart_events, 0));
-    ESP_ERROR_CHECK(uart_param_config(RCP_UART, &uart));
-    ESP_ERROR_CHECK(uart_set_pin(RCP_UART, PIN_TX, PIN_RX, PIN_RTS, PIN_CTS));
+    ESP_ERROR_CHECK(
+        uart_driver_install(s_uart_port, UART_RX_BUFFER, UART_TX_BUFFER, UART_EVENT_QUEUE, &s_uart_events, 0));
+    ESP_ERROR_CHECK(uart_param_config(s_uart_port, &uart));
+    ESP_ERROR_CHECK(uart_set_pin(s_uart_port, rcp.tx_pin, rcp.rx_pin, rcp.rts_pin, rcp.cts_pin));
 }
 
 void glue_start()
@@ -295,14 +284,14 @@ void ziggurat_platform_aes128_ctr(const uint8_t *key,
 
 size_t ziggurat_platform_uart_read(uint8_t *buf, size_t cap)
 {
-    int read = uart_read_bytes(RCP_UART, buf, cap, 0);
+    int read = uart_read_bytes(s_uart_port, buf, cap, 0);
     assert(read >= 0);
     return read;
 }
 
 void ziggurat_platform_uart_write(const uint8_t *data, size_t len)
 {
-    int written = uart_write_bytes(RCP_UART, data, len);
+    int written = uart_write_bytes(s_uart_port, data, len);
     assert(written == static_cast<int>(len));
 }
 
