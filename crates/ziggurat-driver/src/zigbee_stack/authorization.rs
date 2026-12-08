@@ -11,6 +11,7 @@ use ziggurat_zigbee::aps::frame::{
     ApsCommandFrame, ApsCommandFrameCommand, ApsRemoveDeviceCommandFrame, ApsTunnelCommandFrame,
     ApsUpdateDeviceCommandFrame, ApsUpdateDeviceStatus,
 };
+use ziggurat_zigbee::aps::security::AppliedKey;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand};
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
 use ziggurat_zigbee::nwk::unauthenticated_children::NeighborEntry;
@@ -153,22 +154,26 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Spec 4.6.3.6.2: the trust center asks us to remove one of our children, or
-    /// ourselves. A command secured with the network key only comes from the trust
-    /// center's network address.
+    /// ourselves. Spec Table 4-6: the command must be APS-encrypted with the trust
+    /// center's link key. Ours is always a verified unique key, since we leave when the
+    /// key exchange fails, so the well-known key is refused too.
     pub(super) fn handle_remove_device(
         &self,
         source: Nwk,
         remove: &ApsRemoveDeviceCommandFrame,
         aps_source_ieee: Option<Eui64>,
+        applied_key: Option<AppliedKey>,
     ) {
         let from_trust_center = match self.authorization() {
             Authorization::Remote(trust_center) => {
-                aps_source_ieee.map_or(source == TRUST_CENTER_NWK, |ieee| ieee == trust_center)
+                aps_source_ieee == Some(trust_center) && applied_key == Some(AppliedKey::Device)
             }
             Authorization::Local => false,
         };
         if !from_trust_center {
-            tracing::warn!("Ignoring a remove device from {source:?}: not the trust center");
+            tracing::warn!(
+                "Ignoring a remove device from {source:?}: not secured by the trust center"
+            );
             return;
         }
 

@@ -584,7 +584,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 }
             }
             ApsCommandFrameCommand::RemoveDevice(cmd) => {
-                self.handle_remove_device(source, cmd, aps_source_ieee);
+                self.handle_remove_device(source, cmd, aps_source_ieee, applied_key);
             }
             ApsCommandFrameCommand::RequestKey(cmd) => {
                 if is_trust_center {
