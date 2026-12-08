@@ -1,6 +1,7 @@
 use core::sync::atomic::Ordering as AtomicOrdering;
 use core::time::Duration;
 
+use super::unauthenticated::Unauthenticated;
 use crate::runtime::Runtime;
 use crate::ziggurat_ieee_802154::{
     Ieee802154Address, Ieee802154AddressingMode, Ieee802154CommandFrame, Ieee802154DataFrame,
@@ -16,16 +17,18 @@ use ziggurat_phy::{ExclusiveRadio, RadioPhy, TxAt, TxFrame, TxResult};
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::constants::GP_PROTOCOL_VERSION;
 use ziggurat_zigbee::gp::{GpNwkFrameControl, GpSecurityLevel, GpdfHeader};
+use ziggurat_zigbee::nwk::commands::NwkCommand;
 use ziggurat_zigbee::nwk::frame::{
     BROADCAST_ALL_ROUTERS_AND_COORDINATOR, EncryptedNwkFrame, Nsdu, NwkFrame, NwkPayload,
     NwkSecurityHeaderKeyId, NwkSecurityLevel,
 };
+use ziggurat_zigbee::nwk::security::Authenticated;
 
 use super::TrafficClass;
 
 use super::{
     DeliveryError, Frame, GpdfTrigger, NwkDeviceType, PROTOCOL_VERSION, STACK_PROFILE, Schedule,
-    TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
+    TxPolicy, TxPriority, ZigbeeStack,
 };
 
 /// Spacing between sprayed beacons while a [`hack_beacon_spam_duration`] window is open.
@@ -34,90 +37,18 @@ use super::{
 const BEACON_SPAM_INTERVAL: Duration = Duration::from_millis(5);
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
-    /// `acked_frame_pending` is the frame-pending bit the radio put in its ACK to this
-    /// frame.
-    pub fn process_802154_command_frame(
-        &self,
-        command_frame: &Ieee802154CommandFrame,
-        acked_frame_pending: bool,
-    ) {
-        // Not every radio filters by address. Without this check, a data poll sent to a
-        // parent in another PAN looks like a poll from an unknown child of ours.
-        let (pan_id, network_address, device_type) = {
-            let core = self.core();
-            (
-                core.nib.pan_id,
-                core.nib.network_address,
-                core.nib.device_type,
-            )
-        };
-
-        match command_frame.header.dest_pan_id {
-            Some(dest_pan_id) if dest_pan_id == pan_id || dest_pan_id == PanId(0xFFFF) => {}
-            dest_pan_id => {
-                tracing::trace!(
-                    "Ignoring command frame, destination PAN ID {dest_pan_id:?} is not ours"
-                );
-                return;
-            }
-        }
-
-        match command_frame.header.dest_address {
-            Some(Ieee802154Address::Nwk(nwk)) if nwk == network_address || nwk == Nwk(0xFFFF) => {}
-            Some(Ieee802154Address::Eui64(eui64)) if eui64 == self.state.ieee_address => {}
-            dest_address => {
-                tracing::trace!("Ignoring command frame, destination {dest_address:?} is not us");
-                return;
-            }
-        }
-
-        tracing::debug!(
-            "Received 802.15.4 command frame: {:?}",
-            command_frame.command_payload.command_id()
-        );
-
-        match &command_frame.command_payload {
-            ziggurat_ieee_802154::Ieee802154CommandPayload::BeaconRequest(_) => {
-                let spam = self.tunables.hack_beacon_spam_duration();
-                if spam.is_zero() || !self.permitting_joins() {
-                    self.send_802154_beacon();
-                } else {
-                    // Open/extend the spray window and let the beacon-spam reactor drive
-                    // the cadence, so a storm of requests can't exceed one beacon per
-                    // BEACON_SPAM_INTERVAL.
-                    self.core().beacon_spam_until = Some(self.core_now() + spam);
-                    self.beacon_spam_wake.notify_one();
-                }
-            }
-            ziggurat_ieee_802154::Ieee802154CommandPayload::AssociationRequest(
-                ieee802154_association_request_command,
-            ) => {
-                if device_type == NwkDeviceType::Coordinator {
-                    self.process_802154_association_request(
-                        command_frame,
-                        ieee802154_association_request_command,
-                    );
-                } else {
-                    tracing::debug!("Ignoring association request: not the coordinator");
-                }
-            }
-            ziggurat_ieee_802154::Ieee802154CommandPayload::DataRequest(_) => {
-                self.handle_data_request(command_frame, acked_frame_pending);
-            }
-            _ => {
-                // Unsupported command frame
-            }
-        }
-    }
-
     pub fn send_802154_beacon(&self) {
         let permitting_joins = self.permitting_joins();
         tracing::trace!("Sending 802.15.4 beacon frame (permitting joins: {permitting_joins})");
 
         // `max_children` caps end device children only; routers always join through
         // us without consuming parent capacity, so router capacity is unconditional.
-        let end_device_capacity = { self.core().nib.neighbors.end_device_child_count() }
-            < usize::from(self.tunables.max_children());
+        let end_device_capacity = {
+            let core = self.core();
+            core.nib
+                .unauthenticated_children
+                .end_device_child_count(&core.nib.neighbors)
+        } < usize::from(self.tunables.max_children());
 
         let (pan_id, update_id, network_address, extended_pan_id, device_type, depth) = {
             let core = self.core();
@@ -269,23 +200,39 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         lqi: u8,
         rssi: i8,
         timestamp_us: u64,
-    ) -> Option<NwkFrame> {
+    ) -> Option<(NwkFrame, Authenticated)> {
         // 802.15.4 encrypted frames can't be Zigbee NWK
         if data_frame.header.frame_control.security_enabled {
             tracing::debug!("Ignoring frame, 802.15.4 security bit is enabled");
             return None;
         }
 
+        // During a trip of our rejoin, the radio has the PAN ID and short address the
+        // trip gave it
+        #[allow(clippy::option_if_let_else)]
         let (pan_id, network_address) = {
             let core = self.core();
-            (core.nib.pan_id, core.nib.network_address)
+            match core
+                .rejoin
+                .as_ref()
+                .and_then(|rejoin| rejoin.radio.as_ref())
+            {
+                Some(trip) => (trip.pan_id, trip.short_address),
+                None => (core.nib.pan_id, core.nib.network_address),
+            }
         };
 
         // A GPDF carries a stub NWK header instead (GP A.1.4.1), for the client to process
         if GpNwkFrameControl::read_abstract_bits(&mut BitReader::from(data_frame.payload))
             .is_ok_and(|control| control.protocol_version == GP_PROTOCOL_VERSION)
         {
-            self.process_gpdf(data_frame, pan_id, lqi, rssi, timestamp_us);
+            self.handle_gpdf(
+                Unauthenticated::new(data_frame),
+                pan_id,
+                lqi,
+                rssi,
+                timestamp_us,
+            );
             return None;
         }
 
@@ -339,17 +286,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             && nwk_frame.nwk_header.destination.as_u16()
                 < BROADCAST_ALL_ROUTERS_AND_COORDINATOR.as_u16();
 
-        // The only unencrypted NWK frames we accept are trust center rejoin requests
+        // The only unencrypted NWK frames we accept are trust center rejoin requests, and
+        // during our own rejoin, a rejoin response and the network key
         if !nwk_frame.nwk_header.frame_control.security {
             let payload = NwkPayload::from_bytes(
                 nwk_frame.nwk_header.frame_control.frame_type,
                 Nsdu::from_slice(nwk_frame.ciphertext).expect("the parser bounds the payload"),
             );
-            self.handle_unsecured_nwk_frame(&NwkFrame {
+            let frame = NwkFrame {
                 nwk_header: nwk_frame.nwk_header,
                 aux_header: None,
                 payload,
-            });
+            };
+            self.handle_unsecured_nwk_frame(Unauthenticated::new(&frame), lqi);
             return None;
         }
 
@@ -389,8 +338,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             aux_header.frame_counter,
         )?;
 
-        let decrypted_nwk_frame = match nwk_frame.decrypt(&key) {
-            Ok(decrypted_frame) => decrypted_frame,
+        let (decrypted_nwk_frame, authenticated) = match nwk_frame.decrypt(&key) {
+            Ok(decrypted) => decrypted,
             Err(err) => {
                 tracing::warn!("Ignoring frame from {src_eui64:?}: decryption failed: {err:?}");
                 return None;
@@ -412,62 +361,29 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
         };
 
-        // Spec 4.3.1.2 step 8: the first NWK-secured frame from an unauthenticated
-        // child authenticates it
-        if self.core().nib.neighbors.note_nwk_secured_frame(src_eui64) {
-            tracing::debug!("Child {src_eui64:?} sent a NWK-secured frame, now authenticated");
+        // Off the network, only a rejoin response gets through: nothing is relayed,
+        // answered or delivered
+        if !self.on_network()
+            && !matches!(
+                decrypted_nwk_frame.payload,
+                NwkPayload::Command(NwkCommand::RejoinResponse(_))
+            )
+        {
+            return None;
         }
+
+        self.authenticate_child(&authenticated, source_nwk, lqi);
 
         if is_transit {
             self.relay_unicast_nwk_frame(decrypted_nwk_frame, source_nwk, lqi, rssi);
             return None;
         }
 
-        self.handle_decrypted_frame(&decrypted_nwk_frame, source_nwk, lqi, rssi)
-            .then_some(decrypted_nwk_frame)
+        self.handle_decrypted_frame(&decrypted_nwk_frame, &authenticated, source_nwk, lqi, rssi)
+            .then_some((decrypted_nwk_frame, authenticated))
     }
 
-    fn process_gpdf(
-        &self,
-        data_frame: &Ieee802154DataFrame<&[u8]>,
-        pan_id: PanId,
-        lqi: u8,
-        rssi: i8,
-        timestamp_us: u64,
-    ) {
-        // A GPD is not part of the PAN and usually sends to the broadcast PAN ID
-        // (GP A.1.4.1.1)
-        match data_frame.header.dest_pan_id {
-            Some(dest_pan_id) if dest_pan_id == pan_id || dest_pan_id == PanId(0xFFFF) => (),
-            dest_pan_id => {
-                tracing::debug!("Ignoring GPDF, destination PAN ID {dest_pan_id:?} is not ours");
-                return;
-            }
-        }
-
-        let Some(mac_sequence_number) = data_frame.header.sequence_number else {
-            tracing::debug!("Ignoring GPDF, MAC sequence number is suppressed");
-            return;
-        };
-
-        // Only an IEEE source identifies the GPD, for ApplicationID 0b010 (GP A.1.4.1.1)
-        let source_ieee = match data_frame.header.src_address {
-            Some(Ieee802154Address::Eui64(eui64)) => Some(eui64),
-            _ => None,
-        };
-
-        self.answer_gpdf(data_frame.payload, source_ieee, timestamp_us);
-
-        self.push_notification(ZigbeeNotification::ReceivedGpdf {
-            mac_sequence_number,
-            source_ieee,
-            lqi,
-            rssi,
-            data: data_frame.payload.to_vec(),
-        });
-    }
-
-    fn assign_mac_sequence_number<Payload: ziggurat_ieee_802154::FramePayload>(
+    pub(super) fn assign_mac_sequence_number<Payload: ziggurat_ieee_802154::FramePayload>(
         &self,
         frame: &mut Ieee802154Frame<Payload>,
     ) {
@@ -478,7 +394,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         frame.header_mut().sequence_number = Some(self.next_mac_sequence_number());
     }
 
-    fn serialize_psdu<Payload: ziggurat_ieee_802154::FramePayload>(
+    pub(super) fn serialize_psdu<Payload: ziggurat_ieee_802154::FramePayload>(
         frame: &Ieee802154Frame<Payload>,
     ) -> Result<Psdu, DeliveryError> {
         let mut psdu = Psdu::new();
@@ -495,7 +411,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Let the GPDF held for a GPD go out if the GPD listens after this GPDF. The reply
     /// is unprotected, which a GPD only accepts after an unprotected GPDF (GP A.1.6.4.6),
     /// so a protected one is not answered.
-    fn answer_gpdf(&self, stub: &[u8], source_ieee: Option<Eui64>, rx_timestamp_us: u64) {
+    pub(super) fn answer_gpdf(
+        &self,
+        stub: &[u8],
+        source_ieee: Option<Eui64>,
+        rx_timestamp_us: u64,
+    ) {
         let Ok((header, _)) = GpdfHeader::deserialize(stub, source_ieee) else {
             return;
         };

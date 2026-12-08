@@ -319,7 +319,7 @@ fn rekey_phy(
         }
 
         // A MIC mismatch means the frame belongs to another network: leave it untouched.
-        let mut decrypted = encrypted.decrypt(old_key).ok()?;
+        let (mut decrypted, _) = encrypted.decrypt(old_key).ok()?;
 
         if let NwkPayload::Opaque(aps) = &decrypted.payload
             && let Some(new_aps) = rewrite_transport_key(aps, old_key, new_key, aps_transport_key)

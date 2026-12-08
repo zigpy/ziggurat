@@ -23,6 +23,14 @@ pub const STACK_PROFILE: u8 = 2;
 /// radius is twice this.
 pub const MAX_DEPTH: u8 = 15;
 
+/// `apsSecurityTimeOutPeriod` (spec Table 4-35): how long a joiner waits for each key
+/// exchange step, such as the network key or a reply from the trust center.
+pub const APS_SECURITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `bdbcMinCommissioningTime` (BDB 5.1.2): the shortest time a node opens the network
+/// for, in seconds.
+pub const MIN_COMMISSIONING_TIME: u8 = 180;
+
 /// The well-known global link key most joins encrypt the network key with.
 pub const WELL_KNOWN_LINK_KEY: Key = Key::from_string(b"ZigBeeAlliance09");
 
@@ -268,6 +276,8 @@ tunables! {
     transaction_persistence_time: Duration = Duration::from_millis(7680),
     max_source_route: u8 = 12,
     max_children: u8 = 32,
+    /// How many devices may be attaching to us without the network key at once.
+    max_unauthenticated_children: u8 = 16,
 
     /// Trust center policy: allow an unsecured (trust center) rejoin from a device that
     /// has not established a unique link key. Off by default — such a rejoin
@@ -333,6 +343,15 @@ tunables! {
     /// collide every period.
     link_status_jitter: Duration = Duration::from_secs(1),
 
+    /// The time between link status command frames right after the stack starts. Our
+    /// neighbors refuse our route requests until a link status that lists them reaches
+    /// them, and one sent during the join can collide with the join traffic.
+    fast_link_status_period: Duration = Duration::from_millis(3750),
+
+    /// How many link status periods after the stack starts last
+    /// `fast_link_status_period` instead of `link_status_period`.
+    fast_link_status_count: u8 = 3,
+
     /// `nwkcMinRouterBootstrapJitter`: the shortest delay before a gratuitous link
     /// status.
     min_router_bootstrap_jitter: Duration = Duration::from_millis(500),
@@ -386,6 +405,28 @@ tunables! {
     /// duplicate rejection. Must cover the sender's full APS retransmission window.
     aps_duplicate_rejection_timeout: Duration = Duration::from_secs(9),
 
+    /// How long a router waits after its first failed rejoin before it tries again. The
+    /// wait doubles after each failure, up to `rejoin_retry_max_delay`.
+    rejoin_retry_initial_delay: Duration = Duration::from_secs(60),
+    rejoin_retry_max_delay: Duration = Duration::from_secs(60 * 60),
+
+    /// How long a rejoining router stays on its network after each trip away from it:
+    /// one scan of one channel, or one rejoin request.
+    rejoin_rest: Duration = Duration::from_secs(1),
+
+    /// How many join attempts one network gets during steering before the next network
+    /// is tried (BDB 9.8 step 7). The default is bdbcRecSameNetworkRetryAttempts. BDB
+    /// allows up to bdbcMaxSameNetworkRetryAttempts (10).
+    same_network_join_attempts: u8 = 3,
+
+    /// How many more times steering runs after it ends without joining a network. BDB
+    /// 9.8 allows up to 3.
+    steering_retries: u8 = 3,
+
+    /// The longest random wait before steering runs again. BDB 9.8 lets a joiner wait
+    /// a random time of up to 5 s before steering.
+    steering_retry_max_wait: Duration = Duration::from_secs(5),
+
     /// How long to wait for an APS ack once the next hop has accepted the frame.
     aps_ack_timeout: Duration = Duration::from_millis(5000),
 
@@ -417,6 +458,12 @@ tunables! {
     /// `macMaxFrameRetries`: how many times the radio retransmits a unicast that goes
     /// unacknowledged before declaring it failed.
     mac_max_frame_retries: u8 = 5,
+
+    /// `macResponseWaitTime`, the 802.15.4 PIB attribute: how long a device waits for
+    /// the response to a request, such as an association or rejoin response. 802.15.4
+    /// allows 2 to 64 aBaseSuperframeDuration and says it "may be set to match the
+    /// specific requirements of the network". The default is 32 aBaseSuperframeDuration.
+    mac_response_wait_time: Duration = Duration::from_micros(32 * 960 * 16),
 
     /// Broadcast admission budget: a token bucket shared across traffic classes,
     /// bounding broadcast *rate*.

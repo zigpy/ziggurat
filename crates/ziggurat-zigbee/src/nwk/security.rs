@@ -17,6 +17,29 @@ struct NwkSecurityDescriptor {
     network_key_type: NetworkKeyType,
 }
 
+/// Proof that a frame passed NWK security processing: its transmitter holds the network
+/// key. Only decryption creates one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Authenticated {
+    sender: Eui64,
+}
+
+impl Authenticated {
+    pub(crate) const fn new(sender: Eui64) -> Self {
+        Self { sender }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub const fn for_tests(sender: Eui64) -> Self {
+        Self::new(sender)
+    }
+
+    /// The device that secured the frame: for a relayed frame, the last hop.
+    pub const fn sender(&self) -> Eui64 {
+        self.sender
+    }
+}
+
 /// How many counters one reservation adds.
 pub(crate) const RESERVATION_SIZE: u32 = 4096;
 /// The next reservation is requested once this few reserved counters remain. Storing is
@@ -149,6 +172,15 @@ impl NwkSecurity {
 
     pub fn network_key(&self) -> Key {
         self.primary.key.clone()
+    }
+
+    /// Take a network key the trust center sent us. The outgoing frame counter carries
+    /// on; the incoming ones were counted under the old key.
+    pub fn replace_network_key(&mut self, key: Key, key_seq_number: u8) {
+        self.primary.key = key;
+        self.primary.key_seq_number = key_seq_number;
+        self.primary.incoming_frame_counter_set.clear();
+        self.active_key_seq_number = key_seq_number;
     }
 
     pub const fn key_seq_number(&self) -> u8 {

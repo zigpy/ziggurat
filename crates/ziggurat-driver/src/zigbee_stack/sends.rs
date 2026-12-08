@@ -204,7 +204,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             force_route_discovery: self.state.hack_force_route_discovery,
             max_source_route: self.tunables.max_source_route(),
             source_route_max_first_hop_cost: self.tunables.source_route_max_first_hop_cost(),
-            new_router_child_window: 2 * self.tunables.link_status_period(),
+            attachment_window: 2 * self.tunables.link_status_period(),
             direct_max_link_cost: self.tunables.direct_max_link_cost(),
         }
     }
@@ -214,6 +214,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) fn poll_address(nib: &Nib, next_hop: Nwk) -> Option<Ieee802154Address> {
         nib.neighbors
             .sleepy_child_eui64(next_hop)
+            .or_else(|| nib.unauthenticated_children.sleepy_eui64(next_hop))
             .map(Ieee802154Address::Eui64)
     }
 
@@ -272,6 +273,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) async fn sender_task(&self) {
         loop {
             loop {
+                // During a trip of our rejoin, frames wait in the table until it ends
+                let _gate = self.transmit_gate.lock().await;
+                if !self.on_network() {
+                    break;
+                }
+
                 // The frame leaves the table on loan, so the core is unlocked across the
                 // transmit
                 let now = self.core_now();

@@ -453,6 +453,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The client keeps the network's state and writes it in before each start
             VirtualNvram::new,
         ));
+        let run = ziggurat.clone();
+        tokio::spawn(async move { run.run().await });
         // The NVRAM starts empty: no network starts until a client writes one in
         match ziggurat.start().await {
             Ok(_) | Err(StartError::NoNetwork) => {}

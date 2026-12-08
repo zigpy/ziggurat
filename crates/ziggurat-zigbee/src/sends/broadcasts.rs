@@ -5,6 +5,7 @@
 //! outstanding. Every copy, the first included, is queued by the tick its schedule
 //! makes it due on; only a `Once` schedule queues its copy at admission.
 
+use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::marker::PhantomData;
 use core::time::Duration;
@@ -296,6 +297,16 @@ impl<F: SendFrame, E: From<SendFailure>> Broadcasts<F, E> {
 
     pub(super) fn contains(&self, id: SendId) -> bool {
         self.records.contains_key(&id)
+    }
+
+    /// The broadcasts whose frame `pick` picks. One with a copy in the radio right now
+    /// is not among them.
+    pub(super) fn ids_where(&self, mut pick: impl FnMut(&F) -> bool) -> Vec<SendId> {
+        self.records
+            .iter()
+            .filter(|(_, record)| record.frame.as_ref().is_some_and(&mut pick))
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     /// Whether the send was cancelled: not if a copy is in the radio right now, or the

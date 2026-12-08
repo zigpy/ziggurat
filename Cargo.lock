@@ -1764,6 +1764,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "ziggurat-ieee-802154",
+ "ziggurat-nwk-join",
  "ziggurat-phy",
  "ziggurat-runtime",
  "ziggurat-trust-center",
@@ -1781,6 +1782,16 @@ dependencies = [
  "hex-literal",
  "num_enum",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ziggurat-nwk-join"
+version = "0.1.0"
+dependencies = [
+ "abstract-bits",
+ "tracing",
+ "ziggurat-ieee-802154",
+ "ziggurat-zigbee",
 ]
 
 [[package]]

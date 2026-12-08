@@ -1,16 +1,14 @@
 use crate::ziggurat_ieee_802154::{Ieee802154Address, Ieee802154Frame, ParseError};
 
 use crate::runtime::{Elapsed, RtInstant, Runtime, Spawn};
-use abstract_bits::AbstractBits;
-use arbitrary_int::prelude::*;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_phy::{
     ExclusiveRadio, RadioConfig, RadioError, RadioPhy, Receiver, RxFrame, TxFrame, TxResult,
 };
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
+use ziggurat_zigbee::aps::key_exchange::TrustCenterKeyExchange;
 use ziggurat_zigbee::aps::security::AppliedKey;
-use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::zcl::application::Application;
 use ziggurat_zigbee::zdp::descriptors::Descriptors;
 
@@ -25,31 +23,41 @@ use core::future::Future;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering as AtomicOrdering};
 use core::time::Duration;
+use ziggurat_nwk_join::RadioSetup;
 use ziggurat_zigbee::debouncer::Debouncer;
 use ziggurat_zigbee::flat_map::FlatMap;
 use ziggurat_zigbee::nwk::activity::ActivityParams;
 use ziggurat_zigbee::nwk::frame::{NwkFrame, NwkSecurityHeaderKeyId};
+use ziggurat_zigbee::nwk::unauthenticated_children::UnauthenticatedChildren;
 
 mod address_conflicts;
 mod aps;
+mod authorization;
 mod indirect;
+mod key_exchange;
 mod mac;
 mod neighbor;
 mod nvram;
 mod nwk;
 mod parent;
 mod persist;
+mod rejoin;
 mod route;
 mod send_handle;
 mod sends;
 mod tasklets;
 mod trust_center;
+mod unauthenticated;
+
+use unauthenticated::Unauthenticated;
 mod zcl;
 mod zdp;
 
+pub use key_exchange::KeyExchangeError;
 use nvram::Outbox;
 pub use nvram::{Nvram, PersistHandle, PersistedKey, ShutDown};
 pub use persist::Persisted;
+pub use rejoin::ActiveRejoin;
 use send_handle::SendWatches;
 pub use send_handle::{SendHandle, SendProgress};
 
@@ -118,6 +126,15 @@ pub enum StackError {
     Radio(#[from] RadioError),
     #[error(transparent)]
     ShutDown(#[from] ShutDown),
+}
+
+/// Why our leave was not announced.
+#[derive(Error, Debug, Clone)]
+pub enum LeaveAnnouncementError {
+    #[error(transparent)]
+    Enqueue(#[from] EnqueueError),
+    #[error(transparent)]
+    Delivery(#[from] DeliveryError),
 }
 
 /// A send's terminal verdict, resolved into its watch once the mesh has spoken. `Clone`
@@ -377,8 +394,16 @@ pub struct Nib {
 
     /// The neighbor table: link quality accounting, link status digestion, aging
     pub neighbors: Neighbors,
+    /// The devices attaching to us without the network key, kept apart from the
+    /// neighbor table and the address map until their first secured frame
+    pub unauthenticated_children: UnauthenticatedChildren,
     /// When the next link status broadcast is due
     pub link_status_debouncer: Debouncer,
+    /// How many more link status periods last `fast_link_status_period`
+    pub fast_link_statuses: u8,
+    /// When the requested gratuitous link status is due. It is sent on top of the
+    /// periodic ones and does not move them.
+    pub gratuitous_link_status_at: Option<CoreInstant>,
     /// When the next many-to-one route request is due
     pub mtorr_debouncer: Debouncer,
     /// NWK routing state and decision logic (route/discovery/record tables)
@@ -407,6 +432,21 @@ impl Nib {
         self.sequence_number = self.sequence_number.wrapping_add(1);
         self.sequence_number
     }
+
+    /// The short address a device polls with. A device attaching to us polls with the
+    /// one we gave it, which the address map does not know yet.
+    pub fn poll_short_address(&self, eui64: Eui64) -> Option<Nwk> {
+        self.unauthenticated_children
+            .address(eui64, &self.neighbors)
+            .or_else(|| self.address_map.nwk_for(eui64))
+    }
+
+    /// The device that polls with `nwk`.
+    pub fn poll_source_eui64(&self, nwk: Nwk) -> Option<Eui64> {
+        self.unauthenticated_children
+            .eui64_for(nwk)
+            .or_else(|| self.address_map.eui64_for(nwk))
+    }
 }
 
 /// The APS sub-layer Information Base (spec Table 4-35 and §4.4): the trust-center
@@ -426,6 +466,8 @@ pub struct Aib {
     /// `apsChannelMaskList`: the channels the network may use, for a router that has
     /// to find it again after missing a channel change
     pub channel_mask: u32,
+    /// The trust center link key exchange of a node that just joined, while it runs
+    pub key_exchange: Option<TrustCenterKeyExchange>,
 }
 
 /// The driver's unified mutable protocol state, behind a single lock.
@@ -463,6 +505,9 @@ pub struct ZigbeeCore {
     /// The trust center's key state and policy, present when `apsTrustCenterAddress`
     /// is our own EUI64.
     pub trust_center: Option<TrustCenter>,
+
+    /// Our rejoin of the network, while it runs.
+    pub rejoin: Option<ActiveRejoin>,
 }
 
 impl ZigbeeCore {
@@ -605,7 +650,10 @@ impl State {
                     device_type: config.device_type,
                     tx_total: 0,
                     neighbors: Neighbors::default(),
+                    unauthenticated_children: UnauthenticatedChildren::default(),
                     link_status_debouncer: Debouncer::default(),
+                    fast_link_statuses: 0,
+                    gratuitous_link_status_at: None,
                     mtorr_debouncer: Debouncer::default(),
                     routing: Routing::default(),
                     broadcasts: Broadcasts::default(),
@@ -625,6 +673,7 @@ impl State {
                     aps_security: ApsSecurity::new(config.tc_link_key.clone(), config.ieee_address),
                     trust_center_address: config.trust_center_address,
                     channel_mask: ALL_2400_MHZ_CHANNELS,
+                    key_exchange: None,
                 },
                 sends: SendTable::default(),
                 address_conflicts: AddressConflicts::default(),
@@ -634,6 +683,7 @@ impl State {
                 beacon_spam_until: None,
                 trust_center: (config.trust_center_address == config.ieee_address)
                     .then(|| TrustCenter::new(config.tclk_seed.clone())),
+                rejoin: None,
             }),
             aps_duplicates: Mutex::new(FlatMap::new()),
 
@@ -750,6 +800,17 @@ pub enum ZigbeeNotification {
     /// The channel mask is about to change; the client persists it before the stack
     /// applies it
     ChannelMaskChanged { channel_mask: u32 },
+    /// Our NWK address is about to change; the client persists it before the stack
+    /// applies it
+    NwkAddressChanged { nwk_address: Nwk },
+    /// The PAN ID is about to change; the client persists it before the stack applies it
+    PanIdChanged { pan_id: PanId },
+    /// The network key is about to change; the client persists it before the stack
+    /// applies it
+    NetworkKeyChanged { key: Key, seq: u8 },
+    /// Our tree depth is about to change; the client persists it before the stack
+    /// applies it
+    DepthChanged { depth: u8 },
     /// An end device child was added or changed; the client persists it to restore the
     /// child as it is
     ChildChanged {
@@ -902,6 +963,25 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// When the last parent announcement was received; ours is deferred to avoid a
     /// network-wide broadcast storm (spec 2.4.3.1.12.2)
     pub(crate) parent_annce_received: Mutex<Option<CoreInstant>>,
+    /// Wakes the trust center link key exchange when a reply came
+    key_exchange_wake: Notify,
+    /// Wakes the owner of the stack when a remote device made us leave the network
+    leave_wake: Notify,
+    /// Wakes our rejoin when a rejoin response or the network key came
+    rejoin_wake: Notify,
+    /// Set from the start of our rejoin until it succeeds, including the waits between
+    /// attempts
+    rejoining: AtomicBool,
+    /// Set during a trip of our rejoin, while the radio is set up for another channel
+    /// or parent. We are not on our network meanwhile.
+    away: AtomicBool,
+    /// Held by the sender task across each transmit. A trip of our rejoin takes it
+    /// once to wait out the transmit in flight.
+    transmit_gate: AsyncMutex<()>,
+    /// The TSN of the node descriptor request the trust center contact check waits on
+    trust_center_contact_tsn: Mutex<Option<u8>>,
+    /// Wakes the trust center contact check when its response came
+    trust_center_contact_wake: Notify,
 
     /// Wakes the many-to-one route request task when its next advertisement moved
     /// earlier
@@ -913,8 +993,8 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     /// Signaled whenever a link status command is digested; the MTORR startup wait
     /// uses it to advertise as soon as a neighbor link is established
     pub(crate) link_status_received: Notify,
-    /// Wakes the link status task when the next link status broadcast moved earlier
-    pub(crate) link_status_wake: Notify,
+    /// Wakes the gratuitous link status task when a gratuitous link status is requested
+    pub(crate) gratuitous_link_status_wake: Notify,
     pub(crate) address_conflict_wake: Notify,
     /// Wakes the beacon-spam reactor when a beacon request opens its spray window.
     pub(crate) beacon_spam_wake: Notify,
@@ -1087,10 +1167,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             src_match_sync: Notify::new(),
             src_match_written: Mutex::new(SrcMatchTable::default()),
             parent_annce_received: Mutex::new(None),
+            key_exchange_wake: Notify::new(),
+            leave_wake: Notify::new(),
+            rejoin_wake: Notify::new(),
+            rejoining: AtomicBool::new(false),
+            away: AtomicBool::new(false),
+            transmit_gate: AsyncMutex::new(()),
+            trust_center_contact_tsn: Mutex::new(None),
+            trust_center_contact_wake: Notify::new(),
             mtorr_wake: Notify::new(),
             concentrator_changed: Notify::new(),
             link_status_received: Notify::new(),
-            link_status_wake: Notify::new(),
+            gratuitous_link_status_wake: Notify::new(),
             address_conflict_wake: Notify::new(),
             beacon_spam_wake: Notify::new(),
             maintenance_wake: Notify::new(),
@@ -1218,6 +1306,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 ziggurat_ieee_802154::Ieee802154Frame::Beacon(_)
             ) {
                 // Allow through all IEEE 802.15.4 beacon frames
+                self.handle_rejoin_beacon(
+                    Unauthenticated::new(&ieee802154_frame),
+                    packet.channel,
+                    packet.lqi,
+                );
             } else if ieee802154_frame.header().src_address
                 == Some(Ieee802154Address::Nwk(self.core().nib.network_address))
             {
@@ -1234,11 +1327,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         packet.timestamp_us,
                     );
 
-                    if maybe_nwk_frame.is_none() {
+                    let Some((nwk_frame, authenticated)) = maybe_nwk_frame else {
                         continue;
-                    }
-
-                    let nwk_frame = maybe_nwk_frame.unwrap();
+                    };
 
                     let Some(aps_payload) = nwk_frame.payload.as_opaque() else {
                         continue;
@@ -1274,11 +1365,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                                 continue;
                             }
                             Ok(ApsFrame::Command(cmd)) => {
-                                self.handle_aps_command_frame(&nwk_frame, &cmd, None, None);
+                                self.handle_aps_command_frame(
+                                    &nwk_frame,
+                                    &authenticated,
+                                    &cmd,
+                                    None,
+                                    None,
+                                );
                                 continue;
                             }
                             Ok(ApsFrame::EncryptedCommand(encrypted_cmd)) => {
-                                self.handle_encrypted_aps_command_frame(&nwk_frame, &encrypted_cmd);
+                                self.handle_encrypted_aps_command_frame(
+                                    &nwk_frame,
+                                    &authenticated,
+                                    &encrypted_cmd,
+                                );
                                 continue;
                             }
                             Err(e) => {
@@ -1339,10 +1440,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 }
                 ziggurat_ieee_802154::Ieee802154Frame::Ack(_ack_frame) => {}
                 ziggurat_ieee_802154::Ieee802154Frame::Beacon(beacon_frame) => {
-                    self.handle_beacon(&beacon_frame, packet.channel, packet.lqi, packet.rssi);
+                    self.handle_beacon(
+                        Unauthenticated::new(&beacon_frame),
+                        packet.channel,
+                        packet.lqi,
+                        packet.rssi,
+                    );
                 }
                 ziggurat_ieee_802154::Ieee802154Frame::Command(command_frame) => {
-                    self.process_802154_command_frame(&command_frame, packet.acked_frame_pending);
+                    self.handle_mac_command(
+                        Unauthenticated::new(&command_frame),
+                        packet.acked_frame_pending,
+                    );
                 }
             }
         }
@@ -1427,9 +1536,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             self.send_device_annce();
         }
 
-        // Start the background link status broadcaster task
+        self.core().nib.fast_link_statuses = self.tunables.fast_link_status_count();
+        self.restart_link_status_period();
         self.spawn_tracked(|arc_self| async move {
             arc_self.periodic_link_status_broadcast_task().await;
+        })?;
+        self.spawn_tracked(|arc_self| async move {
+            arc_self.gratuitous_link_status_task().await;
         })?;
 
         // Advertise many-to-one routes to ourselves so that devices can route inbound
@@ -1469,6 +1582,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             arc_self.address_conflict_task().await;
         })?;
 
+        // BDB 7.3: a router checks that it reaches the trust center, and rejoins when it
+        // does not
+        let checks_trust_center = {
+            let core = self.core();
+            core.nib.device_type == NwkDeviceType::Router && core.trust_center.is_none()
+        };
+        if checks_trust_center {
+            self.spawn_tracked(|arc_self| async move {
+                arc_self.trust_center_contact_task().await;
+            })?;
+        }
+
         Ok(())
     }
 
@@ -1494,20 +1619,47 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Err(RadioError::Timeout)
     }
 
-    /// Program the radio with our network parameters. A radio reset wipes all of this,
-    /// so it must be re-applied after every reset.
+    /// Program the radio with our network parameters, or during a trip of our rejoin,
+    /// with the setup the trip asked for. A radio reset wipes all of this, so it must be
+    /// re-applied after every reset.
     async fn apply_radio_configuration(&self) -> Result<(), RadioError> {
         let _settings = self.radio_settings.lock().await;
+        #[allow(clippy::option_if_let_else)]
+        let setup = {
+            let core = self.core();
+            match core.rejoin.as_ref().and_then(|rejoin| rejoin.radio.clone()) {
+                Some(trip) => trip,
+                None => RadioSetup {
+                    channel: core.nib.channel,
+                    pan_id: core.nib.pan_id,
+                    short_address: core.nib.network_address,
+                    promiscuous: self.state.hack_disable_tx,
+                },
+            }
+        };
+        self.reconfigure_radio(&setup).await?;
+
+        let tx_power = *self.tx_power.lock();
+        self.radio.set_tx_power(tx_power).await?;
+
+        Ok(())
+    }
+
+    /// Program the radio with `setup` and the frames awaiting polls. The caller holds
+    /// `radio_settings`.
+    async fn reconfigure_radio(&self, setup: &RadioSetup) -> Result<(), RadioError> {
         let (config, table) = {
             let core = self.core();
-            let table = core.sends.poll_addresses(core.nib.address_map.map());
+            let table = core
+                .sends
+                .poll_addresses(|eui64| core.nib.poll_short_address(eui64));
 
             let config = RadioConfig {
-                channel: core.nib.channel,
-                short_address: core.nib.network_address,
+                channel: setup.channel,
+                short_address: setup.short_address,
                 extended_address: self.state.ieee_address,
-                pan_id: core.nib.pan_id,
-                promiscuous: self.state.hack_disable_tx,
+                pan_id: setup.pan_id,
+                promiscuous: setup.promiscuous,
                 rx_on_when_idle: true,
                 frame_pending_short: table.short_addresses.iter().copied().collect(),
                 frame_pending_extended: table.extended_addresses.iter().copied().collect(),
@@ -1521,9 +1673,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.radio.reconfigure(&config).await?;
 
         *self.src_match_written.lock() = table;
-
-        let tx_power = *self.tx_power.lock();
-        self.radio.set_tx_power(tx_power).await?;
 
         Ok(())
     }
@@ -1568,59 +1717,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             tracing::info!("Radio reprogrammed, resuming normal operation");
         }
-    }
-
-    /// Decode a received beacon and, if a network scan is in flight, collect it into
-    /// the scan's outbox for the collector to drain. Beacons received outside a scan
-    /// are dropped.
-    fn handle_beacon(
-        &self,
-        beacon: &ziggurat_ieee_802154::Ieee802154BeaconFrame,
-        channel: u8,
-        lqi: u8,
-        rssi: i8,
-    ) {
-        // Skip the decode entirely when no scan is collecting.
-        if !self.scan_active.load(AtomicOrdering::Relaxed) {
-            return;
-        }
-        self.scan_beacon_frames
-            .fetch_add(1, AtomicOrdering::Relaxed);
-
-        let payload = match ZigbeeBeacon::from_abstract_bytes(&beacon.beacon_payload) {
-            Ok(payload) => payload,
-            Err(e) => {
-                tracing::debug!("Ignoring non-Zigbee beacon: {e:?}");
-                return;
-            }
-        };
-
-        let source = match beacon.header.src_address {
-            Some(Ieee802154Address::Nwk(nwk)) => Some(nwk),
-            Some(Ieee802154Address::Eui64(_)) | None => None,
-        };
-        let Some(pan_id) = beacon.header.src_pan_id else {
-            return;
-        };
-
-        let network_beacon = NetworkBeacon {
-            channel,
-            source,
-            pan_id,
-            extended_pan_id: payload.extended_pan_id,
-            permit_joining: beacon.superframe_specification.association_permit,
-            stack_profile: payload.stack_profile.value(),
-            protocol_version: payload.protocol_version.value(),
-            router_capacity: payload.router_capacity,
-            end_device_capacity: payload.end_device_capacity,
-            device_depth: payload.device_depth.value(),
-            update_id: payload.update_id,
-            lqi,
-            rssi,
-        };
-
-        self.scan_beacons.lock().push_back(network_beacon);
-        self.scan_beacon_wake.notify_one();
     }
 
     /// Open the beacon-collection window for an active scan. The scan state serves one

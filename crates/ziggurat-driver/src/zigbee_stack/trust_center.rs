@@ -1,5 +1,4 @@
 use crate::runtime::Runtime;
-use alloc::vec::Vec;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
 use ziggurat_trust_center::{Action, UpdateDeviceSender};
 use ziggurat_zigbee::aps::frame::{
@@ -11,6 +10,7 @@ use ziggurat_zigbee::aps::frame::{
 };
 use ziggurat_zigbee::aps::security::{AppliedKey, KeyAttributes};
 use ziggurat_zigbee::nwk::frame::{Nsdu, NwkFrame, NwkRouteDiscovery, NwkSecurityHeaderKeyId};
+use ziggurat_zigbee::nwk::security::Authenticated;
 
 use super::{
     Confirm, DeviceLeaveReason, EnqueueError, NwkSecurityMode, Persisted, PersistedKey, RadioPhy,
@@ -44,6 +44,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) fn handle_update_device(
         &self,
         nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
         update: &ApsUpdateDeviceCommandFrame,
         aps_encrypted: bool,
     ) {
@@ -60,7 +61,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 &core.nib.address_map,
                 &self.tunables,
                 now,
-                UpdateDeviceSender::Router {
+                UpdateDeviceSender {
                     nwk: nwk_frame.nwk_header.source,
                     ieee: nwk_frame.nwk_header.source_ieee,
                     aps_encrypted,
@@ -69,12 +70,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             );
         drop(guard);
 
-        self.run_trust_center_actions(actions);
+        self.run_trust_center_actions(actions, authenticated);
     }
 
     pub(super) fn handle_request_key(
         &self,
         nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
         command_frame: &ApsCommandFrame,
         request: &ApsRequestKeyCommandFrame,
         aps_source_ieee: Option<Eui64>,
@@ -100,12 +102,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             );
         drop(guard);
 
-        self.run_trust_center_actions(action);
+        self.run_trust_center_actions(action, authenticated);
     }
 
     pub(super) fn handle_verify_key(
         &self,
         nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
         verify: &ApsVerifyKeyCommandFrame,
     ) {
         let mut guard = self.core();
@@ -123,81 +126,89 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             );
         drop(guard);
 
-        self.run_trust_center_actions(actions);
+        self.run_trust_center_actions(actions, authenticated);
     }
 
-    /// Report a join or rejoin of our own child to the trust center: the Update-Device a
-    /// parent sends (spec 4.6.3.2), delivered locally. `None` without a trust center.
-    pub(super) fn report_child_join(
+    /// Spec 4.6.3.2.2: send our own unauthenticated child the network key, if the trust
+    /// center we hold lets it have it. `status` is how the child attached. A lost key
+    /// transport is not sent again: the child retries its join.
+    pub(super) fn send_key_to_unauthenticated_child(
         &self,
         nwk: Nwk,
         eui64: Eui64,
         status: ApsUpdateDeviceStatus,
-    ) -> Option<Vec<Action>> {
-        let update = ApsUpdateDeviceCommandFrame {
-            device_address: eui64,
-            device_short_address: nwk,
-            status,
+    ) {
+        let key_transport = {
+            let core = self.core();
+            core.trust_center
+                .as_ref()
+                .expect("only the trust center we hold sends our child the key")
+                .key_for_unauthenticated_child(
+                    &core.aib.aps_security,
+                    &self.tunables,
+                    nwk,
+                    eui64,
+                    status,
+                )
         };
-        let now = self.core_now();
 
+        if let Some(Action::SendNetworkKey {
+            destination,
+            device,
+            link_key,
+        }) = key_transport
+        {
+            self.send_network_key(destination, device, &link_key);
+        }
+    }
+
+    /// Spec 4.3.1.2 step 8: our own child authenticated, or rejoined secured, as
+    /// `status` says. The trust center we hold admits it.
+    pub(super) fn admit_child_to_trust_center(
+        &self,
+        nwk: Nwk,
+        eui64: Eui64,
+        status: ApsUpdateDeviceStatus,
+        authenticated: &Authenticated,
+    ) {
         let mut guard = self.core();
         let core = &mut *guard;
         let parent = core.nib.network_address;
-        let actions = core.trust_center.as_mut().map(|trust_center| {
-            trust_center.handle_update_device(
+        let actions = core
+            .trust_center
+            .as_mut()
+            .expect("only the trust center we hold admits our child")
+            .admit_child(
                 &mut core.aib.aps_security,
-                &core.nib.address_map,
-                &self.tunables,
-                now,
-                UpdateDeviceSender::Us { nwk: parent },
-                &update,
-            )
-        });
+                parent,
+                nwk,
+                eui64,
+                status,
+                authenticated,
+            );
         drop(guard);
 
-        actions
+        self.run_trust_center_actions(actions, authenticated);
     }
 
-    /// Carry out the trust center's answer to our own child's join, in order. The join is
-    /// announced only once the network key transport lands.
-    pub(super) async fn carry_out_child_join(&self, actions: Vec<Action>) {
+    /// Carry out the trust center's actions, in order. They answer the frame
+    /// `authenticated` proves.
+    pub(super) fn run_trust_center_actions(
+        &self,
+        actions: impl IntoIterator<Item = Action>,
+        authenticated: &Authenticated,
+    ) {
         for action in actions {
-            let Action::SendNetworkKey {
-                destination,
-                device,
-                link_key,
-            } = action
-            else {
-                self.run_trust_center_action(action);
-                continue;
-            };
-
-            let Some(key_transport) = self.send_network_key(destination, device, &link_key) else {
-                return;
-            };
-
-            if let Err(err) = key_transport.delivered().await {
-                tracing::warn!(
-                    "Network key transport to {device:?} was not delivered ({err}); \
-                     the device will retry"
-                );
-                return;
-            }
+            self.run_trust_center_action(action, authenticated);
         }
     }
 
-    /// Carry out the trust center's actions, in order.
-    pub(super) fn run_trust_center_actions(&self, actions: impl IntoIterator<Item = Action>) {
-        for action in actions {
-            self.run_trust_center_action(action);
-        }
-    }
-
-    fn run_trust_center_action(&self, action: Action) {
+    fn run_trust_center_action(&self, action: Action, authenticated: &Authenticated) {
         match action {
             Action::SendNetworkKey { .. } => {
-                unreachable!("the network key to our own child is sent by `carry_out_child_join`")
+                unreachable!(
+                    "the network key to our own child is sent by `send_key_to_unauthenticated_child`"
+                )
             }
             Action::TunnelNetworkKey {
                 router,
@@ -216,7 +227,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 status,
                 encrypted,
             } => self.send_confirm_key(destination, device, status, encrypted),
-            Action::MapAddress { nwk, eui64 } => self.update_nwk_eui64_mapping(nwk, eui64),
+            Action::MapAddress { nwk, eui64 } => {
+                self.update_nwk_eui64_mapping(nwk, eui64, authenticated);
+            }
             Action::ForgetMovedChild { eui64, new_parent } => {
                 self.forget_moved_child(eui64, new_parent);
             }
@@ -262,7 +275,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Send a serialized APS frame to an on-network device, with NWK security.
-    fn send_secured_aps_payload(
+    pub(super) fn send_secured_aps_payload(
         &self,
         destination: Nwk,
         payload: Nsdu,
@@ -313,6 +326,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             policy: TxPolicy::STACK_CRITICAL,
             confirm: Confirm::OnHandoff,
         });
+
+        // Spec 3.6.1.4.1.1: the child's authorization goes on
+        let now = self.core_now();
+        self.core()
+            .nib
+            .unauthenticated_children
+            .reset_security_timer(destination_eui64, now);
 
         match sent {
             Ok(handle) => Some(handle),

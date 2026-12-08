@@ -12,21 +12,17 @@ use ziggurat_zigbee::aps::frame::{
 use ziggurat_zigbee::aps::security::{AppliedKey, ApsSecurity};
 use ziggurat_zigbee::constants::Tunables;
 use ziggurat_zigbee::nwk::addresses::AddressMap;
+use ziggurat_zigbee::nwk::security::Authenticated;
 
 use crate::{JoinKind, TrustCenter};
 
-/// Who sent an Update-Device.
+/// The router that sent an Update-Device. `ieee` is its EUI64 from the NWK header, if
+/// present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateDeviceSender {
-    /// Our own parent half, about our own child, delivered locally. `nwk` is our
-    /// network address.
-    Us { nwk: Nwk },
-    /// A router, over the air. `ieee` is its EUI64 from the NWK header, if present.
-    Router {
-        nwk: Nwk,
-        ieee: Option<Eui64>,
-        aps_encrypted: bool,
-    },
+pub struct UpdateDeviceSender {
+    pub nwk: Nwk,
+    pub ieee: Option<Eui64>,
+    pub aps_encrypted: bool,
 }
 
 /// What a trust center decision asks of its caller. The caller builds every frame.
@@ -143,13 +139,8 @@ impl TrustCenter {
 
     /// Zigbee spec 4.6.3.2.2: a router notifies us that a device joined (or rejoined)
     /// through it. For unsecured joins, the network key is delivered through the router
-    /// via a Tunnel command.
-    ///
-    /// An Update-Device sent by us is about our own child. It skips the over-the-air
-    /// checks and the join window: our parent half admitted the device through the
-    /// beacon's window. It also skips the address mapping, which our parent half makes
-    /// before it answers the device. The network key goes to the child directly instead
-    /// of through a tunnel.
+    /// via a Tunnel command. Our own children go through
+    /// [`Self::key_for_unauthenticated_child`] and [`Self::admit_child`] instead.
     pub fn handle_update_device(
         &mut self,
         aps_security: &mut ApsSecurity,
@@ -161,33 +152,23 @@ impl TrustCenter {
     ) -> Vec<Action> {
         let mut actions = Vec::new();
 
-        let (router, router_ieee, local) = match sender {
-            UpdateDeviceSender::Us { nwk } => (nwk, None, true),
-            UpdateDeviceSender::Router {
-                nwk,
-                ieee,
-                aps_encrypted,
-            } => {
-                let ieee = ieee.or_else(|| address_map.eui64_for(nwk));
+        let router = sender.nwk;
+        let router_ieee = sender.ieee.or_else(|| address_map.eui64_for(router));
 
-                // Spec Table 4-7: Update-Device must be APS-encrypted when we share a
-                // unique link key with the relaying router. Drop an unencrypted one from
-                // such a router unless policy explicitly allows it.
-                if !aps_encrypted
-                    && !tunables.allow_unencrypted_router_device_update()
-                    && let Some(ieee) = ieee
-                    && self.has_unique_link_key(aps_security, ieee)
-                {
-                    tracing::warn!(
-                        "Dropping unencrypted Update-Device from router {nwk:?} \
-                         ({ieee:?}) that holds a unique link key"
-                    );
-                    return actions;
-                }
-
-                (nwk, ieee, false)
-            }
-        };
+        // Spec Table 4-7: Update-Device must be APS-encrypted when we share a unique link
+        // key with the relaying router. Drop an unencrypted one from such a router unless
+        // policy explicitly allows it.
+        if !sender.aps_encrypted
+            && !tunables.allow_unencrypted_router_device_update()
+            && let Some(ieee) = router_ieee
+            && self.has_unique_link_key(aps_security, ieee)
+        {
+            tracing::warn!(
+                "Dropping unencrypted Update-Device from router {router:?} \
+                 ({ieee:?}) that holds a unique link key"
+            );
+            return actions;
+        }
 
         tracing::info!(
             "Device {:?} ({:?}) update from router {router:?}: {:?}",
@@ -202,7 +183,7 @@ impl TrustCenter {
         // A join or rejoin through a router is authoritative evidence the device is
         // no longer our child: a stale child entry would keep hijacking its unicasts
         // into our indirect queue
-        if !local && !matches!(update.status, ApsUpdateDeviceStatus::DeviceLeft) {
+        if !matches!(update.status, ApsUpdateDeviceStatus::DeviceLeft) {
             actions.push(Action::ForgetMovedChild {
                 eui64: device,
                 new_parent: router,
@@ -214,7 +195,7 @@ impl TrustCenter {
                 // A new join through a router is only authorized while the trust
                 // center window is open; otherwise we withhold the key and let the
                 // joiner time out (spec 4.6.3.2)
-                if !local && !self.permitting_joins(now) {
+                if !self.permitting_joins(now) {
                     tracing::info!(
                         "Joins not permitted, ignoring unsecured join of {device:?} via {router:?}"
                     );
@@ -222,11 +203,13 @@ impl TrustCenter {
                 }
 
                 actions.push(self.begin_join(aps_security, device));
-                if !local {
-                    actions.push(Action::MapAddress { nwk, eui64: device });
-                }
+                actions.push(Action::MapAddress { nwk, eui64: device });
                 let link_key = self.link_key_for_network_key(aps_security, device, JoinKind::New);
-                actions.push(network_key_delivery(local, router, nwk, device, link_key));
+                actions.push(Action::TunnelNetworkKey {
+                    router,
+                    device,
+                    link_key,
+                });
                 actions.push(Action::DeviceJoined {
                     nwk,
                     ieee: device,
@@ -244,12 +227,14 @@ impl TrustCenter {
                     return actions;
                 }
 
-                if !local {
-                    actions.push(Action::MapAddress { nwk, eui64: device });
-                }
+                actions.push(Action::MapAddress { nwk, eui64: device });
                 let link_key =
                     self.link_key_for_network_key(aps_security, device, JoinKind::Rejoin);
-                actions.push(network_key_delivery(local, router, nwk, device, link_key));
+                actions.push(Action::TunnelNetworkKey {
+                    router,
+                    device,
+                    link_key,
+                });
                 actions.push(Action::DeviceJoined {
                     nwk,
                     ieee: device,
@@ -257,9 +242,7 @@ impl TrustCenter {
                 });
             }
             ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin => {
-                if !local {
-                    actions.push(Action::MapAddress { nwk, eui64: device });
-                }
+                actions.push(Action::MapAddress { nwk, eui64: device });
                 actions.push(Action::DeviceJoined {
                     nwk,
                     ieee: device,
@@ -278,6 +261,66 @@ impl TrustCenter {
             }
         }
 
+        actions
+    }
+
+    /// Spec 4.6.3.2.2: our own child attached without the network key, as `status`
+    /// says. The transport of the key it may have, under the key it shares with us, or
+    /// `None` when it may not. Nothing is stored: a child that never authenticates
+    /// leaves no trace. [`Self::admit_child`] makes the changes of its join.
+    pub fn key_for_unauthenticated_child(
+        &self,
+        aps_security: &ApsSecurity,
+        tunables: &Tunables,
+        nwk: Nwk,
+        device: Eui64,
+        status: ApsUpdateDeviceStatus,
+    ) -> Option<Action> {
+        let join_kind = match status {
+            ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin => JoinKind::New,
+            ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin => {
+                // Spec 4.7.3.6: the network key must not go out under the well-known key
+                if !self.may_rejoin_unsecured(aps_security, tunables, device) {
+                    tracing::warn!(
+                        "Rejecting trust center rejoin from {device:?} without a unique link key"
+                    );
+                    return None;
+                }
+                JoinKind::Rejoin
+            }
+            ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin
+            | ApsUpdateDeviceStatus::DeviceLeft => {
+                unreachable!("only a child without the network key is sent it")
+            }
+        };
+
+        Some(Action::SendNetworkKey {
+            destination: nwk,
+            device,
+            link_key: self.link_key_for_network_key(aps_security, device, join_kind),
+        })
+    }
+
+    /// Spec 4.3.1.2 step 8: our own child authenticated, or rejoined secured, as
+    /// `status` says. A new join resets the link key state the device had.
+    pub fn admit_child(
+        &mut self,
+        aps_security: &mut ApsSecurity,
+        parent: Nwk,
+        nwk: Nwk,
+        device: Eui64,
+        status: ApsUpdateDeviceStatus,
+        _authenticated: &Authenticated,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if status == ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin {
+            actions.push(self.begin_join(aps_security, device));
+        }
+        actions.push(Action::DeviceJoined {
+            nwk,
+            ieee: device,
+            parent,
+        });
         actions
     }
 
@@ -435,29 +478,5 @@ impl TrustCenter {
         });
 
         actions
-    }
-}
-
-/// The network key goes to our own child directly, and through its parent router
-/// otherwise.
-const fn network_key_delivery(
-    local: bool,
-    router: Nwk,
-    nwk: Nwk,
-    device: Eui64,
-    link_key: Key,
-) -> Action {
-    if local {
-        Action::SendNetworkKey {
-            destination: nwk,
-            device,
-            link_key,
-        }
-    } else {
-        Action::TunnelNetworkKey {
-            router,
-            device,
-            link_key,
-        }
     }
 }
