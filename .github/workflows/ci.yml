@@ -115,3 +115,45 @@ jobs:
           path: silabs-firmware-builder/outputs/*
           compression-level: 9
           if-no-files-found: error
+
+  esphome-firmware:
+    name: Build ESPHome firmware
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The staticlib in crates/ziggurat-esp-idf builds with the `esp` toolchain, which
+      # ESPHome's build runs through cargo
+      - name: Set up the Xtensa Rust toolchain
+        uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7
+        with:
+          buildtargets: esp32s3
+          version: 1.100.0.0
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: crates/ziggurat-esp-idf
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - name: Install ESPHome
+        run: pip install esphome==2026.11.2
+
+      - name: Build firmware
+        run: esphome compile firmwares/ziggurat-esphome/zbt2-ziggurat.yaml
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zbt2-ziggurat-esphome
+          path: |
+            firmwares/ziggurat-esphome/.esphome/build/zbt2-ziggurat/build/firmware.factory.bin
+            firmwares/ziggurat-esphome/.esphome/build/zbt2-ziggurat/build/firmware.ota.bin
+          if-no-files-found: error
