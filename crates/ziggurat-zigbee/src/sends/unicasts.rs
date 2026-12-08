@@ -415,6 +415,22 @@ impl<F: SendFrame, E: From<SendFailure>> Unicasts<F, E> {
         true
     }
 
+    /// Cancel every send whose frame `pick` picks, but for copies of broadcasts. A frame
+    /// in the radio right now is left to its own report.
+    pub(super) fn cancel_where(
+        &mut self,
+        mut pick: impl FnMut(&F) -> bool,
+        outbox: &mut Outbox<F, E>,
+    ) {
+        let cancelled = self.records.extract_if(|_, record| {
+            record.copy_of.is_none() && record.frame.as_ref().is_some_and(&mut pick)
+        });
+
+        for (id, record) in cancelled {
+            Self::settled(id, record, Err(SendFailure::Cancelled.into()), None, outbox);
+        }
+    }
+
     /// Whether a copy of a broadcast to one of its sleepy children is in the radio.
     pub(super) fn copy_transmitting(&self, broadcast: SendId) -> bool {
         self.records.values().any(|record| {

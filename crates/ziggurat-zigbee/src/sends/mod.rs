@@ -555,6 +555,17 @@ impl<F: SendFrame, E: From<SendFailure>> Sends<F, E> {
         }
     }
 
+    /// Cancel every send whose frame `pick` picks, broadcasts with their copies to
+    /// sleepy children. A frame in the radio right now is left to its own report.
+    pub fn cancel_where(&mut self, mut pick: impl FnMut(&F) -> bool) {
+        self.unicasts.cancel_where(&mut pick, &mut self.outbox);
+        self.unrouted_unicasts
+            .cancel_where(&mut pick, &mut self.outbox);
+        for id in self.broadcasts.ids_where(&mut pick) {
+            self.cancel_broadcast(id);
+        }
+    }
+
     /// Cancel a broadcast with its sleepy child copies, or nothing if any is in the radio.
     fn cancel_broadcast(&mut self, id: SendId) -> bool {
         if self.unicasts.copy_transmitting(id) {

@@ -121,6 +121,19 @@ impl<F: SendFrame, E: From<SendFailure>> UnroutedUnicasts<F, E> {
         outbox.push_back(Self::settled(id, SendFailure::Cancelled));
     }
 
+    /// Cancel every send whose frame `pick` picks.
+    pub(super) fn cancel_where(
+        &mut self,
+        mut pick: impl FnMut(&F) -> bool,
+        outbox: &mut Outbox<F, E>,
+    ) {
+        let cancelled = self.records.extract_if(|_, send| pick(&send.frame));
+
+        for (id, _) in cancelled {
+            outbox.push_back(Self::settled(id, SendFailure::Cancelled));
+        }
+    }
+
     /// Fail sends past their deadline.
     pub(super) fn tick(&mut self, now: Instant, outbox: &mut Outbox<F, E>) {
         let lapsed = self.records.extract_if(|_, send| send.deadline <= now);

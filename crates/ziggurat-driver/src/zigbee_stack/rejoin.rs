@@ -25,7 +25,7 @@ use ziggurat_zigbee::nwk::frame::{NwkFrame, OutgoingNwkFrame};
 use ziggurat_zigbee::zdp::{NodeDescReq, NodeDescRsp, ZdpCommand};
 
 use super::key_exchange::TRUST_CENTER_NWK;
-use super::{NwkSecurityMode, Persisted, StackError, ZigbeeCore, ZigbeeStack};
+use super::{Frame, NwkSecurityMode, Persisted, StackError, ZigbeeCore, ZigbeeStack};
 use crate::runtime::Runtime;
 
 /// bdbcfScanDuration: the minimum for the 2.4 GHz band (BDB Table 6).
@@ -470,6 +470,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let _change = self.store_network_change(change).await?;
         {
             let mut core = self.core();
+            let old_address = core.nib.network_address;
             core.nib.channel = rejoined.channel;
             core.nib.pan_id = rejoined.pan_id;
             core.nib.network_address = rejoined.network_address;
@@ -483,6 +484,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             core.nib
                 .address_map
                 .claim(self.state.ieee_address, rejoined.network_address);
+
+            // Our frames carry our old address as their source, so their replies and
+            // acks would go to an address we no longer have
+            if rejoined.network_address != old_address {
+                core.sends.cancel_where(|frame| {
+                    matches!(frame, Frame::Nwk { nwk_frame, .. }
+                        if nwk_frame.nwk_header.source == old_address)
+                });
+            }
+            self.commit_sends(core);
         }
         self.apply_radio_configuration().await?;
 
