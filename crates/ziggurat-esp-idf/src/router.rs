@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use embassy_executor::SendSpawner;
-use ziggurat_driver::runtime::{EmbassyRuntime, EmbassySpawner};
+use ziggurat_driver::runtime::{EmbassyRuntime, EmbassySpawner, Spawn};
 use ziggurat_driver::ziggurat::{StartError, Ziggurat};
 use ziggurat_protocol::dispatch::Server;
 use ziggurat_zigbee::zcl::application::{Application, Endpoint};
@@ -40,12 +40,15 @@ fn reboot() -> ! {
 }
 
 pub async fn run(phy: Arc<Radio>, spawner: SendSpawner) -> ! {
+    let spawner = EmbassySpawner::new(spawner);
     let ziggurat = Arc::new(Ziggurat::<_, EmbassyRuntime, _>::new(
         phy,
-        EmbassySpawner::new(spawner),
+        spawner,
         application,
         |_| Nvs,
     ));
+    let run = ziggurat.clone();
+    spawner.spawn(Box::pin(async move { run.run().await }));
 
     // Until a client writes a network in, there is nothing to start. A new stack is not
     // a concentrator, which a router never is. A stored network that fails to start would
