@@ -187,6 +187,13 @@ impl TableEntry {
         }
     }
 
+    fn remove_link(&mut self, phy: PhyIndex) -> Option<PhyLink> {
+        match phy {
+            PhyIndex::Radio => self.radio_link.take(),
+            PhyIndex::Secondary(index) => self.secondary_links.remove(&index),
+        }
+    }
+
     /// Every link, the radio first.
     pub fn links(&self) -> impl Iterator<Item = (PhyIndex, &PhyLink)> {
         let radio = self.radio_link.iter().map(|link| (PhyIndex::Radio, link));
@@ -946,6 +953,31 @@ impl Neighbors {
 
             if aged && !neighbor.has_outgoing_cost() {
                 stale_neighbors.push(nwk);
+            }
+        }
+
+        stale_neighbors
+    }
+
+    /// A secondary PHY went down: drop every link on it, and the samples buffered for
+    /// it. Returns the neighbors left without a link that has an outgoing cost, so
+    /// routes through them can be invalidated.
+    #[must_use = "routes through the returned neighbors must be invalidated; dropping \
+        them leaves stale routes"]
+    pub fn drop_phy(&mut self, phy: PhyIndex) -> Vec<Nwk> {
+        self.pending_lqas
+            .retain(|&(_, sample_phy), _| sample_phy != phy);
+
+        let mut stale_neighbors = Vec::new();
+
+        for neighbor in self.table.values_mut() {
+            let had_outgoing_cost = neighbor.has_outgoing_cost();
+
+            if neighbor.remove_link(phy).is_some()
+                && had_outgoing_cost
+                && !neighbor.has_outgoing_cost()
+            {
+                stale_neighbors.push(neighbor.network_address);
             }
         }
 

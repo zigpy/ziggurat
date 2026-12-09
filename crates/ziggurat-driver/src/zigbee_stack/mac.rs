@@ -13,7 +13,7 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_ieee_802154::{
     FCS_LENGTH, FrameWriter, MAX_PHY_PACKET_SIZE, Psdu, TooLong, write_frame,
 };
-use ziggurat_phy::{ExclusiveRadio, Phy, RadioPhy, TxAt, TxFrame, TxResult};
+use ziggurat_phy::{ExclusiveRadio, RadioPhy, SecondaryPhy, TxAt, TxFrame, TxResult};
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::constants::GP_PROTOCOL_VERSION;
 use ziggurat_zigbee::gp::{GpNwkFrameControl, GpSecurityLevel, GpdfHeader};
@@ -36,7 +36,7 @@ use super::{
 /// [`hack_beacon_spam_duration`]: super::Tunables::hack_beacon_spam_duration
 const BEACON_SPAM_INTERVAL: Duration = Duration::from_millis(5);
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     pub fn send_802154_beacon(&self) {
         let permitting_joins = self.permitting_joins();
         tracing::trace!("Sending 802.15.4 beacon frame (permitting joins: {permitting_joins})");

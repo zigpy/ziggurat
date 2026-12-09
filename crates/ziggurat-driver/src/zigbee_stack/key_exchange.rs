@@ -3,7 +3,7 @@
 
 use thiserror::Error;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
-use ziggurat_phy::{Phy, RadioPhy};
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 use ziggurat_zigbee::aps::frame::{
     ApsCommandFrame, ApsCommandFrameCommand, ApsConfirmKeyCommandFrame, ApsDeliveryMode,
     ApsFrameControl, ApsFrameType, ApsRequestKeyCommandFrame, ApsRequestKeyType,
@@ -33,7 +33,7 @@ pub enum KeyExchangeError {
     ShutDown(#[from] ShutDown),
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Exchange the link key we joined with for a unique one from `trust_center`, and
     /// store it.
     pub async fn exchange_trust_center_link_key(

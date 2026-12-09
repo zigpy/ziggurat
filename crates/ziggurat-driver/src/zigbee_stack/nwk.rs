@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering as AtomicOrdering;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
-use ziggurat_phy::{Phy, RadioPhy, TxResult};
+use ziggurat_phy::{RadioPhy, SecondaryPhy, TxResult};
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::nwk::commands::{
     NwkCommand, NwkCommandId, NwkEndDeviceTimeoutResponseStatus, NwkNetworkStatus,
@@ -31,7 +31,7 @@ use super::{
     TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
 };
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// A device joined or rejoined as `nwk`: the address starts a new session. The
     /// mapping and the state it replaces change under one lock, so no send can be
     /// enqueued against the old session in between.
@@ -143,7 +143,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 copies_remaining: attempts,
                 next_attempt: self.core_now() + initial_delay,
             },
-            self.all_phys(),
+            self.up_phys(),
         )
         .id()
     }
@@ -905,7 +905,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 copies_remaining: self.tunables.max_broadcast_retries().saturating_add(1),
                 next_attempt: self.core_now(),
             },
-            self.all_phys(),
+            self.up_phys(),
         );
 
         // Sleepy children never hear the over-the-air broadcast; queue a unicast copy
@@ -1305,7 +1305,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                 copies_remaining: self.tunables.max_broadcast_retries().saturating_add(1),
                 next_attempt: self.core_now() + self.broadcast_jitter(),
             },
-            self.all_phys(),
+            self.up_phys(),
         );
     }
 }

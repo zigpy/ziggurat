@@ -42,8 +42,14 @@ impl PhySet {
         Self(u32::MAX >> (Self::MAX_SECONDARY - count))
     }
 
+    pub const EMPTY: Self = Self(0);
+
     pub const fn only(phy: PhyIndex) -> Self {
         Self(Self::bit(phy))
+    }
+
+    pub const fn with(self, phy: PhyIndex) -> Self {
+        Self(self.0 | Self::bit(phy))
     }
 
     pub const fn without(self, phy: PhyIndex) -> Self {

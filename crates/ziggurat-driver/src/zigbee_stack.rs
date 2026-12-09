@@ -5,7 +5,8 @@ use futures::FutureExt;
 use futures::future::Either;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_phy::{
-    ExclusiveRadio, Phy, RadioConfig, RadioError, RadioPhy, Receiver, RxFrame, TxFrame, TxResult,
+    ExclusiveRadio, PhyStatus, RadioConfig, RadioError, RadioPhy, Receiver, RxFrame, SecondaryPhy,
+    TxFrame, TxResult,
 };
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::aps::frame::{ApsFrame, parse_aps_frame};
@@ -929,8 +930,17 @@ impl Notifications {
     }
 }
 
+/// Which secondary PHYs carry frames.
 #[derive(Debug)]
-pub struct ZigbeeStack<P: RadioPhy, S: Phy, R: Runtime> {
+struct PhyStates {
+    /// Always holds the radio
+    up: PhySet,
+    /// Down for good: one of their streams ended
+    retired: PhySet,
+}
+
+#[derive(Debug)]
+pub struct ZigbeeStack<P: RadioPhy, S: SecondaryPhy, R: Runtime> {
     self_weak: Weak<Self>,
 
     /// The runtime clock baseline. `now` is converted to the sans-io [`CoreInstant`]
@@ -945,7 +955,10 @@ pub struct ZigbeeStack<P: RadioPhy, S: Phy, R: Runtime> {
     pub secondary_phys: Vec<Arc<S>>,
     notifications: Arc<Notifications>,
     pub raw_frame_rx: AsyncMutex<P::RxStream>,
-    pub secondary_rx: AsyncMutex<Vec<S::RxStream>>,
+    /// `None` once the stream ended: its PHY is down for good.
+    pub secondary_rx: AsyncMutex<Vec<Option<S::RxStream>>>,
+    /// Which secondary PHYs are up. A secondary PHY starts down until it says it is up.
+    phy_states: Mutex<PhyStates>,
     pub reset_rx: AsyncMutex<P::ResetStream>,
     /// Held while a radio setting changes on the radio and in the core, and while
     /// recovery programs the radio from the core. Recovery then never programs an old
@@ -1065,7 +1078,7 @@ impl Drop for NetworkScan<'_> {
     }
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Briefly lock the protocol core. See [`CoreGuard`] for the locking discipline the
     /// returned guard encodes.
     fn core(&self) -> CoreGuard<'_> {
@@ -1163,7 +1176,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         let raw_frame_rx = radio.subscribe_rx();
         let secondary_rx = secondary_phys
             .iter()
-            .map(|phy| phy.subscribe_rx())
+            .map(|phy| Some(phy.subscribe_rx()))
             .collect();
         let reset_rx = radio.subscribe_reset();
         let send_wakes = (0..=secondary_phys.len()).map(|_| Notify::new()).collect();
@@ -1180,6 +1193,10 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             secondary_phys,
             raw_frame_rx: AsyncMutex::new(raw_frame_rx),
             secondary_rx: AsyncMutex::new(secondary_rx),
+            phy_states: Mutex::new(PhyStates {
+                up: PhySet::only(PhyIndex::Radio),
+                retired: PhySet::EMPTY,
+            }),
             reset_rx: AsyncMutex::new(reset_rx),
             radio_settings: AsyncMutex::new(()),
             scan_active: AtomicBool::new(false),
@@ -1320,6 +1337,13 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
     pub async fn run(&self) {
         loop {
             let (phy, packet) = self.recv_packet().await;
+
+            // A frame from a PHY that is down would bring back the links dropped with it
+            if !self.up_phys().contains(phy) {
+                tracing::debug!("Ignoring frame from {phy:?}, which is down");
+                continue;
+            }
+
             let Some(ieee802154_frame) = parse_802154_frame(&packet.psdu) else {
                 continue;
             };
@@ -1492,9 +1516,74 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         }
     }
 
-    /// The radio and every secondary PHY.
-    pub(crate) const fn all_phys(&self) -> PhySet {
-        PhySet::radio_and_secondary(self.secondary_phys.len())
+    /// The PHYs that carry frames now: the radio and every secondary PHY that is up.
+    pub(crate) fn up_phys(&self) -> PhySet {
+        self.phy_states.lock().up
+    }
+
+    /// Follow a secondary PHY's status. Its frames go out and come in only while it is
+    /// up.
+    async fn phy_status_task(&self, index: u8) {
+        let phy = PhyIndex::Secondary(index);
+        let mut statuses = self.secondary_phys[usize::from(index)].subscribe_status();
+
+        while let Some(status) = statuses.recv().await {
+            match status {
+                PhyStatus::Up => self.phy_up(phy),
+                PhyStatus::Down => self.phy_down(phy, false),
+            }
+        }
+
+        self.phy_down(phy, true);
+    }
+
+    fn phy_up(&self, phy: PhyIndex) {
+        {
+            let mut states = self.phy_states.lock();
+            if states.retired.contains(phy) || states.up.contains(phy) {
+                return;
+            }
+            states.up = states.up.with(phy);
+        }
+
+        tracing::info!("{phy:?} is up");
+
+        // Its peers learn their cost to us from our link status on it
+        let network_address = self.core().nib.network_address;
+        if let Err(err) = self.send_link_status_on(phy, network_address, false) {
+            tracing::warn!("Failed to send a link status on {phy:?}: {err}");
+        }
+    }
+
+    /// A secondary PHY went down, for good when `retire` is set. Its links are dropped,
+    /// so its unicasts go out on another PHY, and its broadcasts send no further copy.
+    // `commit_sends` takes the core guard; the lint misses that move
+    #[allow(clippy::significant_drop_tightening)]
+    fn phy_down(&self, phy: PhyIndex, retire: bool) {
+        let was_up = {
+            let mut states = self.phy_states.lock();
+            if retire {
+                states.retired = states.retired.with(phy);
+            }
+            let was_up = states.up.contains(phy);
+            states.up = states.up.without(phy);
+            was_up
+        };
+
+        if !was_up {
+            return;
+        }
+
+        tracing::warn!("{phy:?} is down");
+
+        let mut core = self.core();
+        let stale_neighbors = core.nib.neighbors.drop_phy(phy);
+        core.sends.phy_down(phy);
+        self.commit_sends(core);
+
+        for neighbor_nwk in stale_neighbors {
+            self.invalidate_routes_via(neighbor_nwk);
+        }
     }
 
     /// Wake every PHY's sender: a frame may have become ready for any of them.
@@ -1504,7 +1593,8 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         }
     }
 
-    /// The next frame from any PHY. The radio is polled first.
+    /// The next frame from any PHY. The radio is polled first. A secondary PHY whose
+    /// stream ends is down for good; the radio's ending is fatal.
     async fn recv_packet(&self) -> (PhyIndex, RxFrame) {
         let mut radio_rx = self
             .raw_frame_rx
@@ -1515,30 +1605,40 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             .try_lock()
             .expect("Secondary frame receivers are locked");
 
-        let (phy, packet) = if secondary_rx.is_empty() {
-            (PhyIndex::Radio, radio_rx.recv().await)
-        } else {
-            let radio = core::pin::pin!(async { (PhyIndex::Radio, radio_rx.recv().await) });
-            let secondary = futures::future::select_all(secondary_rx.iter_mut().enumerate().map(
-                |(index, rx)| {
+        loop {
+            let open: Vec<_> = secondary_rx
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(index, rx)| rx.as_mut().map(|rx| (index, rx)))
+                .collect();
+
+            let (phy, packet) = if open.is_empty() {
+                (PhyIndex::Radio, radio_rx.recv().await)
+            } else {
+                let radio = core::pin::pin!(async { (PhyIndex::Radio, radio_rx.recv().await) });
+                let secondary = futures::future::select_all(open.into_iter().map(|(index, rx)| {
                     async move {
                         let index = u8::try_from(index).expect("at most 255 secondary PHYs");
                         (PhyIndex::Secondary(index), rx.recv().await)
                     }
                     .boxed()
-                },
-            ));
+                }));
 
-            match futures::future::select(radio, secondary).await {
-                Either::Left((received, _)) => received,
-                Either::Right(((received, _, _), _)) => received,
+                match futures::future::select(radio, secondary).await {
+                    Either::Left((received, _)) => received,
+                    Either::Right(((received, _, _), _)) => received,
+                }
+            };
+
+            match (phy, packet) {
+                (_, Some(packet)) => return (phy, packet),
+                (PhyIndex::Radio, None) => panic!("Radio frame sender hung up"),
+                (PhyIndex::Secondary(index), None) => {
+                    secondary_rx[usize::from(index)] = None;
+                    self.phy_down(phy, true);
+                }
             }
-        };
-
-        let Some(packet) = packet else {
-            panic!("{phy:?} frame sender hung up");
-        };
-        (phy, packet)
+        }
     }
 
     pub async fn start_network(&self) -> Result<(), StackError> {
@@ -1552,9 +1652,16 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         // Each PHY's sender task drains its transmit queue; they must run before
         // anything enqueues a frame (the initial link status broadcast below would
         // otherwise block on a completion nobody resolves).
-        for phy in self.all_phys().iter() {
+        for phy in PhySet::radio_and_secondary(self.secondary_phys.len()).iter() {
             self.spawn_tracked(move |arc_self| async move {
                 arc_self.sender_task(phy).await;
+            })?;
+        }
+
+        for index in 0..self.secondary_phys.len() {
+            let index = u8::try_from(index).expect("at most 255 secondary PHYs");
+            self.spawn_tracked(move |arc_self| async move {
+                arc_self.phy_status_task(index).await;
             })?;
         }
 

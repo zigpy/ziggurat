@@ -1,7 +1,7 @@
 use crate::runtime::Runtime;
 use crate::ziggurat_ieee_802154::Ieee802154Address;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
-use ziggurat_phy::{Phy, RadioError, RadioPhy};
+use ziggurat_phy::{RadioError, RadioPhy, SecondaryPhy};
 
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand};
 use ziggurat_zigbee::nwk::unauthenticated_children::NeighborEntry;
@@ -10,7 +10,7 @@ use super::{
     Confirm, DeviceLeaveReason, Frame, NwkSecurityMode, TxPolicy, ZigbeeNotification, ZigbeeStack,
 };
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Fail the frames awaiting a device's poll under `nwk`, and under `eui64` when
     /// given: it is no longer a child, or it rejoined.
     pub(super) fn drop_indirect_transactions(&self, eui64: Option<Eui64>, nwk: Nwk) {

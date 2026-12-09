@@ -14,7 +14,7 @@ use ziggurat_zigbee::nwk::frame::{
 
 use alloc::vec::Vec;
 use core::time::Duration;
-use ziggurat_phy::{Phy, RadioPhy};
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 use ziggurat_zigbee::flat_map::Entry;
 use ziggurat_zigbee::nwk::security::Authenticated;
 
@@ -25,7 +25,7 @@ use super::{
     ZigbeeNotification, ZigbeeStack,
 };
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// The EUI64 an inbound secured APS frame was encrypted by: the auxiliary header's
     /// extended source when present, otherwise resolved from the NWK frame (spec
     /// 4.4.1.2 step 2).

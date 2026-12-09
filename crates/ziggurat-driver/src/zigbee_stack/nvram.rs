@@ -10,7 +10,7 @@ use core::task::{Poll, Waker};
 
 use thiserror::Error;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
-use ziggurat_phy::{Phy, RadioPhy};
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 use ziggurat_zigbee::flat_map::FlatMap;
 use ziggurat_zigbee::nwk::NwkDeviceType;
 
@@ -216,7 +216,7 @@ impl Drop for PersistHandle {
     }
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Queue critical state for the NVRAM.
     pub fn persist(&self, persisted: Persisted) -> PersistHandle {
         let ticket = self.outbox.push(persisted);

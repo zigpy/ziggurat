@@ -450,6 +450,21 @@ impl<F: SendFrame, E: From<SendFailure>> Broadcasts<F, E> {
         }
     }
 
+    /// A PHY went down: its lanes send no further copy. A copy in it right now still
+    /// reports.
+    pub(super) fn phy_down(&mut self, phy: PhyIndex, outbox: &mut Outbox<F, E>) {
+        for record in self.records.values_mut() {
+            if let Some(lane) = record.lanes.iter_mut().find(|lane| lane.phy == phy) {
+                lane.finish();
+            }
+        }
+
+        let over = self.records.extract_if(|_, record| record.over());
+        for (id, mut record) in over {
+            Self::settled(id, record.verdict(), outbox);
+        }
+    }
+
     /// Settle every record as cancelled: the stack is shutting down and no copy, in a
     /// PHY or not, is ever reported on again.
     pub(super) fn abandon(&mut self, outbox: &mut Outbox<F, E>) {

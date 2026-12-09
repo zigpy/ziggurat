@@ -11,7 +11,7 @@ use core::time::Duration;
 
 use ziggurat_ieee_802154::Ieee802154Address;
 use ziggurat_ieee_802154::types::Nwk;
-use ziggurat_phy::{Phy, RadioPhy, TxResult};
+use ziggurat_phy::{RadioPhy, SecondaryPhy, TxResult};
 use ziggurat_zigbee::Instant as CoreInstant;
 use ziggurat_zigbee::gp::build_gpdf_to_gpd;
 use ziggurat_zigbee::nwk::next_hop::{self, NextHop};
@@ -28,7 +28,7 @@ use super::{
     Transmit, TxPolicy, ZigbeeCore, ZigbeeStack,
 };
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Enqueue a unicast to `next_hop`, held until the device polls under
     /// `poll_address` if it is given. Every send gets a handle: dropping the returned
     /// handle is how a caller detaches from a send it does not await.

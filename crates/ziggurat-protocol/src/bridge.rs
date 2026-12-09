@@ -14,7 +14,7 @@ use ziggurat_driver::zigbee_stack::{
     TrustCenter, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk};
-use ziggurat_phy::{Phy, RadioPhy};
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 use ziggurat_zigbee::nwk::frame::NwkSecurityHeaderKeyId;
 use ziggurat_zigbee::nwk::routing;
 use ziggurat_zigbee::zdp::descriptors::ManufacturerCode;
@@ -82,7 +82,7 @@ pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
         .collect()
 }
 
-pub fn network_info_payload<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn network_info_payload<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     started: bool,
 ) -> NetworkInfoPayload {
@@ -141,7 +141,9 @@ pub fn network_info_payload<P: RadioPhy, S: Phy, R: Runtime>(
 }
 
 #[allow(clippy::significant_drop_tightening)] // the snapshot is built under the lock
-pub fn key_entries<P: RadioPhy, S: Phy, R: Runtime>(stack: &ZigbeeStack<P, S, R>) -> Vec<KeyEntry> {
+pub fn key_entries<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
+    stack: &ZigbeeStack<P, S, R>,
+) -> Vec<KeyEntry> {
     let core = stack.state.core.lock();
     let aps = &core.aib.aps_security;
     let outgoing = aps.outgoing_frame_counter();
@@ -156,7 +158,7 @@ pub fn key_entries<P: RadioPhy, S: Phy, R: Runtime>(stack: &ZigbeeStack<P, S, R>
         .collect()
 }
 
-pub fn child_entries<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn child_entries<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
 ) -> Vec<ChildEntry> {
     let core = stack.state.core.lock();
@@ -182,7 +184,7 @@ fn timeout_secs(timeout: Duration) -> u32 {
     u32::try_from(timeout.as_secs()).expect("a keepalive timeout fits in u32 seconds")
 }
 
-pub fn address_entries<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn address_entries<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
 ) -> Vec<AddressEntry> {
     let core = stack.state.core.lock();
@@ -193,7 +195,7 @@ pub fn address_entries<P: RadioPhy, S: Phy, R: Runtime>(
         .collect()
 }
 
-pub fn route_entries<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn route_entries<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
 ) -> Vec<RouteEntry> {
     let core = stack.state.core.lock();
@@ -295,7 +297,7 @@ pub(crate) fn source_routes_state(payload: LoadSourceRoutesPayload) -> Vec<Persi
         .collect()
 }
 
-pub fn add_endpoint<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn add_endpoint<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     payload: AddEndpointPayload,
 ) -> Result<(), Error> {
@@ -326,7 +328,7 @@ pub fn add_endpoint<P: RadioPhy, S: Phy, R: Runtime>(
     Ok(())
 }
 
-pub fn set_manufacturer_codes<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn set_manufacturer_codes<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     payload: SetManufacturerCodesPayload,
 ) -> Result<(), Error> {
@@ -376,7 +378,7 @@ impl From<&NetworkBeacon> for BeaconPayload {
 /// Hand a unicast send to the stack, returning a [`SendHandle`] and the
 /// [`ConfirmKind`] that says which confirm frames it owes; the caller registers both
 /// in its [`SendTracker`].
-pub fn send_unicast<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn send_unicast<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     payload: SendUnicastPayload,
 ) -> Result<((SendHandle, ConfirmKind), SendUnicastResultPayload), Error> {
@@ -418,7 +420,7 @@ pub fn send_unicast<P: RadioPhy, S: Phy, R: Runtime>(
 
 /// Hand a broadcast send to the stack; its confirm frame follows the end of its
 /// retransmissions.
-pub fn send_broadcast<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn send_broadcast<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     payload: SendBroadcastPayload,
 ) -> Result<(SendHandle, ConfirmKind), Error> {
@@ -439,7 +441,7 @@ pub fn send_broadcast<P: RadioPhy, S: Phy, R: Runtime>(
 
 /// Hand a GPDF to the stack, held until its GPD listens. Its confirm frame is a
 /// `SendConfirm`: transmitted, or why not.
-pub fn send_gpdf<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn send_gpdf<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     payload: SendGpdfPayload,
 ) -> Result<(SendHandle, ConfirmKind), Error> {
@@ -466,7 +468,7 @@ pub fn send_gpdf<P: RadioPhy, S: Phy, R: Runtime>(
 
 /// Hand a groupcast send to the stack; it rides the broadcast machinery, so its confirm
 /// frame likewise follows the end of its retransmissions.
-pub fn send_groupcast<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn send_groupcast<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     payload: SendGroupcastPayload,
 ) -> Result<(SendHandle, ConfirmKind), Error> {
@@ -525,7 +527,7 @@ fn route_directive(
 ///
 /// The reply is true if the tracker held the send and the driver settled it with
 /// `Cancelled`. A send in the radio at that moment is refused: its own result follows.
-pub fn cancel_request<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn cancel_request<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     tracker: &mut SendTracker,
     payload: &CancelRequestPayload,
@@ -538,7 +540,7 @@ pub fn cancel_request<P: RadioPhy, S: Phy, R: Runtime>(
 
 /// Apply a `set_tunable` to the stack: the name is matched against the Rust field
 /// names of `Tunables`, the raw value decoded per the field's type.
-pub fn set_tunable<P: RadioPhy, S: Phy, R: Runtime>(
+pub fn set_tunable<P: RadioPhy, S: SecondaryPhy, R: Runtime>(
     stack: &ZigbeeStack<P, S, R>,
     payload: &SetTunablePayload,
 ) -> Result<(), Error> {

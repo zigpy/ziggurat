@@ -160,12 +160,37 @@ pub trait Phy: Send + Sync + 'static {
     fn subscribe_rx(&self) -> Self::RxStream;
 }
 
+/// Whether a secondary PHY can carry frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhyStatus {
+    Up,
+    Down,
+}
+
+/// A PHY besides the radio, such as a backbone over IP. Unlike the radio, it may cut in
+/// and out, and says when it does.
+pub trait SecondaryPhy: Phy {
+    /// The PHY's status stream, handed out by [`subscribe_status`].
+    type StatusStream: Receiver<PhyStatus>;
+
+    /// Open a status stream. It yields the status the PHY has now, then every change.
+    /// A PHY whose status or received-frame stream ends is down for good.
+    fn subscribe_status(&self) -> Self::StatusStream;
+}
+
 /// The secondary PHY type of a node that has none.
 pub type NoPhy = !;
 
 #[allow(clippy::uninhabited_references)]
 impl Receiver<RxFrame> for ! {
     async fn recv(&mut self) -> Option<RxFrame> {
+        unreachable!("NoPhy has no values")
+    }
+}
+
+#[allow(clippy::uninhabited_references)]
+impl Receiver<PhyStatus> for ! {
+    async fn recv(&mut self) -> Option<PhyStatus> {
         unreachable!("NoPhy has no values")
     }
 }
@@ -179,6 +204,15 @@ impl Phy for ! {
     }
 
     fn subscribe_rx(&self) -> Self {
+        unreachable!("NoPhy has no values")
+    }
+}
+
+#[allow(clippy::uninhabited_references)]
+impl SecondaryPhy for ! {
+    type StatusStream = Self;
+
+    fn subscribe_status(&self) -> Self {
         unreachable!("NoPhy has no values")
     }
 }

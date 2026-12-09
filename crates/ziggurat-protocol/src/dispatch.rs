@@ -23,7 +23,7 @@ use ziggurat_driver::ziggurat::{
 };
 use ziggurat_driver::ziggurat_nwk_join::discovery::SCAN_DURATIONS;
 use ziggurat_driver::ziggurat_nwk_join::{ChannelMask, SteeringConfig};
-use ziggurat_phy::{Phy, RadioPhy, Receiver, RxFrame};
+use ziggurat_phy::{RadioPhy, Receiver, RxFrame, SecondaryPhy};
 
 use crate::bridge;
 use crate::outbound::Outbound;
@@ -54,7 +54,7 @@ pub trait Frames: Send {
 pub struct Closed;
 
 /// Serves any number of sessions on one `Ziggurat`.
-pub struct Server<P: RadioPhy, S: Phy, R: Runtime, N: Nvram> {
+pub struct Server<P: RadioPhy, S: SecondaryPhy, R: Runtime, N: Nvram> {
     ziggurat: Arc<Ziggurat<P, S, R, N>>,
     /// The platform field of the version string, e.g. `EFR32`.
     platform_info: &'static str,
@@ -64,7 +64,9 @@ pub struct Server<P: RadioPhy, S: Phy, R: Runtime, N: Nvram> {
     last_reset: Mutex<Option<Vec<u8>>>,
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Server<P, S, R, N> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static>
+    Server<P, S, R, N>
+{
     pub const fn new(
         ziggurat: Arc<Ziggurat<P, S, R, N>>,
         platform_info: &'static str,
@@ -159,7 +161,7 @@ enum CaptureChange<C> {
 }
 
 /// What one connection owns, for as long as it is served.
-struct Session<'a, P: RadioPhy, S: Phy, R: Runtime, N: Nvram> {
+struct Session<'a, P: RadioPhy, S: SecondaryPhy, R: Runtime, N: Nvram> {
     server: &'a Server<P, S, R, N>,
     /// Every frame bound for the client, in the order it is written.
     outbound: Outbound,
@@ -172,7 +174,9 @@ struct Session<'a, P: RadioPhy, S: Phy, R: Runtime, N: Nvram> {
     client_gone: Notify,
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P, S, R, N> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static>
+    Session<'_, P, S, R, N>
+{
     fn ziggurat(&self) -> &Ziggurat<P, S, R, N> {
         &self.server.ziggurat
     }

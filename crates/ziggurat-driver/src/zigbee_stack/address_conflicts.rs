@@ -6,11 +6,11 @@ use ziggurat_zigbee::nwk::frame::BROADCAST_RX_ON_WHEN_IDLE;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkNetworkStatus, NwkNetworkStatusCommand};
 
 use super::{
-    AddrConflictSource, Broadcast, NwkSecurityMode, Phy, RadioPhy, TxPolicy, TxPriority,
+    AddrConflictSource, Broadcast, NwkSecurityMode, RadioPhy, SecondaryPhy, TxPolicy, TxPriority,
     ZigbeeStack,
 };
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Spec 3.6.1.10.5: two devices use the same network address. The network is
     /// notified unless we learned of the conflict from such a notification; end
     /// device children are moved to a fresh address; routers resolve on their own.

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 use core::time::Duration;
 use ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
-use ziggurat_phy::{Phy, RadioPhy};
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::neighbors::ChildDescriptor;
 use ziggurat_zigbee::zcl::application::Application;
@@ -147,7 +147,7 @@ impl Persisted {
     }
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Build the stack from the network's identity and restore every other entry, or
     /// `None` if the entries hold no network (see [`Persisted::hold_network`]). Of two
     /// entries with the same key, the later one counts.

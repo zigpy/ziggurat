@@ -1,7 +1,7 @@
 use crate::runtime::Runtime;
 use alloc::vec::Vec;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
-use ziggurat_phy::{Phy, RadioPhy};
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 
 use ziggurat_zigbee::aps::frame::ApsUpdateDeviceStatus;
 use ziggurat_zigbee::nwk::NwkDeviceType;
@@ -19,7 +19,7 @@ use super::{
     PhySet, RxHopInfo, SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Keep the router or coordinator we just joined through as our parent. We send to
     /// it directly until link statuses give us a link to it.
     pub fn add_parent(&self, eui64: Eui64, nwk: Nwk, lqi: u8) {
@@ -211,8 +211,8 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         self.link_status_received.notify_one();
     }
 
-    /// Broadcast the link status notification on every PHY, each listing the
-    /// neighbors on that PHY. The returned handle tracks the last frame of the batch.
+    /// Broadcast the link status notification on every PHY that is up, each listing
+    /// the neighbors on that PHY. The returned handle tracks the last frame of the batch.
     pub fn send_link_status_broadcast(&self, empty: bool) -> Result<SendHandle, EnqueueError> {
         tracing::debug!("Sending periodic link status broadcast");
 
@@ -225,7 +225,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
         self.maybe_age_neighbors();
 
         let handles = self
-            .all_phys()
+            .up_phys()
             .iter()
             .map(|phy| self.send_link_status_on(phy, network_address, empty))
             .collect::<Result<Vec<SendHandle>, EnqueueError>>()?;
@@ -238,7 +238,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
             .expect("the radio is always present"))
     }
 
-    fn send_link_status_on(
+    pub(super) fn send_link_status_on(
         &self,
         phy: PhyIndex,
         network_address: Nwk,
@@ -420,7 +420,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
                     class: TrafficClass::Critical,
                 },
             },
-            self.all_phys(),
+            self.up_phys(),
         )?;
         sent.handed_off().await?;
         Ok(())

@@ -18,7 +18,7 @@ use ziggurat_ieee_802154::{
     Ieee802154Address, Ieee802154AssociationStatus, Ieee802154BeaconFrame, Ieee802154CommandFrame,
     Ieee802154DataFrame, Ieee802154Frame,
 };
-use ziggurat_phy::{Phy, RadioPhy};
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 use ziggurat_zigbee::aps::frame::{
     ApsCommandFrameCommand, ApsFrame, ApsStandardKeyType, ApsTransportKeyDescriptor,
     ApsUpdateDeviceStatus, parse_aps_frame,
@@ -42,7 +42,7 @@ impl<T> Unauthenticated<T> {
     }
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime> ZigbeeStack<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// `acked_frame_pending` is the frame-pending bit the radio put in its ACK to this
     /// frame.
     pub(super) fn handle_mac_command(

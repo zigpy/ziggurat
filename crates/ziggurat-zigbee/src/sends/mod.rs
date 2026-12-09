@@ -558,6 +558,12 @@ impl<F: SendFrame, E: From<SendFailure>> Sends<F, E> {
         self.broadcasts.deliver(heard, &mut self.outbox);
     }
 
+    /// A secondary PHY went down: broadcasts send no further copy on it. Unicasts need
+    /// nothing here, since each picks its PHY when it is dequeued.
+    pub fn phy_down(&mut self, phy: PhyIndex) {
+        self.broadcasts.phy_down(phy, &mut self.outbox);
+    }
+
     /// Fail the frames awaiting a device's poll under `nwk`, and under `eui64` when
     /// given: it is no longer a child, or it rejoined.
     pub fn drop_indirect_unicasts(&mut self, eui64: Option<Eui64>, nwk: Nwk) {

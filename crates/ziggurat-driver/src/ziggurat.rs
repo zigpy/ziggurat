@@ -14,7 +14,7 @@ use futures::future::{Either, select};
 use thiserror::Error;
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_nwk_join::{SteeringConfig, SteeringError};
-use ziggurat_phy::{Phy, RadioConfig, RadioError, RadioPhy};
+use ziggurat_phy::{RadioConfig, RadioError, RadioPhy, SecondaryPhy};
 use ziggurat_zigbee::constants::MIN_COMMISSIONING_TIME;
 use ziggurat_zigbee::zcl::application::Application;
 
@@ -72,7 +72,7 @@ pub enum CaptureError {
     Radio(#[from] RadioError),
 }
 
-pub struct Ziggurat<P: RadioPhy, S: Phy, R: Runtime, N: Nvram> {
+pub struct Ziggurat<P: RadioPhy, S: SecondaryPhy, R: Runtime, N: Nvram> {
     radio: Arc<P>,
     /// The PHYs besides the radio that every stack sends and receives on.
     secondary_phys: Vec<Arc<S>>,
@@ -101,7 +101,9 @@ pub struct Ziggurat<P: RadioPhy, S: Phy, R: Runtime, N: Nvram> {
     bus: Arc<Bus>,
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, S, R, N> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static>
+    Ziggurat<P, S, R, N>
+{
     /// `nvram` builds the NVRAM. An NVRAM that tells the clients what it stores does so
     /// through the `Notifier` it is given. Nothing that changes the network is carried
     /// out until the platform spawns [`run`](Self::run).
@@ -538,7 +540,7 @@ const fn capture_config(channel: u8) -> RadioConfig {
 
 /// A request to [`Ziggurat::run`], with the slot its result goes into.
 #[allow(clippy::type_complexity)]
-enum Command<P: RadioPhy, S: Phy, R: Runtime> {
+enum Command<P: RadioPhy, S: SecondaryPhy, R: Runtime> {
     Write(Persisted, Reply<Result<(), Busy>>),
     SetChannel(u8, Reply<Result<(), StackError>>),
     SetNwkUpdateId(u8, Reply<Result<(), ShutDown>>),
@@ -556,13 +558,13 @@ enum Command<P: RadioPhy, S: Phy, R: Runtime> {
 }
 
 /// The commands for [`Ziggurat::run`], oldest first.
-struct CommandQueue<P: RadioPhy, S: Phy, R: Runtime> {
+struct CommandQueue<P: RadioPhy, S: SecondaryPhy, R: Runtime> {
     commands: Mutex<VecDeque<Command<P, S, R>>>,
     /// Only `run` waits on it.
     ready: Notify,
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime> Default for CommandQueue<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> Default for CommandQueue<P, S, R> {
     fn default() -> Self {
         Self {
             commands: Mutex::new(VecDeque::new()),
@@ -571,7 +573,7 @@ impl<P: RadioPhy, S: Phy, R: Runtime> Default for CommandQueue<P, S, R> {
     }
 }
 
-impl<P: RadioPhy, S: Phy, R: Runtime> CommandQueue<P, S, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> CommandQueue<P, S, R> {
     fn push(&self, command: Command<P, S, R>) {
         self.commands.lock().push_back(command);
         self.ready.notify_one();
