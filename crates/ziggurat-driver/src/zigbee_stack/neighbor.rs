@@ -212,8 +212,9 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     }
 
     /// Broadcast the link status notification on every PHY that is up, each listing
-    /// the neighbors on that PHY. The returned handle tracks the last frame of the batch.
-    pub fn send_link_status_broadcast(&self, empty: bool) -> Result<SendHandle, EnqueueError> {
+    /// the neighbors on that PHY. Each PHY has its own sender, so each gets a handle: it
+    /// tracks the last frame of that PHY's batch.
+    pub fn send_link_status_broadcast(&self, empty: bool) -> Result<Vec<SendHandle>, EnqueueError> {
         tracing::debug!("Sending periodic link status broadcast");
 
         let network_address = self.core().nib.network_address;
@@ -224,18 +225,10 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
 
         self.maybe_age_neighbors();
 
-        let handles = self
-            .up_phys()
+        self.up_phys()
             .iter()
             .map(|phy| self.send_link_status_on(phy, network_address, empty))
-            .collect::<Result<Vec<SendHandle>, EnqueueError>>()?;
-
-        // The single sender drains in admission order, so the last frame's handoff
-        // implies every PHY's batch was transmitted
-        Ok(handles
-            .into_iter()
-            .last()
-            .expect("the radio is always present"))
+            .collect()
     }
 
     pub(super) fn send_link_status_on(
@@ -289,7 +282,7 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
             let link_status_frame = build_frame(start, end);
 
             // The last frame is the tracked one; earlier chunks are fire-and-forget.
-            // They drain the single sender in admission order, so the last frame's
+            // They drain the PHY's sender in admission order, so the last frame's
             // handoff implies the whole batch was transmitted.
             let is_last = end == total;
 
@@ -348,8 +341,10 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
 
             // The link status broadcast has a radius of 1 so delivery does not wait for
             // a relay quorum.
-            if let Ok(link_status) = self.send_link_status_broadcast(false) {
-                let _ = link_status.delivered().await;
+            if let Ok(link_statuses) = self.send_link_status_broadcast(false) {
+                for link_status in link_statuses {
+                    let _ = link_status.delivered().await;
+                }
             }
         }
     }
@@ -377,8 +372,10 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
 
             self.core().nib.gratuitous_link_status_at = None;
 
-            if let Ok(link_status) = self.send_link_status_broadcast(false) {
-                let _ = link_status.delivered().await;
+            if let Ok(link_statuses) = self.send_link_status_broadcast(false) {
+                for link_status in link_statuses {
+                    let _ = link_status.delivered().await;
+                }
             }
         }
     }

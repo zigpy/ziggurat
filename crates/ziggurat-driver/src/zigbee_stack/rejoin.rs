@@ -177,8 +177,10 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
         // from a sender whose cost they do not know. Once a neighbor link exists, list
         // our neighbors in a link status so they learn their cost to us.
         self.wait_for_router_link().await;
-        if let Ok(link_status) = self.send_link_status_broadcast(false) {
-            let _ = link_status.handed_off().await;
+        if let Ok(link_statuses) = self.send_link_status_broadcast(false) {
+            for link_status in link_statuses {
+                let _ = link_status.handed_off().await;
+            }
         }
 
         loop {

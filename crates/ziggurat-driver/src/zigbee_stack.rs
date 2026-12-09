@@ -1710,8 +1710,10 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
         // "respond" to empty link status broadcasts proactively, independent of the
         // link status period
         tracing::info!("Sending initial link status broadcast");
-        if let Ok(link_status) = self.send_link_status_broadcast(true) {
-            let _ = link_status.handed_off().await;
+        if let Ok(link_statuses) = self.send_link_status_broadcast(true) {
+            for link_status in link_statuses {
+                let _ = link_status.handed_off().await;
+            }
         }
 
         let device_type = self.core().nib.device_type;
