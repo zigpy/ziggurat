@@ -1,0 +1,23 @@
+[package]
+name = "ziggurat-sim"
+version.workspace = true
+description = "In-process simulation of Ziggurat networks on a virtual clock"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ziggurat-driver = { path = "../ziggurat-driver", default-features = false }
+ziggurat-ieee-802154.workspace = true
+ziggurat-phy.workspace = true
+ziggurat-runtime = { workspace = true, features = ["std"] }
+
+rand = { version = "0.10.2", default-features = false }
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
