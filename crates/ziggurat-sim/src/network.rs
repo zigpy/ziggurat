@@ -15,6 +15,7 @@ use ziggurat_driver::ziggurat::{SteerError, Ziggurat};
 use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_driver::ziggurat_nwk_join::{ChannelMask, SteeringConfig};
 use ziggurat_driver::ziggurat_zigbee::zcl::application::{Application, Endpoint};
+use ziggurat_phy::NoPhy;
 use ziggurat_runtime::sync::Mutex;
 
 use crate::executor::{self, SimRuntime, SimSpawner};
@@ -23,8 +24,8 @@ use crate::nvram::MemoryNvram;
 use crate::radio::SimRadio;
 use crate::topology::{NodeId, Params};
 
-pub type Stack = ZigbeeStack<SimRadio, SimRuntime>;
-pub type SimZiggurat = Ziggurat<SimRadio, SimRuntime, MemoryNvram>;
+pub type Stack = ZigbeeStack<SimRadio, NoPhy, SimRuntime>;
+pub type SimZiggurat = Ziggurat<SimRadio, NoPhy, SimRuntime, MemoryNvram>;
 
 pub const CHANNEL: u8 = 15;
 pub const TX_POWER: i8 = 0;
@@ -303,6 +304,7 @@ impl Network {
 
         let ziggurat = Arc::new(Ziggurat::new(
             radio.clone(),
+            Vec::new(),
             SimSpawner::new(span.clone()),
             application,
             |_| MemoryNvram::default(),
