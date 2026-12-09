@@ -1039,8 +1039,11 @@ pub struct ZigbeeStack<P: RadioPhy, S: SecondaryPhy, R: Runtime> {
     pub(crate) send_watches: Arc<SendWatches>,
     /// Persisted state waiting for `run_nvram`.
     outbox: Arc<Outbox>,
-    /// Wakes the sender when a frame counter reservation is stored.
+    /// Wakes the sender waiting for a frame counter reservation to be stored.
     frame_counter_reserved: Notify,
+    /// Held by the PHY sender taking a NWK frame counter. `frame_counter_reserved` wakes
+    /// one task only, so the senders take turns.
+    frame_counter_turn: AsyncMutex<()>,
     /// Held from storing a change of the channel or the network manager until it is
     /// applied.
     network_change: AsyncMutex<()>,
@@ -1229,6 +1232,7 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
             send_timer_wake: Notify::new(),
             outbox: Arc::new(Outbox::default()),
             frame_counter_reserved: Notify::new(),
+            frame_counter_turn: AsyncMutex::new(()),
             network_change: AsyncMutex::new(()),
             mac_sequence_number,
             tx_power,
@@ -2111,6 +2115,8 @@ impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
 
     /// The next outgoing NWK frame counter, waiting while its reservation is exhausted.
     pub async fn next_nwk_frame_counter(&self) -> u32 {
+        let _turn = self.frame_counter_turn.lock().await;
+
         loop {
             let (counter, reservation) = {
                 let mut core = self.core();
