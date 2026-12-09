@@ -1,4 +1,4 @@
-//! A network of Ziggurat nodes on one [`Medium`].
+//! A network of Ziggurat nodes on one [`MediumDriver`].
 
 use std::future::poll_fn;
 use std::ops::Index;
@@ -18,7 +18,7 @@ use ziggurat_driver::ziggurat_zigbee::zcl::application::{Application, Endpoint};
 use ziggurat_runtime::sync::Mutex;
 
 use crate::executor::{self, SimRuntime, SimSpawner};
-use crate::medium::Medium;
+use crate::medium_driver::MediumDriver;
 use crate::nvram::MemoryNvram;
 use crate::radio::SimRadio;
 use crate::topology::{NodeId, Params};
@@ -238,14 +238,19 @@ impl SimNode {
 }
 
 pub struct Network {
-    pub medium: Arc<Medium>,
+    pub medium: Arc<MediumDriver>,
     pub nodes: Vec<SimNode>,
 }
 
 impl Network {
     pub fn new(params: Params) -> Self {
+        let medium = MediumDriver::new(params);
+
+        let run = medium.clone();
+        executor::spawn(async move { run.run().await });
+
         Self {
-            medium: Medium::new(params),
+            medium,
             nodes: Vec::new(),
         }
     }
