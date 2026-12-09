@@ -2,10 +2,19 @@
 
 use ziggurat_driver::zigbee_stack::{Nvram, Persisted, PersistedKey};
 
-#[derive(Default)]
 pub struct MemoryNvram {
     /// One entry per key
     entries: Vec<Persisted>,
+}
+
+impl Default for MemoryNvram {
+    /// Fresh from the factory: no network, and a NWK frame counter of 0. Only
+    /// `factory_reset` erases the counter again.
+    fn default() -> Self {
+        Self {
+            entries: vec![Persisted::NwkFrameCounter(0)],
+        }
+    }
 }
 
 impl MemoryNvram {

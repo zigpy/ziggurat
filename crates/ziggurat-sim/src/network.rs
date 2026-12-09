@@ -80,7 +80,6 @@ impl Provisioning {
             Persisted::UpdateId(0),
             Persisted::TxPower(TX_POWER),
             Persisted::Concentrator(self.device_type == NwkDeviceType::Coordinator),
-            Persisted::NwkFrameCounter(0),
             Persisted::ApsFrameCounter(0),
         ]
     }
@@ -187,11 +186,6 @@ impl SimNode {
                 .set_tx_power(TX_POWER)
                 .await
                 .expect("a simulated radio does not fail");
-            // A network cannot start without a frame counter
-            self.ziggurat
-                .write(Persisted::NwkFrameCounter(0))
-                .await
-                .expect("no network runs while steering");
             self.ziggurat.steer(config).await
         })
         .await
