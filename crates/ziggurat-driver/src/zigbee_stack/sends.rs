@@ -485,12 +485,21 @@ impl Frame {
 }
 
 /// The PHY a unicast's next attempt goes over: the next hop's cheapest link. A raw MAC
-/// frame, and a frame to a device we have no link to, go over the radio.
+/// frame, a frame to a device we have no link to, and an unsecured NWK frame go over
+/// the radio: a secondary PHY drops unsecured NWK frames on receive.
 fn unicast_phy(neighbors: &Neighbors, frame: &Frame, next_hop: Nwk) -> PhyIndex {
     match frame {
-        Frame::Nwk { .. } => neighbors
+        Frame::Nwk {
+            security: NwkSecurityMode::NetworkKey,
+            ..
+        } => neighbors
             .link(next_hop)
             .map_or(PhyIndex::Radio, |link| link.phy),
-        Frame::Raw(_) | Frame::Gpdf { .. } => PhyIndex::Radio,
+        Frame::Nwk {
+            security: NwkSecurityMode::Unsecured,
+            ..
+        }
+        | Frame::Raw(_)
+        | Frame::Gpdf { .. } => PhyIndex::Radio,
     }
 }
