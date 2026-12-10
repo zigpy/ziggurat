@@ -4,7 +4,7 @@ use core::time::Duration;
 
 use alloc::vec::Vec;
 use ziggurat_ieee_802154::types::Nwk;
-use ziggurat_phy::RadioPhy;
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 
 use ziggurat_zigbee::nwk::commands::{
     NwkCommand, NwkNetworkStatus, NwkNetworkStatusCommand, NwkRouteRecordCommand,
@@ -17,11 +17,11 @@ use super::routing::RouteReplyDisposition;
 use super::{Persisted, PersistedKey, TrafficClass};
 
 use super::{
-    AddrConflictSource, Broadcast, Confirm, EnqueueError, Frame, NwkSecurityMode, SendHandle,
-    SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
+    AddrConflictSource, Broadcast, Confirm, EnqueueError, Frame, NwkSecurityMode, PhyIndex,
+    RxHopInfo, SendHandle, SendMode, TxPolicy, TxPriority, Unicast, ZigbeeCore, ZigbeeStack,
 };
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     #[allow(clippy::significant_drop_tightening)]
     pub(super) fn handle_route_reply(
         &self,
@@ -112,10 +112,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         &self,
         nwk_frame: &NwkFrame,
         route_request_cmd: NwkRouteRequestCommand,
-        sender_nwk: Nwk,
+        hop: RxHopInfo,
     ) {
         tracing::debug!(
-            "Route request command frame (sender {sender_nwk:?}): {route_request_cmd:?}"
+            "Route request command frame (sender {:?}): {route_request_cmd:?}",
+            hop.sender
         );
 
         let network_address = self.core().nib.network_address;
@@ -124,16 +125,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // Neighbors relay our own route requests back to us. Our discovery entry may
         // already be gone, so it cannot be what filters them.
         if nwk_frame.nwk_header.source == network_address {
-            tracing::debug!("Ignoring our own route request relayed by {sender_nwk:?}");
+            tracing::debug!("Ignoring our own route request relayed by {:?}", hop.sender);
             return;
         }
 
         // We need to know who sent the frame
-        let sender_link = self.core().nib.neighbors.link(sender_nwk);
+        let sender_link = self.core().nib.neighbors.link(hop.sender);
 
         let Some(sender_link) = sender_link else {
             // Can we do anything here? Broadcast an unsolicited link status?
-            tracing::debug!("Route request relayer {sender_nwk:?} not found in neighbor table");
+            tracing::debug!(
+                "Route request relayer {:?} not found in neighbor table",
+                hop.sender
+            );
             return;
         };
 
@@ -157,7 +161,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             nwk_frame.nwk_header.source,
             route_request_cmd.route_request_identifier,
             route_request_cmd.destination_address,
-            sender_nwk,
+            hop.sender,
             updated_path_cost,
             route_request_cmd.many_to_one,
             self.core_now(),
@@ -209,7 +213,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let route_reply_frame = self
                 .nwk_command_frame(
                     network_address,
-                    sender_nwk,
+                    hop.sender,
                     NwkCommand::RouteReply(NwkRouteReplyCommand {
                         route_request_identifier: route_request_cmd.route_request_identifier,
                         originator_nwk: nwk_frame.nwk_header.source,
@@ -328,14 +332,17 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .with_radius(self.tunables.concentrator_radius());
 
         // Many-to-one route requests are not retried (spec 3.6.4.5.1)
-        self.send_oneshot_broadcast(Broadcast {
-            frame: many_to_one_request_frame,
-            security: NwkSecurityMode::NetworkKey,
-            policy: TxPolicy {
-                priority: TxPriority::Background,
-                class: TrafficClass::Critical,
+        self.send_oneshot_broadcast(
+            Broadcast {
+                frame: many_to_one_request_frame,
+                security: NwkSecurityMode::NetworkKey,
+                policy: TxPolicy {
+                    priority: TxPriority::Background,
+                    class: TrafficClass::Critical,
+                },
             },
-        })
+            self.up_phys(),
+        )
     }
 
     /// Wait until link status exchanges establish a link to a router neighbor, for at
@@ -458,7 +465,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// acked, the send table retries it like any other unicast.
     // The lint misses that `nib` borrows the guard until the frame is built
     #[allow(clippy::significant_drop_tightening)]
-    pub(super) async fn transmit_route_record(&self, data: &NwkFrame, next_hop: Nwk) {
+    pub(super) async fn transmit_route_record(
+        &self,
+        data: &NwkFrame,
+        next_hop: Nwk,
+        phy: PhyIndex,
+    ) {
         let concentrator = data.nwk_header.destination;
 
         let mut frame = {
@@ -491,7 +503,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         };
 
         let result = self
-            .transmit_unicast(&mut frame, next_hop, NwkSecurityMode::NetworkKey, false)
+            .transmit_unicast(
+                &mut frame,
+                next_hop,
+                NwkSecurityMode::NetworkKey,
+                false,
+                phy,
+            )
             .await;
 
         if result.is_err() {
