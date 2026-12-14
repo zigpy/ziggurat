@@ -557,6 +557,17 @@ impl<'a> Ieee802154Frame<&'a [u8]> {
             _ => None,
         };
 
+        // `aMaxMACPayloadSize` bounds the MAC payload of every frame. A frame with a
+        // short header can carry more bytes than that within the PHY packet size, but
+        // they fit neither an `Msdu` nor a re-serialized frame. Header IEs and the
+        // auxiliary security header are not decoded and count towards the bound here;
+        // the stack decodes neither
+        if remaining.len() > MAX_MAC_PAYLOAD_SIZE {
+            return Err(ParseError::InvalidLength {
+                ty: "Ieee802154 MAC payload",
+            });
+        }
+
         let header = Ieee802154FrameHeader {
             frame_control,
             sequence_number,
@@ -1108,5 +1119,47 @@ mod test {
         );
         assert_eq!(unknown.command_id(), None);
         assert_eq!(unknown.to_bytes(), [0xFF, 0xAA]);
+    }
+
+    #[test]
+    fn test_frame_with_oversized_mac_payload_is_rejected() {
+        // Frames without addresses fill a whole 125-byte PSDU (FCS excluded) while
+        // their MAC payload exceeds `aMaxMACPayloadSize`
+        let oversized = |header: &[u8]| {
+            let mut bytes = heapless::Vec::<u8, 125>::new();
+            bytes.extend_from_slice(header).unwrap();
+            bytes.resize(125, 0xAB).unwrap();
+            bytes
+        };
+        let expected = Err(ParseError::InvalidLength {
+            ty: "Ieee802154 MAC payload",
+        });
+
+        // A MAC command with an unknown command id and 121 bytes of body
+        let command = oversized(&[0x03, 0x00, 0x01, 0x0A]);
+        assert_eq!(Ieee802154Frame::from_bytes_without_fcs(&command), expected);
+
+        // A 2015 MAC command to the broadcast address, which passes a radio's address
+        // filter, with its sequence number suppressed: 118 bytes of body
+        let broadcast_command = oversized(&[0x03, 0x29, 0xFF, 0xFF, 0xFF, 0xFF, 0x0A]);
+        assert_eq!(
+            Ieee802154Frame::from_bytes_without_fcs(&broadcast_command),
+            expected
+        );
+
+        // A beacon with its sequence number suppressed: 119 bytes of beacon payload
+        let beacon = oversized(&[0x00, 0x01, 0xFF, 0xCF, 0x00, 0x00]);
+        assert_eq!(Ieee802154Frame::from_bytes_without_fcs(&beacon), expected);
+
+        // A data frame, whose payload could not be serialized again
+        let data = oversized(&[0x01, 0x00, 0x01]);
+        assert_eq!(Ieee802154Frame::from_bytes_without_fcs(&data), expected);
+
+        // The largest allowed payload still parses and round-trips
+        let mut largest = heapless::Vec::<u8, 125>::new();
+        largest.extend_from_slice(&[0x01, 0x00, 0x01]).unwrap();
+        largest.resize(3 + MAX_MAC_PAYLOAD_SIZE, 0xAB).unwrap();
+        let frame = Ieee802154Frame::from_bytes_without_fcs(&largest).unwrap();
+        assert_eq!(frame.to_bytes_without_fcs(), largest);
     }
 }
