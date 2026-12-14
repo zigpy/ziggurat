@@ -14,7 +14,7 @@ use ziggurat_ieee_802154::{
 };
 use ziggurat_nwk_join::discovery::ChannelMask;
 use ziggurat_nwk_join::{Action, RadioSetup, Rejoin, RejoinConfig, RejoinError, Rejoined};
-use ziggurat_phy::{RadioError, RadioPhy, TxFrame, TxResult};
+use ziggurat_phy::{RadioError, RadioPhy, SecondaryPhy, TxFrame, TxResult};
 use ziggurat_zigbee::aps::security::KeyAttributes;
 use ziggurat_zigbee::constants::APS_SECURITY_TIMEOUT;
 use ziggurat_zigbee::nwk::commands::{
@@ -59,7 +59,7 @@ pub struct ActiveRejoin {
     pub radio: Option<RadioSetup>,
 }
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Rejoin our network (BDB 10.1) until it works, unless a rejoin runs.
     /// `trust_center_lost` says that contact with the trust center was lost (BDB 7.3).
     pub fn start_rejoin(&self, trust_center_lost: bool) {
@@ -137,7 +137,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Back on our network after a trip: what waited in the queue goes out.
     fn end_trip(&self) {
         self.away.store(false, AtomicOrdering::Release);
-        self.send_wake.notify_one();
+        self.wake_senders();
     }
 
     #[allow(clippy::significant_drop_tightening)] // the rejoin is built under the core lock
@@ -177,8 +177,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // from a sender whose cost they do not know. Once a neighbor link exists, list
         // our neighbors in a link status so they learn their cost to us.
         self.wait_for_router_link().await;
-        if let Ok(link_status) = self.send_link_status_broadcast(false) {
-            let _ = link_status.handed_off().await;
+        if let Ok(link_statuses) = self.send_link_status_broadcast(false) {
+            for link_status in link_statuses {
+                let _ = link_status.handed_off().await;
+            }
         }
 
         loop {

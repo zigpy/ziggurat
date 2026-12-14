@@ -23,7 +23,7 @@ use ziggurat_driver::ziggurat::{
 };
 use ziggurat_driver::ziggurat_nwk_join::discovery::SCAN_DURATIONS;
 use ziggurat_driver::ziggurat_nwk_join::{ChannelMask, SteeringConfig};
-use ziggurat_phy::{RadioPhy, Receiver, RxFrame};
+use ziggurat_phy::{RadioPhy, Receiver, RxFrame, SecondaryPhy};
 
 use crate::bridge;
 use crate::outbound::Outbound;
@@ -54,8 +54,8 @@ pub trait Frames: Send {
 pub struct Closed;
 
 /// Serves any number of sessions on one `Ziggurat`.
-pub struct Server<P: RadioPhy, R: Runtime, N: Nvram> {
-    ziggurat: Arc<Ziggurat<P, R, N>>,
+pub struct Server<P: RadioPhy, S: SecondaryPhy, R: Runtime, N: Nvram> {
+    ziggurat: Arc<Ziggurat<P, S, R, N>>,
     /// The platform field of the version string, e.g. `EFR32`.
     platform_info: &'static str,
     /// Reboots the board on a hard reset. Without one, a hard reset resets the radio.
@@ -64,9 +64,11 @@ pub struct Server<P: RadioPhy, R: Runtime, N: Nvram> {
     last_reset: Mutex<Option<Vec<u8>>>,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Server<P, R, N> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static>
+    Server<P, S, R, N>
+{
     pub const fn new(
-        ziggurat: Arc<Ziggurat<P, R, N>>,
+        ziggurat: Arc<Ziggurat<P, S, R, N>>,
         platform_info: &'static str,
         reboot: Option<fn() -> !>,
     ) -> Self {
@@ -159,8 +161,8 @@ enum CaptureChange<C> {
 }
 
 /// What one connection owns, for as long as it is served.
-struct Session<'a, P: RadioPhy, R: Runtime, N: Nvram> {
-    server: &'a Server<P, R, N>,
+struct Session<'a, P: RadioPhy, S: SecondaryPhy, R: Runtime, N: Nvram> {
+    server: &'a Server<P, S, R, N>,
     /// Every frame bound for the client, in the order it is written.
     outbound: Outbound,
     /// The sends of this session, by its request IDs. Its wake says a send resolved.
@@ -172,8 +174,10 @@ struct Session<'a, P: RadioPhy, R: Runtime, N: Nvram> {
     client_gone: Notify,
 }
 
-impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P, R, N> {
-    fn ziggurat(&self) -> &Ziggurat<P, R, N> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static>
+    Session<'_, P, S, R, N>
+{
+    fn ziggurat(&self) -> &Ziggurat<P, S, R, N> {
         &self.server.ziggurat
     }
 
@@ -510,7 +514,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
     // -- guards ------------------------------------------------------------------------
 
     /// The running stack.
-    fn running(&self) -> Result<Arc<ZigbeeStack<P, R>>, Error> {
+    fn running(&self) -> Result<Arc<ZigbeeStack<P, S, R>>, Error> {
         self.ziggurat()
             .stack()
             .ok_or_else(|| Status::NotConfigured.into())
@@ -700,7 +704,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
     async fn scan_table(
         &self,
         request_id: RequestId,
-        snapshot: impl FnOnce(&ZigbeeStack<P, R>) -> Vec<Event> + Send,
+        snapshot: impl FnOnce(&ZigbeeStack<P, S, R>) -> Vec<Event> + Send,
     ) -> Result<Response, Error> {
         let stack = self.running()?;
 

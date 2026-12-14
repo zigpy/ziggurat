@@ -1,12 +1,12 @@
 use crate::runtime::Runtime;
 use ziggurat_ieee_802154::types::Eui64;
-use ziggurat_phy::RadioPhy;
+use ziggurat_phy::{RadioPhy, SecondaryPhy};
 use ziggurat_zigbee::aps::frame::ApsDataFrame;
 use ziggurat_zigbee::nwk::frame::{NwkFrame, is_broadcast};
 
 use super::{ApsAck, RouteDirective, TxPriority, ZigbeeStack};
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Carry out a ZCL frame on the endpoints the stack serves, and send the replies.
     /// Replies mirror the APS security of the frame: `aps_security` is the sender's
     /// EUI64 if it was APS-secured. The client still observes the frame.

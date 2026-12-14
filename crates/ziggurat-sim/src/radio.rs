@@ -11,10 +11,10 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rand::RngExt;
-use ziggurat_ieee_802154::Ieee802154Frame;
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
+use ziggurat_ieee_802154::{Ieee802154Frame, Psdu};
 use ziggurat_phy::{
-    ExclusiveRadio, RadioConfig, RadioError, RadioPhy, Receiver, ResetEvent, RxFrame, TxFrame,
+    ExclusiveRadio, Phy, RadioConfig, RadioError, RadioPhy, Receiver, ResetEvent, RxFrame, TxFrame,
     TxResult,
 };
 use ziggurat_runtime::runtime::Runtime;
@@ -247,7 +247,7 @@ impl SimRadio {
 
             if ack_sequence.is_none() {
                 executor::sleep_until(end).await;
-                break TxResult::Acked;
+                break TxResult::Sent;
             }
 
             if SimRuntime::timeout_at(end + ACK_WAIT, self.wait_for_ack())
@@ -311,9 +311,20 @@ impl ExclusiveRadio for SimExclusive<'_> {
     }
 }
 
+impl Phy for SimRadio {
+    type RxStream = SimRx;
+
+    async fn transmit_psdu(&self, psdu: Psdu) -> Result<TxResult, RadioError> {
+        RadioPhy::transmit(self, TxFrame::new(psdu)).await
+    }
+
+    fn subscribe_rx(&self) -> SimRx {
+        SimRx(self.port.rx.subscribe())
+    }
+}
+
 impl RadioPhy for SimRadio {
     type Exclusive<'a> = SimExclusive<'a>;
-    type RxStream = SimRx;
     type ResetStream = SimResets;
 
     async fn reset(&self) -> Result<(), RadioError> {
@@ -375,10 +386,6 @@ impl RadioPhy for SimRadio {
             radio: self,
             _guard: self.exclusive.lock().await,
         }
-    }
-
-    fn subscribe_rx(&self) -> SimRx {
-        SimRx(self.port.rx.subscribe())
     }
 
     fn subscribe_reset(&self) -> SimResets {
