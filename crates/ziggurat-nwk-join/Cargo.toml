@@ -12,5 +12,5 @@ repository.workspace = true
 ziggurat-ieee-802154.workspace = true
 ziggurat-zigbee.workspace = true
 
-abstract-bits = { git = "https://github.com/puddly/abstract-bits.git", rev = "1f67dd91dce8a4c3b2c760ac317780856c1d6805", version = "0.2.0" }
+abstract-bits = { git = "https://github.com/puddly/abstract-bits.git", rev = "9e87dd01fc11cd1a0533716b98b8a4aeefc639a0", version = "0.2.0" }
 tracing = { version = "0.1", default-features = false }
