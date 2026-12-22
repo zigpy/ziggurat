@@ -1225,10 +1225,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     // The guard is moved into `commit_sends`; the lint misses the move
     #[allow(clippy::significant_drop_tightening)]
     fn maybe_relay_broadcast(&self, nwk_frame: &NwkFrame) {
-        // Broadcast NWK commands are not generically relayed: link status and leave
-        // frames have a radius of 1, and route requests accumulate path cost in their
-        // own relay logic
-        if nwk_frame.nwk_header.frame_control.frame_type != NwkFrameType::Data {
+        // Of the NWK commands, only these two are broadcast to the whole network. Link
+        // status and leave frames have a radius of 1, and route requests accumulate path
+        // cost in their own relay logic
+        let relayable = match &nwk_frame.payload {
+            NwkPayload::Command(command) => matches!(
+                command,
+                NwkCommand::NetworkStatus(_) | NwkCommand::NetworkUpdate(_)
+            ),
+            NwkPayload::Opaque(_) => {
+                nwk_frame.nwk_header.frame_control.frame_type == NwkFrameType::Data
+            }
+        };
+        if !relayable {
             return;
         }
 
