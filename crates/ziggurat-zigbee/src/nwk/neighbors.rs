@@ -971,7 +971,12 @@ impl Neighbors {
             let mut entry = TableEntry {
                 extended_address: source_ieee,
                 network_address: source_nwk,
-                device_type: NwkDeviceType::Router,
+                // Only the coordinator has the address 0x0000 (spec 3.6.1.8)
+                device_type: if source_nwk == Nwk(0x0000) {
+                    NwkDeviceType::Coordinator
+                } else {
+                    NwkDeviceType::Router
+                },
                 rx_on_when_idle: true,
                 end_device_configuration: 0x0000,
                 timeout_at: None,
@@ -1284,6 +1289,29 @@ mod test {
             neighbors.on_link_status(own, other, Nwk(0x2222), 200, &listing, now, ACTIVITY);
         assert!(outcome.link_status_due);
         assert!(!outcome.link_status_answer_due);
+    }
+
+    #[test]
+    fn test_link_status_from_the_coordinator_creates_a_coordinator_entry() {
+        let own = Nwk(0x3333);
+        let now = Instant::from_micros(0);
+        let listing = link_status_listing(own);
+
+        for (address, device_type) in [
+            (Nwk(0x0000), NwkDeviceType::Coordinator),
+            (Nwk(0x1111), NwkDeviceType::Router),
+        ] {
+            let sender = Eui64::from_hex("aa:bb:cc:dd:ee:ff:00:11");
+            let mut neighbors = Neighbors::default();
+
+            neighbors.on_link_status(own, sender, address, 200, &listing, now, ACTIVITY);
+            assert_eq!(
+                neighbors.device_capability(sender),
+                Some((device_type, true))
+            );
+            assert_eq!(neighbors.link_status_entries().len(), 1);
+            assert_eq!(neighbors.live_router_links(), vec![address]);
+        }
     }
 
     #[test]
