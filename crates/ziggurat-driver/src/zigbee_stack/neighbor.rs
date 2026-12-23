@@ -44,7 +44,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     pub(super) fn maybe_recompute_lqa(&self, sender_nwk: Nwk, lqi: u8, _rssi: i8) {
-        let link_status_due = self.core().nib.neighbors.record_lqa(sender_nwk, lqi);
+        let now = self.core_now();
+        let link_status_due = self.core().nib.neighbors.record_lqa(sender_nwk, lqi, now);
 
         if link_status_due {
             self.request_link_status_for_new_router();
