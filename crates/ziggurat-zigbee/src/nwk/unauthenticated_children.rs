@@ -60,6 +60,9 @@ pub struct UnauthenticatedChild {
     /// How it attached, as reported to the trust center: `StandardDeviceUnsecuredJoin`
     /// or `StandardDeviceTrustCenterRejoin`
     pub status: ApsUpdateDeviceStatus,
+    /// Whether we sent it the network key. Until then, no frame it secured is from this
+    /// join.
+    pub network_key_sent: bool,
     /// When the spec's SecurityTimer reaches zero and the child is deleted
     pub security_timer: Instant,
 }
@@ -141,6 +144,7 @@ impl UnauthenticatedChildren {
                 eui64,
                 entry,
                 status,
+                network_key_sent: false,
                 security_timer: now + APS_SECURITY_TIMEOUT,
             },
         );
@@ -199,12 +203,14 @@ impl UnauthenticatedChildren {
     }
 
     /// Whether a frame secured by `eui64` and sent from `source` would authenticate a
-    /// child that is joining us fresh, by association, rather than rejoining.
+    /// child that is joining us fresh, by association, rather than rejoining. Only once
+    /// we sent it the network key: a trust center may refuse a device by sending nothing,
+    /// and a frame the device secured before is an old one.
     pub fn is_joining(&self, eui64: Eui64, source: Nwk, neighbors: &Neighbors) -> bool {
-        self.children
-            .get(&eui64)
-            .is_some_and(|child| child.status == ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin)
-            && self.address(eui64, neighbors) == Some(source)
+        self.children.get(&eui64).is_some_and(|child| {
+            child.status == ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin
+                && child.network_key_sent
+        }) && self.address(eui64, neighbors) == Some(source)
     }
 
     /// The address of a device attaching to us: the one we gave a new device, or its
@@ -241,10 +247,11 @@ impl UnauthenticatedChildren {
             .find(|child| child.network_address == nwk)
     }
 
-    /// Spec 3.6.1.4.1.1: a frame we relay to the child shows that its authorization
-    /// goes on, so its SecurityTimer starts again.
-    pub fn reset_security_timer(&mut self, eui64: Eui64, now: Instant) {
+    /// We send the child the network key. Spec 3.6.1.4.1.1: a frame we relay to the
+    /// child shows that its authorization goes on, so its SecurityTimer starts again.
+    pub fn note_network_key_sent(&mut self, eui64: Eui64, now: Instant) {
         if let Some(entry) = self.children.get_mut(&eui64) {
+            entry.network_key_sent = true;
             entry.security_timer = now + APS_SECURITY_TIMEOUT;
         }
     }
@@ -401,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_associating_child_is_joining_until_it_authenticates() {
+    fn only_an_associating_child_sent_the_network_key_is_joining_until_it_authenticates() {
         let (mut children, neighbors) =
             (UnauthenticatedChildren::default(), neighbors_with_child());
         let tunables = Tunables::default();
@@ -419,6 +426,10 @@ mod tests {
                     |_| unreachable!("a known device keeps its address"),
                 )
                 .unwrap();
+            // The trust center may still refuse it
+            assert!(!children.is_joining(CHILD, CHILD_NWK, &neighbors));
+
+            children.note_network_key_sent(CHILD, NOW);
             assert_eq!(children.is_joining(CHILD, CHILD_NWK, &neighbors), joining);
             // A frame from another address would not authenticate it
             assert!(!children.is_joining(CHILD, Nwk(0x4321), &neighbors));
@@ -482,9 +493,9 @@ mod tests {
         attach(&mut children, &neighbors, &tunables, 1, Nwk(0x1234), NOW).unwrap();
         attach(&mut children, &neighbors, &tunables, 2, Nwk(0x5678), NOW).unwrap();
 
-        // A relayed frame starts the second child's timer again
+        // Sending the second child the network key starts its timer again
         let later = NOW + Duration::from_secs(5);
-        children.reset_security_timer(Eui64([2; 8]), later);
+        children.note_network_key_sent(Eui64([2; 8]), later);
 
         let first_timer = NOW + APS_SECURITY_TIMEOUT;
         assert_eq!(children.next_security_timer(), Some(first_timer));

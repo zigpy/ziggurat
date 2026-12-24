@@ -223,9 +223,10 @@ impl NwkSecurity {
     /// backward for the relaying device (replay protection, spec 4.3.1.2).
     ///
     /// `joining` is set for the first secured frame of a device that joins us fresh, by
-    /// association. A factory reset may have erased its counter (spec 4.3.4), so a lower
-    /// one is accepted, although spec 4.3.1.2 has no such exception. A spoofed
-    /// association while joins are permitted can then reopen replays of its old frames.
+    /// association, and was sent the network key. A factory reset may have erased its
+    /// counter (spec 4.3.4), so a lower one is accepted, although spec 4.3.1.2 has no
+    /// such exception. A spoofed association while joins are permitted can then reopen
+    /// replays of its old frames.
     pub fn inbound_network_key(
         &self,
         sender: Eui64,
