@@ -218,6 +218,17 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .map(Ieee802154Address::Eui64)
     }
 
+    /// [`Self::poll_address`] for an unsecured frame. It answers the request a device
+    /// attached with, which may have other capabilities than its neighbor table entry.
+    pub(super) fn unsecured_poll_address(nib: &Nib, next_hop: Nwk) -> Option<Ieee802154Address> {
+        nib.unauthenticated_children
+            .attaching_at(next_hop, &nib.neighbors)
+            .map_or_else(
+                || Self::poll_address(nib, next_hop),
+                |child| (!child.rx_on_when_idle).then_some(Ieee802154Address::Eui64(child.eui64)),
+            )
+    }
+
     /// Resolve the route of an unrouted frame again: its next hop, and the address it
     /// polls under if it is a sleepy child. `None` means no route yet.
     fn resolve_unrouted_unicast(

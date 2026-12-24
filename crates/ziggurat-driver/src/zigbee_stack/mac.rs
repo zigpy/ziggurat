@@ -372,6 +372,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return None;
         }
 
+        // First, so that the join is announced with the current capabilities
+        self.update_announced_capabilities(&decrypted_nwk_frame, &authenticated, source_nwk, lqi);
         self.authenticate_child(&authenticated, source_nwk, lqi);
 
         if is_transit {

@@ -6,8 +6,8 @@ use crate::ziggurat_ieee_802154::{
     Ieee802154FrameHeader, Ieee802154FrameType, Ieee802154FrameVersion,
 };
 use ziggurat_ieee_802154::types::{Eui64, Nwk};
-use ziggurat_zigbee::aps::frame::ApsUpdateDeviceStatus;
-use ziggurat_zigbee::nwk::frame::NwkFrame;
+use ziggurat_zigbee::aps::frame::{ApsFrame, ApsUpdateDeviceStatus, parse_aps_frame};
+use ziggurat_zigbee::nwk::frame::{NwkFrame, is_broadcast};
 use ziggurat_zigbee::nwk::security::Authenticated;
 
 use core::sync::atomic::Ordering as AtomicOrdering;
@@ -15,8 +15,10 @@ use core::time::Duration;
 use ziggurat_zigbee::nwk::commands::{
     Nwk802154AssociationStatus, NwkCommand, NwkEndDeviceTimeoutRequestCommand,
     NwkEndDeviceTimeoutResponseCommand, NwkEndDeviceTimeoutResponseStatus,
-    NwkRejoinCapabilityInformationDeviceType, NwkRejoinRequestCommand, NwkRejoinResponseCommand,
+    NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
+    NwkRejoinRequestCommand, NwkRejoinResponseCommand,
 };
+use ziggurat_zigbee::zdp::{DeviceAnnce, ZDP_PROFILE_ID, ZdpClusterId, ZdpCommand};
 
 use super::authorization::Authorization;
 use ziggurat_zigbee::nwk::unauthenticated_children::{AttachRefusal, AttachRequest, NeighborEntry};
@@ -25,6 +27,33 @@ use super::{
     Confirm, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy,
     Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
 };
+
+const fn child_device_type(capability: &NwkRejoinCapabilityInformation) -> NwkDeviceType {
+    match capability.device_type {
+        NwkRejoinCapabilityInformationDeviceType::Router => NwkDeviceType::Router,
+        NwkRejoinCapabilityInformationDeviceType::EndDevice => NwkDeviceType::EndDevice,
+    }
+}
+
+/// The Device_annce in a frame, if it is one.
+fn parse_device_annce(nwk_frame: &NwkFrame) -> Option<DeviceAnnce> {
+    // Every other frame we receive skips the parsing
+    if !is_broadcast(nwk_frame.nwk_header.destination) {
+        return None;
+    }
+    let Ok(ApsFrame::Data(aps_frame)) = parse_aps_frame(nwk_frame.payload.as_opaque()?) else {
+        return None;
+    };
+    if aps_frame.profile_id != ZDP_PROFILE_ID
+        || aps_frame.destination_endpoint != Some(0)
+        || ZdpClusterId::try_from(aps_frame.cluster_id) != Ok(ZdpClusterId::DeviceAnnce)
+    {
+        return None;
+    }
+
+    let (_tsn, annce) = DeviceAnnce::deserialize(&aps_frame.asdu).ok()?;
+    Some(annce)
+}
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Spec 3.6.1.6.1.3: keep a device that attached without the network key as an
@@ -114,6 +143,74 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
             Authorization::Remote(_) => self.announce_join(source, eui64),
         }
+    }
+
+    /// Spec 2.4.3.1.11: a device informs others of its capability with a Device_annce
+    /// when it joins. A neighbor may have joined again with another one, so its entry
+    /// follows an announcement we hear from the device itself. An end device sends to its
+    /// parent only: one we hear is our child.
+    pub(super) fn update_announced_capabilities(
+        &self,
+        nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
+        source: Nwk,
+        lqi: u8,
+    ) {
+        let eui64 = authenticated.sender();
+        let Some(annce) = parse_device_annce(nwk_frame) else {
+            return;
+        };
+        if annce.ieee_addr != eui64 || annce.nwk_addr != source {
+            return;
+        }
+        let device_type = child_device_type(&annce.capability);
+        // A router always receives, whatever it announces
+        let rx_on_when_idle =
+            device_type == NwkDeviceType::Router || annce.capability.receiver_on_when_idle;
+
+        let mut core = self.core();
+        let Some(entry) = core.nib.neighbors.entry(eui64) else {
+            return;
+        };
+        // The coordinator announces a router, and keeps its own type
+        if entry.device_type == NwkDeviceType::Coordinator
+            || (entry.device_type == device_type && entry.rx_on_when_idle == rx_on_when_idle)
+        {
+            return;
+        }
+
+        tracing::info!(
+            "Neighbor {eui64:?} is now a {device_type:?} (rx on when idle: {rx_on_when_idle})"
+        );
+        let network_address = entry.network_address;
+        let child = neighbors::ChildDescriptor {
+            eui64,
+            network_address,
+            device_type,
+            rx_on_when_idle,
+            // An end device that was one before keeps the timeout it negotiated
+            device_timeout: (device_type == NwkDeviceType::EndDevice).then(|| {
+                entry
+                    .device_timeout
+                    .filter(|_| entry.device_type == NwkDeviceType::EndDevice)
+                    .unwrap_or_else(|| self.tunables.end_device_timeout_default().duration())
+            }),
+        };
+        core.nib.neighbors.upsert_child(
+            child,
+            Some(lqi),
+            self.core_now(),
+            self.activity_params(),
+            authenticated,
+        );
+        // An end device forwards nothing
+        if device_type == NwkDeviceType::EndDevice {
+            core.nib.routing.invalidate_via(network_address);
+        }
+        drop(core);
+
+        // A new child deadline may precede everything the maintenance task knows
+        self.maintenance_wake.notify_one();
     }
 
     /// The join follow-up flow (spec 4.6.3.2), one tasklet per joiner: the joiner polls
@@ -280,10 +377,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let requested_nwk = nwk_frame.nwk_header.source;
         let capability = &rejoin_request.capability_information;
 
-        let device_type = match capability.device_type {
-            NwkRejoinCapabilityInformationDeviceType::Router => NwkDeviceType::Router,
-            NwkRejoinCapabilityInformationDeviceType::EndDevice => NwkDeviceType::EndDevice,
-        };
+        let device_type = child_device_type(capability);
 
         let assigned_nwk = if let Some(authenticated) = authenticated {
             let has_slot = {

@@ -19,7 +19,7 @@ use crate::aps::frame::ApsUpdateDeviceStatus;
 use crate::constants::{APS_SECURITY_TIMEOUT, Tunables};
 use crate::flat_map::FlatMap;
 use crate::nwk::NwkDeviceType;
-use crate::nwk::neighbors::{ChildDescriptor, Neighbors};
+use crate::nwk::neighbors::{ChildDescriptor, Neighbors, Relationship};
 use crate::nwk::security::Authenticated;
 
 /// An unsecured join or rejoin request, as the device describes itself.
@@ -35,7 +35,8 @@ pub struct AttachRequest {
 /// Why an unsecured join or rejoin request is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachRefusal {
-    /// Spec 3.6.1.6.1.3 step 3: the request names a neighbor but does not match its entry
+    /// Spec 3.6.1.6.1.3 step 3: the rejoin request names a neighbor but does not match its
+    /// entry. Or an association names our parent or the coordinator
     Mismatch,
     /// No child slot is left for a new end device
     AtCapacity,
@@ -57,6 +58,8 @@ pub enum NeighborEntry {
 pub struct UnauthenticatedChild {
     pub eui64: Eui64,
     pub entry: NeighborEntry,
+    /// What it attached with. Its neighbor table entry may differ until its Device_annce
+    pub rx_on_when_idle: bool,
     /// How it attached, as reported to the trust center: `StandardDeviceUnsecuredJoin`
     /// or `StandardDeviceTrustCenterRejoin`
     pub status: ApsUpdateDeviceStatus,
@@ -83,9 +86,10 @@ impl UnauthenticatedChildren {
     /// SecurityTimer set to apsSecurityTimeOutPeriod (spec 3.6.1.4.1.1). `status` is how
     /// it attached. Returns the address it gets.
     ///
-    /// A device already in the neighbor table must match its entry, and keeps it as it
-    /// is. A new device gets the address `allocate` picks. A request replaces an earlier
-    /// one of the same device.
+    /// A device already in the neighbor table keeps its entry as it is. A rejoin must
+    /// match the entry. An association may differ, for example after a firmware change: the
+    /// device's secured Device_annce then updates the entry. A new device gets the address
+    /// `allocate` picks. A request replaces an earlier one of the same device.
     pub fn attach(
         &mut self,
         request: AttachRequest,
@@ -98,12 +102,16 @@ impl UnauthenticatedChildren {
         let eui64 = request.eui64;
 
         let (entry, address) = if let Some(existing) = neighbors.entry(eui64) {
-            if existing.device_type != request.device_type
-                || existing.rx_on_when_idle != request.rx_on_when_idle
-                || request
-                    .requested_address
-                    .is_some_and(|requested| requested != existing.network_address)
-            {
+            let same_capabilities = existing.device_type == request.device_type
+                && existing.rx_on_when_idle == request.rx_on_when_idle;
+            let same_address = request
+                .requested_address
+                .is_none_or(|requested| requested == existing.network_address);
+            // Only an association comes without an address
+            let may_change = request.requested_address.is_none()
+                && existing.network_address != Nwk(0x0000)
+                && existing.relationship != Relationship::Parent;
+            if !same_address || !(same_capabilities || may_change) {
                 return Err(AttachRefusal::Mismatch);
             }
 
@@ -140,6 +148,7 @@ impl UnauthenticatedChildren {
             UnauthenticatedChild {
                 eui64,
                 entry,
+                rx_on_when_idle: request.rx_on_when_idle,
                 status,
                 security_timer: now + APS_SECURITY_TIMEOUT,
             },
@@ -205,6 +214,13 @@ impl UnauthenticatedChildren {
             NeighborEntry::New(child) => Some(child.network_address),
             NeighborEntry::Existing => neighbors.entry(eui64).map(|entry| entry.network_address),
         }
+    }
+
+    /// The device attaching to us at `nwk`, new or already in the neighbor table.
+    pub fn attaching_at(&self, nwk: Nwk, neighbors: &Neighbors) -> Option<&UnauthenticatedChild> {
+        self.children
+            .values()
+            .find(|child| self.address(child.eui64, neighbors) == Some(nwk))
     }
 
     /// The new device attaching to us that we gave `nwk`. A device already in the
@@ -434,6 +450,62 @@ mod tests {
             .authenticate(&Authenticated::new(CHILD), CHILD_NWK, &neighbors)
             .unwrap();
         assert_eq!(attached.entry, NeighborEntry::Existing);
+    }
+
+    #[test]
+    fn a_known_device_may_associate_with_other_capabilities() {
+        let (mut children, neighbors) =
+            (UnauthenticatedChildren::default(), neighbors_with_child());
+        let tunables = Tunables::default();
+
+        // `CHILD` is known as a sleepy end device
+        let request = AttachRequest {
+            device_type: NwkDeviceType::Router,
+            rx_on_when_idle: true,
+            ..end_device(CHILD)
+        };
+        assert_eq!(
+            children.attach(
+                request,
+                UNSECURED_JOIN,
+                &neighbors,
+                NOW,
+                &tunables,
+                |_| unreachable!("a known device keeps its address")
+            ),
+            Ok(CHILD_NWK)
+        );
+
+        let attaching = children.attaching_at(CHILD_NWK, &neighbors).unwrap();
+        assert_eq!(attaching.entry, NeighborEntry::Existing);
+        assert!(attaching.rx_on_when_idle);
+    }
+
+    #[test]
+    fn the_coordinator_and_our_parent_may_not_associate_with_other_capabilities() {
+        const COORDINATOR: Eui64 = Eui64([0xAA; 8]);
+        const PARENT: Eui64 = Eui64([0xBB; 8]);
+
+        let mut neighbors = Neighbors::default();
+        // Our previous parent stays a neighbor. The entry a link status of the
+        // coordinator creates is a router's
+        for (eui64, nwk) in [(COORDINATOR, Nwk(0x0000)), (PARENT, Nwk(0x4321))] {
+            neighbors.add_parent(eui64, nwk, NwkDeviceType::Router, 255, NOW, ACTIVITY);
+        }
+
+        for eui64 in [COORDINATOR, PARENT] {
+            assert_eq!(
+                UnauthenticatedChildren::default().attach(
+                    end_device(eui64),
+                    UNSECURED_JOIN,
+                    &neighbors,
+                    NOW,
+                    &Tunables::default(),
+                    |_| unreachable!("a known device keeps its address"),
+                ),
+                Err(AttachRefusal::Mismatch)
+            );
+        }
     }
 
     #[test]
