@@ -1059,7 +1059,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let source = nwk_frame.nwk_header.source;
         // A frame for a group or a broadcast address has no route to report. A source route
         // that does not name us is not ours to report (spec 3.6.4.3.2). Commands are not
-        // reported either: a report must not cause another one
+        // reported either: a dropped report must not cause another one
         let reports_drop = nwk_frame.nwk_header.frame_control.frame_type == NwkFrameType::Data
             && !nwk_frame.nwk_header.frame_control.multicast
             && !is_broadcast(destination)
@@ -1159,6 +1159,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Tell `source` that we could not relay its frame to `destination`, so it drops its
     /// route.
     fn report_route_failure(&self, source: Nwk, destination: Nwk, status_code: NwkNetworkStatus) {
+        // A malformed frame can name a broadcast address as its source
+        if is_broadcast(source) {
+            tracing::debug!("Not reporting a route failure to {source:?}, a broadcast address");
+            return;
+        }
+
         let destination_ieee = self.core().nib.address_map.eui64_for(source);
 
         // The originator may be several hops away with no route cached; allow this
