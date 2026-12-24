@@ -173,6 +173,14 @@ pub enum DeliveryError {
     GpdfWindowMissed,
 }
 
+impl DeliveryError {
+    /// Whether a failed transmit says that the link to the next hop is broken. A radio that
+    /// could not send, such as one whose connection was lost, says nothing about it.
+    const fn is_link_failure(&self) -> bool {
+        matches!(self, Self::NwkNoAck { .. } | Self::CcaFailure)
+    }
+}
+
 impl From<SendFailure> for DeliveryError {
     fn from(failure: SendFailure) -> Self {
         match failure {

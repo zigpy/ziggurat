@@ -157,7 +157,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     id,
                     result,
                     failed_hop: Some((next_hop, Some(failed))),
-                } => {
+                } if result.as_ref().is_err_and(DeliveryError::is_link_failure) => {
                     // Only a transmit report fails a unicast at its next hop, one at a time
                     assert!(failed_unicast.is_none());
                     failed_unicast = Some((failed, next_hop, id, result));
