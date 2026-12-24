@@ -1052,6 +1052,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     tracing::warn!("Dropping malformed transiting route record");
                     return;
                 }
+                // Spec 3.6.4.8.1: the route our end device child is told about is ours. The
+                // child cannot repair it, so we drop it here. Its next frame then
+                // discovers a new one
+                NwkCommand::NetworkStatus(NwkNetworkStatusCommand {
+                    status_code:
+                        NwkNetworkStatus::LegacyNoRouteAvailable
+                        | NwkNetworkStatus::LegacyLinkFailure
+                        | NwkNetworkStatus::LinkFailure,
+                    network_address,
+                }) => {
+                    let nib = &mut self.core().nib;
+                    if nib.neighbors.end_device_child_eui64(destination).is_some() {
+                        nib.routing.remove_route(*network_address);
+                    }
+                }
                 _ => {}
             }
         }
