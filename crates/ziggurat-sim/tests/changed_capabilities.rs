@@ -8,6 +8,10 @@ use ziggurat_driver::zigbee_stack::{
     ApsAck, NwkDeviceType, Persisted, RouteDirective, TxPriority, ZigbeeNotification,
 };
 use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk};
+use ziggurat_driver::ziggurat_zigbee::nwk::commands::{
+    NwkCommand, NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
+    NwkRejoinCapabilityInformationPowerSource, NwkRejoinRequestCommand,
+};
 use ziggurat_driver::ziggurat_zigbee::nwk::frame::{
     BROADCAST_RX_ON_WHEN_IDLE, Nsdu, NwkAuxHeader, NwkFrame, NwkFrameControl, NwkFrameType,
     NwkHeader, NwkPayload, NwkRouteDiscovery, NwkSecurityHeaderControlField,
@@ -33,6 +37,8 @@ const SEED: u64 = 1;
 const RSSI: f64 = -60.0;
 const COORDINATOR: Nwk = Nwk(0x0000);
 const DEVICE_NWK: Nwk = Nwk(0x6666);
+/// An address the device may move to
+const OTHER_NWK: Nwk = Nwk(0x5555);
 const DEVICE_EUI64: Eui64 = Eui64([0x5A, 0x16, 0, 0, 0, 0, 0xEE, 0xEE]);
 
 /// A node the coordinator reaches through the device
@@ -214,8 +220,7 @@ impl Device {
 
     /// Send a secured Device_annce with our own capability.
     async fn announce(&mut self, nwk: Nwk) {
-        let header = self.header(Ieee802154FrameType::Data, Ieee802154Address::Nwk(nwk));
-        let counter = self.counter;
+        let counter = self.counter + 1;
 
         // An APS broadcast to the ZDO endpoint: Device_annce
         let mut nsdu = vec![0x08, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, counter, counter];
@@ -225,26 +230,65 @@ impl Device {
         let router = self.device_type == NwkDeviceType::Router;
         nsdu.push(0x84 | (u8::from(self.rx_on) << 3) | (u8::from(router) << 1));
 
+        let payload = NwkPayload::Opaque(Nsdu::from_slice(&nsdu).unwrap());
+        self.send_secured(nwk, BROADCAST_RX_ON_WHEN_IDLE, payload)
+            .await;
+    }
+
+    /// Send a secured rejoin request with our own capability.
+    async fn rejoin(&mut self, nwk: Nwk) {
+        self.configure(nwk).await;
+
+        let request = NwkRejoinRequestCommand {
+            capability_information: NwkRejoinCapabilityInformation {
+                alternate_pan_coordinator: false,
+                device_type: match self.device_type {
+                    NwkDeviceType::EndDevice => NwkRejoinCapabilityInformationDeviceType::EndDevice,
+                    _ => NwkRejoinCapabilityInformationDeviceType::Router,
+                },
+                power_source: NwkRejoinCapabilityInformationPowerSource::MainsPowered,
+                receiver_on_when_idle: self.rx_on,
+                reserved1: Default::default(),
+                reserved2: Default::default(),
+                security_capability: false,
+                allocate_address: true,
+            },
+        };
+        let payload = NwkPayload::Command(NwkCommand::RejoinRequest(request));
+        self.send_secured(nwk, self.parent, payload).await;
+    }
+
+    /// Send a NWK frame secured with the network key to our parent.
+    async fn send_secured(&mut self, nwk: Nwk, destination: Nwk, payload: NwkPayload) {
+        let header = self.header(Ieee802154FrameType::Data, Ieee802154Address::Nwk(nwk));
+        let counter = self.counter;
+        let router = self.device_type == NwkDeviceType::Router;
+        let is_command = matches!(payload, NwkPayload::Command(_));
+
         let nwk_frame = NwkFrame {
             nwk_header: NwkHeader {
                 frame_control: NwkFrameControl {
-                    frame_type: NwkFrameType::Data,
+                    frame_type: if is_command {
+                        NwkFrameType::Command
+                    } else {
+                        NwkFrameType::Data
+                    },
                     protocol_version: 2,
                     discover_route: NwkRouteDiscovery::Suppress,
                     multicast: false,
                     security: true,
                     source_route: false,
                     destination: false,
-                    extended_source: false,
+                    extended_source: is_command,
                     end_device_initiator: !router,
                     reserved1: 0,
                 },
-                destination: BROADCAST_RX_ON_WHEN_IDLE,
+                destination,
                 source: nwk,
                 radius: 30,
                 sequence_number: counter,
                 destination_ieee: None,
-                source_ieee: None,
+                source_ieee: is_command.then_some(DEVICE_EUI64),
                 multicast_control: None,
                 source_route: None,
             },
@@ -259,7 +303,7 @@ impl Device {
                 extended_source: Some(DEVICE_EUI64),
                 key_sequence_number: 0,
             }),
-            payload: NwkPayload::Opaque(Nsdu::from_slice(&nsdu).unwrap()),
+            payload,
         };
 
         let frame = Ieee802154Frame::Data(Ieee802154DataFrame {
@@ -295,6 +339,23 @@ fn route_beyond(coordinator: &SimNode) -> Option<Nwk> {
     let stack = coordinator.stack();
     let core = stack.state.core.lock();
     core.nib.routing.next_hop(BEYOND_NWK)
+}
+
+fn address(coordinator: &SimNode) -> Nwk {
+    let stack = coordinator.stack();
+    let core = stack.state.core.lock();
+    core.nib
+        .neighbors
+        .entry(DEVICE_EUI64)
+        .unwrap()
+        .network_address
+}
+
+/// Remove the device's neighbor table entry, as when it leaves. Routes through it stay.
+fn forget_neighbor(coordinator: &SimNode) {
+    let stack = coordinator.stack();
+    let mut core = stack.state.core.lock();
+    core.nib.neighbors.remove(DEVICE_EUI64);
 }
 
 fn is_attaching(coordinator: &SimNode) -> bool {
@@ -473,6 +534,62 @@ fn test_router_known_as_sleepy_joins_again() {
         (NwkDeviceType::Router, false),
         (NwkDeviceType::Router, true),
     );
+}
+
+/// A secured rejoin updates the entry itself, before the Device_annce.
+fn rejoins_as_a_sleepy_end_device(nwk: Nwk, has_entry: bool) {
+    init_logging();
+
+    Sim::new(SEED).block_on(async {
+        let actual = (NwkDeviceType::EndDevice, false);
+        let (network, mut device) = setup((NwkDeviceType::Router, true), actual).await;
+        let coordinator = &network.nodes[0];
+        if !has_entry {
+            forget_neighbor(coordinator);
+        }
+        assert_eq!(route_beyond(coordinator), Some(DEVICE_NWK));
+
+        device.rejoin(nwk).await;
+        assert_eq!(joined(coordinator).await, actual);
+        assert_eq!(capabilities(coordinator, DEVICE_EUI64), actual);
+        assert_eq!(address(coordinator), nwk);
+        // An end device forwards nothing
+        assert_eq!(route_beyond(coordinator), None);
+    });
+}
+
+#[test]
+fn test_router_rejoins_as_a_sleepy_end_device() {
+    rejoins_as_a_sleepy_end_device(DEVICE_NWK, true);
+}
+
+#[test]
+fn test_router_rejoins_as_a_sleepy_end_device_at_another_address() {
+    rejoins_as_a_sleepy_end_device(OTHER_NWK, true);
+}
+
+#[test]
+fn test_router_without_an_entry_rejoins_as_a_sleepy_end_device() {
+    rejoins_as_a_sleepy_end_device(DEVICE_NWK, false);
+}
+
+#[test]
+fn test_router_without_an_entry_joins_as_a_sleepy_end_device() {
+    init_logging();
+
+    Sim::new(SEED).block_on(async {
+        let actual = (NwkDeviceType::EndDevice, false);
+        let (network, mut device) = setup((NwkDeviceType::Router, true), actual).await;
+        let coordinator = &network.nodes[0];
+        forget_neighbor(coordinator);
+        assert_eq!(route_beyond(coordinator), Some(DEVICE_NWK));
+
+        let nwk = device.associate().await.expect("the join is refused");
+        assert_eq!(nwk, DEVICE_NWK);
+        device.announce(nwk).await;
+        assert_eq!(joined(coordinator).await, actual);
+        assert_eq!(route_beyond(coordinator), None);
+    });
 }
 
 /// A router entry must not hold frames for a poll that never comes.

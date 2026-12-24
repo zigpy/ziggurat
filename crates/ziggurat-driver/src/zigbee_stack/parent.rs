@@ -24,8 +24,8 @@ use super::authorization::Authorization;
 use ziggurat_zigbee::nwk::unauthenticated_children::{AttachRefusal, AttachRequest, NeighborEntry};
 
 use super::{
-    Confirm, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy,
-    Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
+    Confirm, CoreGuard, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SendHandle, SendMode,
+    TxPolicy, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
 const fn child_device_type(capability: &NwkRejoinCapabilityInformation) -> NwkDeviceType {
@@ -125,17 +125,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // The frame also gives a router child its link. A device already in the
         // neighbor table keeps its entry.
         if let NeighborEntry::New(child) = attached.entry {
-            self.core().nib.neighbors.upsert_child(
-                child,
-                Some(lqi),
-                self.core_now(),
-                self.activity_params(),
-                authenticated,
-            );
+            self.store_attached_child(self.core(), child, lqi, authenticated);
         }
-
-        // A new child deadline may precede everything the maintenance task knows
-        self.maintenance_wake.notify_one();
 
         match self.authorization() {
             Authorization::Local => {
@@ -168,7 +159,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let rx_on_when_idle =
             device_type == NwkDeviceType::Router || annce.capability.receiver_on_when_idle;
 
-        let mut core = self.core();
+        let core = self.core();
         let Some(entry) = core.nib.neighbors.entry(eui64) else {
             return;
         };
@@ -196,6 +187,24 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     .unwrap_or_else(|| self.tunables.end_device_timeout_default().duration())
             }),
         };
+        self.store_attached_child(core, child, lqi, authenticated);
+    }
+
+    /// Store a child that authenticated. It may have been a neighbor with other
+    /// capabilities.
+    fn store_attached_child(
+        &self,
+        mut core: CoreGuard<'_>,
+        child: neighbors::ChildDescriptor,
+        lqi: u8,
+        authenticated: &Authenticated,
+    ) {
+        let (network_address, device_type) = (child.network_address, child.device_type);
+        let previous_address = core
+            .nib
+            .neighbors
+            .entry(child.eui64)
+            .map(|entry| entry.network_address);
         core.nib.neighbors.upsert_child(
             child,
             Some(lqi),
@@ -206,6 +215,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         // An end device forwards nothing
         if device_type == NwkDeviceType::EndDevice {
             core.nib.routing.invalidate_via(network_address);
+            // Another neighbor may have taken over its previous address
+            if let Some(previous) = previous_address
+                && !core.nib.neighbors.has_network_address(previous)
+            {
+                core.nib.routing.invalidate_via(previous);
+            }
         }
         drop(core);
 
@@ -425,22 +440,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let device_timeout = (device_type == NwkDeviceType::EndDevice)
                 .then(|| self.tunables.end_device_timeout_default().duration());
 
-            self.core().nib.neighbors.upsert_child(
-                neighbors::ChildDescriptor {
-                    eui64: source_ieee,
-                    network_address: assigned_nwk,
-                    device_type,
-                    rx_on_when_idle: capability.receiver_on_when_idle,
-                    device_timeout,
-                },
-                Some(lqi),
-                self.core_now(),
-                self.activity_params(),
-                authenticated,
-            );
-
-            // A new child deadline may precede everything the maintenance task knows
-            self.maintenance_wake.notify_one();
+            let child = neighbors::ChildDescriptor {
+                eui64: source_ieee,
+                network_address: assigned_nwk,
+                device_type,
+                rx_on_when_idle: capability.receiver_on_when_idle,
+                device_timeout,
+            };
+            self.store_attached_child(self.core(), child, lqi, authenticated);
             assigned_nwk
         } else {
             let request = AttachRequest {
