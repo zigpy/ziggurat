@@ -963,6 +963,85 @@ fn test_equal_cost_copy_keeps_the_route_back_to_the_originator() {
     assert_eq!(routing.next_hop(DEVICE), Some(NEIGHBOR));
 }
 
+/// A copy of route request `request_id` from `DEVICE`, relayed by `sender`.
+fn receive_request(routing: &mut Routing, request_id: RouteRequestId, sender: Nwk, path_cost: u8) {
+    let _ = routing.accept_route_request(
+        DEVICE,
+        request_id,
+        OTHER_DEVICE,
+        sender,
+        path_cost,
+        NwkRouteRequestManyToOne::NotManyToOne,
+        START,
+        ROUTE_DISCOVERY_TIME,
+        ACTIVITY,
+    );
+}
+
+// The next hop may have lost its path since the route was learned, and route through us
+// by now. Its old, lower cost must not outlive the originator's next request.
+#[test]
+fn test_new_route_request_replaces_a_cheaper_route() {
+    let mut routing = Routing::default();
+    receive_request(&mut routing, 1, NEIGHBOR, 2);
+    receive_request(&mut routing, 2, ROUTER, 3);
+    assert_eq!(routing.next_hop(DEVICE), Some(ROUTER));
+}
+
+#[test]
+fn test_costlier_copy_of_a_route_request_keeps_the_route() {
+    let mut routing = Routing::default();
+    receive_request(&mut routing, 1, NEIGHBOR, 2);
+    receive_request(&mut routing, 1, ROUTER, 3);
+    assert_eq!(routing.next_hop(DEVICE), Some(NEIGHBOR));
+
+    // The rule holds for each request: its cheapest copy decides
+    receive_request(&mut routing, 2, ROUTER, 5);
+    receive_request(&mut routing, 2, NEIGHBOR, 4);
+    receive_request(&mut routing, 2, ROUTER, 5);
+    assert_eq!(routing.next_hop(DEVICE), Some(NEIGHBOR));
+}
+
+// Requests from one originator can overlap: a relay still repeats the first one after the
+// second went out. The relay may route through us by then, so its late copy must not
+// bring the older route back.
+#[test]
+fn test_late_copy_of_an_older_route_request_keeps_the_newer_route() {
+    let mut routing = Routing::default();
+    receive_request(&mut routing, 1, NEIGHBOR, 2);
+    receive_request(&mut routing, 2, ROUTER, 3);
+    receive_request(&mut routing, 1, NEIGHBOR, 2);
+    assert_eq!(routing.next_hop(DEVICE), Some(ROUTER));
+
+    // Nor its first copy
+    receive_request(&mut routing, 4, ROUTER, 3);
+    receive_request(&mut routing, 3, NEIGHBOR, 2);
+    assert_eq!(routing.next_hop(DEVICE), Some(ROUTER));
+
+    // Nor once the newer route is lost: only a copy of the newer request repairs it
+    routing.invalidate_via(ROUTER);
+    receive_request(&mut routing, 3, NEIGHBOR, 2);
+    assert_eq!(routing.next_hop(DEVICE), None);
+    receive_request(&mut routing, 4, ROUTER, 3);
+    assert_eq!(routing.next_hop(DEVICE), Some(ROUTER));
+}
+
+#[test]
+fn test_reply_to_an_older_route_request_keeps_the_newer_route() {
+    let mut routing = Routing::default();
+    receive_request(&mut routing, 1, NEIGHBOR, 2);
+    routing.note_relayed_discovery(OTHER_DEVICE, START, ACTIVITY);
+    receive_request(&mut routing, 2, ROUTER, 3);
+
+    let outcome =
+        routing.accept_route_reply(OWN, DEVICE, 1, OTHER_DEVICE, ROUTER, 1, START, ACTIVITY);
+    assert!(matches!(
+        outcome.disposition,
+        RouteReplyDisposition::Relay { .. }
+    ));
+    assert_eq!(routing.next_hop(DEVICE), Some(ROUTER));
+}
+
 // A first copy that arrives with radius 1 is accepted but cannot be relayed. A later
 // copy at the same cost, with radius to spare, has to be relayed in its place, or the
 // request goes no further than this router.

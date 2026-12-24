@@ -68,7 +68,8 @@ pub struct TableEntry {
     pub next_hop_address: Nwk,
 
     /// The accumulated path cost of this route, used to apply the spec 3.6.4.5.3
-    /// suitability rule: an ACTIVE route is only replaced by a strictly cheaper one.
+    /// suitability rule: a costlier copy of the same route request does not replace an
+    /// ACTIVE route.
     /// `u8::MAX` means the cost is not yet known.
     pub path_cost: u8,
 
@@ -113,13 +114,20 @@ impl TableEntry {
 
     /// Update this entry to route through `next_hop` at advertised `cost`, honoring the
     /// spec 3.6.4.5.3 suitability rule: an ACTIVE entry is only replaced by a strictly
-    /// cheaper route, so a worse advertisement never clobbers a good route or forms a
-    /// loop.
+    /// cheaper route, so a worse copy of a route request never clobbers a good route or
+    /// forms a loop. Not for a new request, whose first copy replaces the route (see
+    /// `Routing::accept_route_request`).
     fn consider_route(&mut self, next_hop: Nwk, cost: u8) -> bool {
         if self.status == Status::Active && cost >= self.path_cost {
             return false;
         }
 
+        self.set_route(next_hop, cost)
+    }
+
+    /// Route through `next_hop` at `cost`, whatever the entry held. Returns whether the
+    /// next hop changed.
+    fn set_route(&mut self, next_hop: Nwk, cost: u8) -> bool {
         let previous_next_hop = (self.status == Status::Active).then_some(self.next_hop_address);
 
         self.status = Status::Active;
@@ -766,6 +774,17 @@ impl Routing {
         request_id
     }
 
+    /// Whether a request `originator` sent after `request_id` has reached us. Its path is
+    /// the current one, and late copies of `request_id` or replies to it must not undo it,
+    /// nor replace it once it is lost: the router they lead to may route through us by now.
+    fn is_superseded(&self, originator: Nwk, request_id: RouteRequestId) -> bool {
+        self.discovery_table.values().any(|entry| {
+            entry.source_address == originator
+                // Identifiers wrap
+                && matches!(entry.route_request_id.wrapping_sub(request_id), 1..=127)
+        })
+    }
+
     /// Deduplicate a received route request and track the best path back to its
     /// originator. Returns false for duplicates with a strictly worse forward cost
     /// (our own requests, seeded at cost 0, still never echo back); an equal-cost
@@ -790,7 +809,7 @@ impl Routing {
 
         self.expire_discoveries(now);
 
-        let fresh = match self.discovery_table.get_mut(&(originator, request_id)) {
+        let (first_copy, fresh) = match self.discovery_table.get_mut(&(originator, request_id)) {
             Some(discovery_entry) => {
                 if updated_path_cost > discovery_entry.forward_cost {
                     tracing::debug!("Ignoring route request with a worse cost");
@@ -810,7 +829,7 @@ impl Routing {
                     discovery_entry.handled = false;
                 }
 
-                !discovery_entry.handled
+                (false, !discovery_entry.handled)
             }
             None => {
                 self.discovery_table.insert(
@@ -826,17 +845,28 @@ impl Routing {
                         handled: false,
                     },
                 );
-                true
+                (true, true)
             }
         };
 
         // Spec 3.6.4.5.1.2: the route back to the originator runs through the device we
-        // accepted the request from, subject to the 3.6.4.5.3 suitability rule.
+        // accepted the request from. The first copy of a new request sets it, whatever the
+        // old route cost: that cost may no longer hold. If the old next hop has lost its
+        // own path since, and takes the one we relay, keeping the route would loop. So the
+        // 3.6.4.5.3 suitability rule only decides between copies of one request, though it
+        // is worded for all of them.
+        let superseded = self.is_superseded(originator, request_id);
         let originator_entry = self.route_table.entry(originator).or_insert_with(|| {
             TableEntry::new(originator, Status::Inactive, UNKNOWN_NEXT_HOP, activity)
         });
 
-        let route_changed = originator_entry.consider_route(sender, updated_path_cost);
+        let route_changed = if superseded {
+            false
+        } else if first_copy {
+            originator_entry.set_route(sender, updated_path_cost)
+        } else {
+            originator_entry.consider_route(sender, updated_path_cost)
+        };
 
         // Spec 3.6.4.5.1.2: a many-to-one request marks its originator as a
         // concentrator; spec 3.6.4.5.1.8: a later plain request never clears it
@@ -1001,18 +1031,20 @@ impl Routing {
 
         // Spec 3.6.4.5.2.1: relaying the reply also establishes the reverse route
         // toward the originator of the route request, subject to the 3.6.4.5.3
-        // suitability rule so a worse path never replaces a good ACTIVE route.
+        // suitability rule so a worse path never replaces a good ACTIVE route. Neither
+        // does the path of an older request.
+        let superseded = self.is_superseded(originator, request_id);
         let reverse_entry = self.route_table.entry(originator).or_insert_with(|| {
             TableEntry::new(originator, Status::Inactive, UNKNOWN_NEXT_HOP, activity)
         });
 
-        let update = reverse_entry
-            .consider_route(next_hop, forward_cost)
-            .then_some(RouteUpdate {
-                destination: originator,
-                next_hop,
-                path_cost: forward_cost,
-            });
+        let route_changed = !superseded && reverse_entry.consider_route(next_hop, forward_cost);
+
+        let update = route_changed.then_some(RouteUpdate {
+            destination: originator,
+            next_hop,
+            path_cost: forward_cost,
+        });
 
         RouteReplyOutcome {
             disposition: RouteReplyDisposition::Relay {
