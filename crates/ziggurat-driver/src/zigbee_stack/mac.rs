@@ -330,24 +330,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             Some(eui64) => eui64,
         };
 
-        // Validate the key sequence number and the relayer's frame counter, and
-        // fetch the decryption key
-        let key = self.core().nib.nwk_security.inbound_network_key(
-            src_eui64,
-            aux_header.key_sequence_number,
-            aux_header.frame_counter,
-        )?;
-
-        let (decrypted_nwk_frame, authenticated) = match nwk_frame.decrypt(&key) {
-            Ok(decrypted) => decrypted,
-            Err(err) => {
-                tracing::warn!("Ignoring frame from {src_eui64:?}: decryption failed: {err:?}");
-                return None;
-            }
-        };
-
-        tracing::trace!("Decrypted frame: {decrypted_nwk_frame:?}");
-
         // NWK frames are always relayed with 16-bit MAC addressing; anything else is
         // malformed and dropped rather than panicking on remote input
         let source_nwk = match data_frame.header.src_address {
@@ -360,6 +342,32 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 return None;
             }
         };
+
+        // Validate the key sequence number and the relayer's frame counter, and
+        // fetch the decryption key
+        let key = {
+            let core = self.core();
+            core.nib.nwk_security.inbound_network_key(
+                src_eui64,
+                aux_header.key_sequence_number,
+                aux_header.frame_counter,
+                core.nib.unauthenticated_children.is_joining(
+                    src_eui64,
+                    source_nwk,
+                    &core.nib.neighbors,
+                ),
+            )?
+        };
+
+        let (decrypted_nwk_frame, authenticated) = match nwk_frame.decrypt(&key) {
+            Ok(decrypted) => decrypted,
+            Err(err) => {
+                tracing::warn!("Ignoring frame from {src_eui64:?}: decryption failed: {err:?}");
+                return None;
+            }
+        };
+
+        tracing::trace!("Decrypted frame: {decrypted_nwk_frame:?}");
 
         // Off the network, only a rejoin response gets through: nothing is relayed,
         // answered or delivered

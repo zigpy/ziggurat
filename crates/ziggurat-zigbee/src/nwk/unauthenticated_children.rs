@@ -198,6 +198,15 @@ impl UnauthenticatedChildren {
         self.children.contains_key(&eui64)
     }
 
+    /// Whether a frame secured by `eui64` and sent from `source` would authenticate a
+    /// child that is joining us fresh, by association, rather than rejoining.
+    pub fn is_joining(&self, eui64: Eui64, source: Nwk, neighbors: &Neighbors) -> bool {
+        self.children
+            .get(&eui64)
+            .is_some_and(|child| child.status == ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin)
+            && self.address(eui64, neighbors) == Some(source)
+    }
+
     /// The address of a device attaching to us: the one we gave a new device, or its
     /// neighbor table entry's.
     pub fn address(&self, eui64: Eui64, neighbors: &Neighbors) -> Option<Nwk> {
@@ -389,6 +398,36 @@ mod tests {
             .unwrap();
         assert!(matches!(attached.entry, NeighborEntry::New(_)));
         assert!(!children.contains(Eui64([1; 8])));
+    }
+
+    #[test]
+    fn only_an_associating_child_is_joining_until_it_authenticates() {
+        let (mut children, neighbors) =
+            (UnauthenticatedChildren::default(), neighbors_with_child());
+        let tunables = Tunables::default();
+        let rejoin = ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin;
+        assert!(!children.is_joining(CHILD, CHILD_NWK, &neighbors));
+
+        for (status, joining) in [(UNSECURED_JOIN, true), (rejoin, false)] {
+            children
+                .attach(
+                    end_device(CHILD),
+                    status,
+                    &neighbors,
+                    NOW,
+                    &tunables,
+                    |_| unreachable!("a known device keeps its address"),
+                )
+                .unwrap();
+            assert_eq!(children.is_joining(CHILD, CHILD_NWK, &neighbors), joining);
+            // A frame from another address would not authenticate it
+            assert!(!children.is_joining(CHILD, Nwk(0x4321), &neighbors));
+
+            children
+                .authenticate(&Authenticated::new(CHILD), CHILD_NWK, &neighbors)
+                .unwrap();
+            assert!(!children.is_joining(CHILD, CHILD_NWK, &neighbors));
+        }
     }
 
     #[test]

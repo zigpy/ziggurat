@@ -221,11 +221,17 @@ impl NwkSecurity {
     /// security material, returning the key to decrypt it with. `None` rejects the
     /// frame: an unknown key sequence number, or a frame counter that rolled
     /// backward for the relaying device (replay protection, spec 4.3.1.2).
+    ///
+    /// `joining` is set for the first secured frame of a device that joins us fresh, by
+    /// association. A factory reset may have erased its counter (spec 4.3.4), so a lower
+    /// one is accepted, although spec 4.3.1.2 has no such exception. A spoofed
+    /// association while joins are permitted can then reopen replays of its old frames.
     pub fn inbound_network_key(
         &self,
         sender: Eui64,
         key_sequence_number: u8,
         frame_counter: u32,
+        joining: bool,
     ) -> Option<Key> {
         if key_sequence_number != self.active_key_seq_number {
             tracing::debug!("Ignoring frame, key sequence number is unknown");
@@ -240,6 +246,9 @@ impl NwkSecurity {
         }
 
         match self.primary.incoming_frame_counter_set.get(&sender) {
+            Some(_) if joining => {
+                tracing::debug!("Sender joins fresh, not validating frame counter");
+            }
             None => {
                 tracing::debug!("Unknown sender, not validating frame counter");
             }
@@ -330,6 +339,29 @@ mod tests {
         security.frame_counter_reservation_stored(reservation);
         assert_eq!(security.next_outgoing_frame_counter(), Ok(counter + 1));
         assert_eq!(security.request_frame_counter_reservation(), None);
+    }
+
+    #[test]
+    fn test_only_a_joining_device_may_restart_its_frame_counter() {
+        const DEVICE: Eui64 = Eui64([0xD1; 8]);
+
+        let mut security = NwkSecurity::new(Key([0; 16]), 0);
+        security.note_inbound_frame_counter(DEVICE, 100);
+
+        assert_eq!(security.inbound_network_key(DEVICE, 0, 1, false), None);
+        assert!(security.inbound_network_key(DEVICE, 0, 1, true).is_some());
+
+        // The other checks still apply
+        assert_eq!(security.inbound_network_key(DEVICE, 1, 1, true), None);
+        assert_eq!(
+            security.inbound_network_key(DEVICE, 0, u32::MAX, true),
+            None
+        );
+
+        // Its new count is checked from the first frame on
+        security.note_inbound_frame_counter(DEVICE, 1);
+        assert_eq!(security.inbound_network_key(DEVICE, 0, 1, false), None);
+        assert!(security.inbound_network_key(DEVICE, 0, 2, false).is_some());
     }
 
     #[test]
