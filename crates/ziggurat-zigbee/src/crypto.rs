@@ -1,10 +1,7 @@
 use aes::Aes128;
 use aes::cipher::array::Array;
-use aes::cipher::consts::{U1, U16};
-use aes::cipher::{
-    Block, BlockCipherEncBackend, BlockCipherEncClosure, BlockCipherEncrypt, BlockSizeUser, InOut,
-    KeyInit, KeySizeUser, ParBlocksSizeUser,
-};
+use aes::cipher::consts::U16;
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use alloc::boxed::Box;
 use ccm::Ccm;
 use ccm::aead::AeadInOut;
@@ -31,11 +28,6 @@ fn backend() -> &'static dyn CryptoBackend {
 
 /// A complete platform crypto backend. The host and tests use [`SoftwareBackend`]; MCU
 /// targets [`install`] one backed by their hardware.
-///
-/// Implementors must provide the AES-128 block primitive. CCM* defaults to a software
-/// implementation built on that block, so a backend whose accelerator offers only block
-/// modes (like the ESP32-C6, whose AES accelerator has no CCM mode) gets hardware-backed
-/// CCM* for free; an SoC with a dedicated CCM* engine overrides the two methods.
 pub trait CryptoBackend: Sync {
     /// AES-128 ECB, one block, encrypted in place.
     fn aes128_encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]);
@@ -48,9 +40,7 @@ pub trait CryptoBackend: Sync {
         nonce: &[u8; 13],
         auth_data: &[u8],
         payload: &mut [u8],
-    ) -> [u8; MIC_LENGTH] {
-        software_encrypt_ccm(key, nonce, auth_data, payload)
-    }
+    ) -> [u8; MIC_LENGTH];
 
     /// Reverse of [`encrypt_ccm`](CryptoBackend::encrypt_ccm): verify `mic` and decrypt
     /// `payload` in place.
@@ -61,9 +51,7 @@ pub trait CryptoBackend: Sync {
         auth_data: &[u8],
         payload: &mut [u8],
         mic: &[u8; MIC_LENGTH],
-    ) -> Result<(), DecryptionError> {
-        software_decrypt_ccm(key, nonce, auth_data, payload, mic)
-    }
+    ) -> Result<(), DecryptionError>;
 }
 
 /// Pure-software backend (RustCrypto `aes`/`ccm`), used until an MCU installs its own.
@@ -76,45 +64,31 @@ impl CryptoBackend for SoftwareBackend {
         cipher.encrypt_block(&mut buffer);
         *block = buffer.into();
     }
-}
 
-/// A RustCrypto block cipher that delegates each AES-128 block to the installed
-/// [`CryptoBackend`], so the software `ccm` implementation transparently uses hardware
-/// AES when a backend is installed.
-#[derive(Clone)]
-struct BackendAes {
-    key: [u8; 16],
-}
-
-impl KeySizeUser for BackendAes {
-    type KeySize = U16;
-}
-
-impl KeyInit for BackendAes {
-    fn new(key: &aes::cipher::Key<Self>) -> Self {
-        Self { key: (*key).into() }
+    fn encrypt_ccm(
+        &self,
+        key: &Key,
+        nonce: &[u8; 13],
+        auth_data: &[u8],
+        payload: &mut [u8],
+    ) -> [u8; MIC_LENGTH] {
+        ZigbeeCcm::new(&key.0.into())
+            .encrypt_inout_detached(&(*nonce).into(), auth_data, payload.into())
+            .expect("frames are far below the CCM length limits")
+            .into()
     }
-}
 
-impl BlockSizeUser for BackendAes {
-    type BlockSize = U16;
-}
-
-impl ParBlocksSizeUser for BackendAes {
-    type ParBlocksSize = U1;
-}
-
-impl BlockCipherEncBackend for BackendAes {
-    fn encrypt_block(&self, mut block: InOut<'_, '_, Block<Self>>) {
-        let mut buffer: [u8; 16] = (*block.get_in()).into();
-        backend().aes128_encrypt_block(&self.key, &mut buffer);
-        *block.get_out() = buffer.into();
-    }
-}
-
-impl BlockCipherEncrypt for BackendAes {
-    fn encrypt_with_backend(&self, f: impl BlockCipherEncClosure<BlockSize = Self::BlockSize>) {
-        f.call(self);
+    fn decrypt_ccm(
+        &self,
+        key: &Key,
+        nonce: &[u8; 13],
+        auth_data: &[u8],
+        payload: &mut [u8],
+        mic: &[u8; MIC_LENGTH],
+    ) -> Result<(), DecryptionError> {
+        ZigbeeCcm::new(&key.0.into())
+            .decrypt_inout_detached(&(*nonce).into(), auth_data, payload.into(), mic.into())
+            .map_err(|_| DecryptionError::InvalidMacTag)
     }
 }
 
@@ -217,9 +191,8 @@ pub fn ezsp_tclk(seed: &Key, eui64: Eui64) -> Key {
 
 /// Zigbee CCM* at security level 5 (spec annex A): AES-128 CCM with a 4-byte MIC and
 /// a 13-byte nonce. CCM* only differs from standard CCM at the unencrypted security
-/// levels, which are never used on the air. The underlying AES blocks route through the
-/// installed [`CryptoBackend`], so this picks up hardware AES automatically.
-type ZigbeeCcm = Ccm<BackendAes, U4, U13>;
+/// levels, which are never used on the air.
+type ZigbeeCcm = Ccm<Aes128, U4, U13>;
 
 pub const MIC_LENGTH: usize = 4;
 
@@ -240,18 +213,6 @@ pub fn encrypt_ccm(
     payload: &mut [u8],
 ) -> [u8; MIC_LENGTH] {
     backend().encrypt_ccm(key, nonce, auth_data, payload)
-}
-
-fn software_encrypt_ccm(
-    key: &Key,
-    nonce: &[u8; 13],
-    auth_data: &[u8],
-    payload: &mut [u8],
-) -> [u8; MIC_LENGTH] {
-    ZigbeeCcm::new(&key.0.into())
-        .encrypt_inout_detached(&(*nonce).into(), auth_data, payload.into())
-        .expect("frames are far below the CCM length limits")
-        .into()
 }
 
 /// Split a received ciphertext into the encrypted payload and the MIC that ends it.
@@ -277,18 +238,6 @@ pub fn decrypt_ccm(
     mic: &[u8; MIC_LENGTH],
 ) -> Result<(), DecryptionError> {
     backend().decrypt_ccm(key, nonce, auth_data, payload, mic)
-}
-
-fn software_decrypt_ccm(
-    key: &Key,
-    nonce: &[u8; 13],
-    auth_data: &[u8],
-    payload: &mut [u8],
-    mic: &[u8; MIC_LENGTH],
-) -> Result<(), DecryptionError> {
-    ZigbeeCcm::new(&key.0.into())
-        .decrypt_inout_detached(&(*nonce).into(), auth_data, payload.into(), mic.into())
-        .map_err(|_| DecryptionError::InvalidMacTag)
 }
 
 #[cfg(test)]
@@ -338,7 +287,7 @@ mod test {
         );
     }
 
-    /// CCM* round-trips through the backend-delegating block cipher and rejects tampering.
+    /// CCM* round-trips and rejects tampering.
     #[test]
     fn test_ccm_round_trip() {
         let key = Key::from_hex("0011223344556677889900aabbccddee");
