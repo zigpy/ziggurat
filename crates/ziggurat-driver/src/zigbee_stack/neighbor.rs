@@ -16,7 +16,7 @@ use super::authorization::Authorization;
 
 use super::{
     Broadcast, DeviceLeaveReason, EnqueueError, LeaveAnnouncementError, NwkSecurityMode,
-    SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
+    RejoinReason, SendHandle, TxPolicy, TxPriority, ZigbeeNotification, ZigbeeStack,
 };
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
@@ -484,7 +484,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             if rejoin {
                 tracing::info!("Asked to rejoin, keeping the network");
-                stack.start_rejoin(false);
+                stack.start_rejoin(RejoinReason::LeaveRequest);
             } else {
                 stack.leave_wake.notify_one();
             }

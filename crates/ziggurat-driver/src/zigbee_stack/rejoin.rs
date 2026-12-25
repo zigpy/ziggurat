@@ -59,13 +59,30 @@ pub struct ActiveRejoin {
     pub radio: Option<RadioSetup>,
 }
 
+/// Why we rejoin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejoinReason {
+    /// Contact with the trust center was lost (BDB 7.3). Having it again is enough.
+    TrustCenterLost,
+    /// We were asked to leave and rejoin.
+    LeaveRequest,
+}
+
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
-    /// Rejoin our network (BDB 10.1) until it works, unless a rejoin runs.
-    /// `trust_center_lost` says that contact with the trust center was lost (BDB 7.3).
-    pub fn start_rejoin(&self, trust_center_lost: bool) {
-        if self.rejoining.swap(true, AtomicOrdering::AcqRel) {
-            tracing::debug!("Not starting a rejoin: one runs");
-            return;
+    /// Rejoin our network (BDB 10.1) until it works, or for a lost trust center, until it
+    /// answers again. If a rejoin runs, a leave request makes it go on until it works.
+    pub fn start_rejoin(&self, reason: RejoinReason) {
+        {
+            let mut rejoining = self.rejoining.lock();
+            if rejoining.is_some() {
+                tracing::debug!("Not starting a rejoin: one runs");
+                // It must now go on until it works
+                if reason == RejoinReason::LeaveRequest {
+                    *rejoining = Some(reason);
+                }
+                return;
+            }
+            *rejoining = Some(reason);
         }
 
         let arc_self = self
@@ -74,19 +91,21 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .expect("Unable to upgrade self reference");
 
         self.push_tasklet(async move {
-            arc_self.rejoin_until_rejoined(trust_center_lost).await;
+            arc_self.rejoin_until_rejoined(reason).await;
         });
     }
 
-    /// Rejoin until a rejoin succeeds, waiting longer after each failure. We keep the
-    /// network throughout and never leave it on our own.
-    async fn rejoin_until_rejoined(&self, trust_center_lost: bool) {
+    /// Rejoin until a rejoin succeeds, waiting longer after each failure, or until a
+    /// lost trust center answers again. We keep the network throughout and never leave it
+    /// on our own.
+    async fn rejoin_until_rejoined(&self, reason: RejoinReason) {
+        let mut trust_center_lost = reason == RejoinReason::TrustCenterLost;
         let mut delay = self.tunables.rejoin_retry_initial_delay();
         loop {
             match self.run_rejoin(trust_center_lost).await {
                 Ok(Ok(())) => {
                     tracing::info!("Rejoined the network");
-                    self.rejoining.store(false, AtomicOrdering::Release);
+                    *self.rejoining.lock() = None;
                     return;
                 }
                 Ok(Err(error)) => tracing::warn!("Rejoin failed: {error:?}, retrying in {delay:?}"),
@@ -98,6 +117,22 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             R::sleep(delay).await;
             delay = (delay * 2).min(self.tunables.rejoin_retry_max_delay());
+
+            // The parents we try may reach the trust center only through us. A trust
+            // center rejoin through them never works, even once the trust center is back.
+            if trust_center_lost && self.trust_center_answers().await {
+                trust_center_lost = false;
+
+                // A leave request that came meanwhile still needs a rejoin
+                let stopped = self
+                    .rejoining
+                    .lock()
+                    .take_if(|reason| *reason == RejoinReason::TrustCenterLost);
+                if stopped.is_some() {
+                    tracing::info!("The trust center answers again, not rejoining");
+                    return;
+                }
+            }
         }
     }
 
@@ -185,12 +220,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             // A router still exchanging its link key cannot secure the request. A join
             // that completes its key exchange has just shown contact anyway.
             let checkable = has_verified_trust_center_key(&self.core());
-            if checkable
-                && !self.rejoining.load(AtomicOrdering::Acquire)
-                && !self.trust_center_answers().await
-            {
+            let rejoining = self.rejoining.lock().is_some();
+            if checkable && !rejoining && !self.trust_center_answers().await {
                 tracing::warn!("Lost contact with the trust center");
-                self.start_rejoin(true);
+                self.start_rejoin(RejoinReason::TrustCenterLost);
             }
 
             R::sleep(TRUST_CENTER_CONTACT_INTERVAL).await;

@@ -57,7 +57,7 @@ pub use key_exchange::KeyExchangeError;
 use nvram::Outbox;
 pub use nvram::{Nvram, PersistHandle, PersistedKey, ShutDown};
 pub use persist::Persisted;
-pub use rejoin::ActiveRejoin;
+pub use rejoin::{ActiveRejoin, RejoinReason};
 use send_handle::SendWatches;
 pub use send_handle::{SendHandle, SendProgress};
 
@@ -969,9 +969,9 @@ pub struct ZigbeeStack<P: RadioPhy, R: Runtime> {
     leave_wake: Notify,
     /// Wakes our rejoin when a rejoin response or the network key came
     rejoin_wake: Notify,
-    /// Set from the start of our rejoin until it succeeds, including the waits between
-    /// attempts
-    rejoining: AtomicBool,
+    /// Why we rejoin, from the start of our rejoin until it ends, including the waits
+    /// between attempts
+    rejoining: Mutex<Option<RejoinReason>>,
     /// Set during a trip of our rejoin, while the radio is set up for another channel
     /// or parent. We are not on our network meanwhile.
     away: AtomicBool,
@@ -1170,7 +1170,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             key_exchange_wake: Notify::new(),
             leave_wake: Notify::new(),
             rejoin_wake: Notify::new(),
-            rejoining: AtomicBool::new(false),
+            rejoining: Mutex::new(None),
             away: AtomicBool::new(false),
             transmit_gate: AsyncMutex::new(()),
             trust_center_contact_tsn: Mutex::new(None),
