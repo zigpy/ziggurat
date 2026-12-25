@@ -114,6 +114,8 @@ pub struct SimRadio {
     /// One transmit or energy scan at a time
     busy: AsyncMutex<()>,
     exclusive: AsyncMutex<()>,
+    /// What every transmit ends with while the radio cannot send
+    fault: Mutex<Option<Result<TxResult, RadioError>>>,
 }
 
 /// A transmit or energy scan under way, ended in the medium when dropped, cancelled or not.
@@ -146,6 +148,7 @@ impl SimRadio {
             resets: Subscribers::new(),
             busy: AsyncMutex::new(()),
             exclusive: AsyncMutex::new(()),
+            fault: Mutex::new(None),
         })
     }
 
@@ -157,6 +160,11 @@ impl SimRadio {
     pub fn power_off(&self) {
         self.medium
             .medium(|medium| medium.reset(executor::now(), self.id));
+    }
+
+    /// End every transmit with `fault` and put nothing on air, until it is set to `None`.
+    pub fn set_fault(&self, fault: Option<Result<TxResult, RadioError>>) {
+        *self.fault.lock() = fault;
     }
 
     fn start_operation(&self, channel: u8) -> Operation<'_> {
@@ -212,6 +220,11 @@ impl SimRadio {
 
     async fn transmit_inner(&self, frame: TxFrame) -> Result<TxResult, RadioError> {
         let _busy = self.busy.lock().await;
+
+        let fault = self.fault.lock().clone();
+        if let Some(fault) = fault {
+            return fault;
+        }
 
         // A timed frame is late, or starts so that its SFD ends at the set time
         if let Some(at) = frame.tx_at {
