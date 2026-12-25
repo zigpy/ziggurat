@@ -193,7 +193,6 @@ fn ack(sequence: u8, frame_pending: bool) -> Psdu {
             src_pan_id: None,
             src_address: None,
         },
-        fcs: 0,
     });
 
     frame.to_bytes_without_fcs()

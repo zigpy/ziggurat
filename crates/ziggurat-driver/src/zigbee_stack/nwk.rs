@@ -670,7 +670,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 src_address: Some(Ieee802154Address::Nwk(network_address)),
             },
             payload,
-            fcs: 0x0000, // It'll be replaced
         })
     }
 
@@ -970,7 +969,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 frame: nwk_frame,
                 key,
             },
-            fcs: 0x0000, // It'll be replaced
         });
 
         self.increment_tx_total();

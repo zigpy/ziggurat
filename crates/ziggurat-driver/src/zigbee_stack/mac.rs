@@ -111,7 +111,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .expect("a beacon payload is frame-bounded"),
             gts_specification: 0x00,
             pending_address_specification: 0x00,
-            fcs: 0x0000,
         });
 
         let policy = if permitting_joins {
@@ -187,7 +186,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             command_payload: ziggurat_ieee_802154::Ieee802154CommandPayload::BeaconRequest(
                 ziggurat_ieee_802154::commands::Ieee802154BeaconRequestCommand,
             ),
-            fcs: 0x0000,
         });
 
         frame.to_bytes_without_fcs()

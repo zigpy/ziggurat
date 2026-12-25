@@ -267,14 +267,12 @@ pub struct Ieee802154BeaconFrame {
     pub gts_specification: u8,
     pub pending_address_specification: u8,
     pub beacon_payload: Msdu,
-    pub fcs: u16,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Ieee802154DataFrame<P = Msdu> {
     pub header: Ieee802154FrameHeader,
     pub payload: P,
-    pub fcs: u16,
 }
 
 impl<P: FramePayload> core::fmt::Debug for Ieee802154DataFrame<P> {
@@ -282,7 +280,6 @@ impl<P: FramePayload> core::fmt::Debug for Ieee802154DataFrame<P> {
         f.debug_struct("Ieee802154DataFrame")
             .field("header", &self.header)
             .field("payload", &PayloadDebug(&self.payload))
-            .field("fcs", &self.fcs)
             .finish()
     }
 }
@@ -290,14 +287,12 @@ impl<P: FramePayload> core::fmt::Debug for Ieee802154DataFrame<P> {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Ieee802154AckFrame {
     pub header: Ieee802154FrameHeader,
-    pub fcs: u16,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Ieee802154CommandFrame {
     pub header: Ieee802154FrameHeader,
     pub command_payload: Ieee802154CommandPayload,
-    pub fcs: u16,
 }
 
 /// A payload carried inside an 802.15.4 data frame.
@@ -465,15 +460,15 @@ impl<'a> Ieee802154Frame<&'a [u8]> {
             return Err(ParseError::InvalidFcs);
         }
 
-        Self::parse(data, fcs)
+        Self::parse(data)
     }
 
     /// Parse a frame the radio has already checked, with its FCS removed.
     pub fn from_bytes_without_fcs(data: &'a [u8]) -> Result<Self, ParseError> {
-        Self::parse(data, Self::compute_fcs(data))
+        Self::parse(data)
     }
 
-    fn parse(data: &'a [u8], fcs: u16) -> Result<Self, ParseError> {
+    fn parse(data: &'a [u8]) -> Result<Self, ParseError> {
         if data.len() < 2 {
             return Err(ParseError::UnexpectedEnd {
                 ty: "Ieee802154Frame",
@@ -605,15 +600,13 @@ impl<'a> Ieee802154Frame<&'a [u8]> {
                     gts_specification,
                     pending_address_specification,
                     beacon_payload,
-                    fcs,
                 }))
             }
             Ieee802154FrameType::Data => Ok(Self::Data(Ieee802154DataFrame {
                 header,
                 payload: remaining,
-                fcs,
             })),
-            Ieee802154FrameType::Ack => Ok(Self::Ack(Ieee802154AckFrame { header, fcs })),
+            Ieee802154FrameType::Ack => Ok(Self::Ack(Ieee802154AckFrame { header })),
             Ieee802154FrameType::Command => {
                 if remaining.is_empty() {
                     return Err(ParseError::UnexpectedEnd {
@@ -624,7 +617,6 @@ impl<'a> Ieee802154Frame<&'a [u8]> {
                 Ok(Self::Command(Ieee802154CommandFrame {
                     header,
                     command_payload: Ieee802154CommandPayload::from_bytes(remaining),
-                    fcs,
                 }))
             }
         }
@@ -713,15 +705,6 @@ impl<P: FramePayload> Ieee802154Frame<P> {
             Self::Data(frame) => &mut frame.header,
             Self::Ack(frame) => &mut frame.header,
             Self::Command(frame) => &mut frame.header,
-        }
-    }
-
-    pub const fn fcs(&self) -> u16 {
-        match self {
-            Self::Beacon(frame) => frame.fcs,
-            Self::Data(frame) => frame.fcs,
-            Self::Ack(frame) => frame.fcs,
-            Self::Command(frame) => frame.fcs,
         }
     }
 
@@ -822,8 +805,6 @@ mod test {
             );
 
             assert_eq!(data_frame.payload, &bytes[9..bytes.len() - 2]);
-            assert_eq!(data_frame.fcs, 0xEAC5);
-
             let frame_again = Ieee802154Frame::Data(data_frame);
             assert_eq!(frame_again.to_bytes(), bytes);
         } else {
@@ -869,8 +850,6 @@ mod test {
             assert_eq!(ack_frame.header.src_pan_id, None);
             assert_eq!(ack_frame.header.src_address, None);
 
-            assert_eq!(ack_frame.fcs, 0x72BC);
-
             let frame_again: Ieee802154Frame = Ieee802154Frame::Ack(ack_frame);
             assert_eq!(frame_again.to_bytes(), bytes);
         } else {
@@ -909,7 +888,6 @@ mod test {
             payload: &hex!(
                 "48020000443e1eb4287cc54700e095dd0c018817000033a8fc4eb11941104ea261f13064f175f477d311e62736b708a6a390a4f8b120df6cd3ec5c24"
             )[..],
-            fcs: 0x8146,
         });
 
         assert_eq!(frame, expected_frame);
@@ -946,7 +924,6 @@ mod test {
             payload: &hex!(
                 "0802f42600001e03284975922d90db24feff6e02bc00e1ddd9ffbbc3dadee840b61bf2ef2b"
             )[..],
-            fcs: 0x2e1c,
         });
 
         assert_eq!(frame, expected_frame);
@@ -984,7 +961,6 @@ mod test {
             payload: &hex!(
                 "0802f42600001e03284975922d90db24feff6e02bc00e1ddd9ffbbc3dadee840b61bf2ef2b"
             )[..],
-            fcs: 0x4bdd,
         });
 
         assert_eq!(frame, expected_frame);
@@ -1020,7 +996,6 @@ mod test {
             command_payload: Ieee802154CommandPayload::BeaconRequest(
                 commands::Ieee802154BeaconRequestCommand {},
             ),
-            fcs: 0x9b56,
         });
 
         assert_eq!(frame, expected_frame);
@@ -1066,7 +1041,6 @@ mod test {
                     allocate_address: true,
                 },
             ),
-            fcs: 0x2832,
         });
 
         assert_eq!(frame, expected_frame);

@@ -231,7 +231,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     association_status,
                 },
             ),
-            fcs: 0x0000,
         })
     }
 

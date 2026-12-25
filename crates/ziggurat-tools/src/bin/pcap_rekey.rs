@@ -349,7 +349,6 @@ fn rekey_phy(
     let new_frame = Ieee802154Frame::Data(Ieee802154DataFrame {
         header: data_frame.header,
         payload: new_nwk_bytes,
-        fcs: 0,
     });
 
     Some(new_frame.to_bytes().to_vec())
@@ -504,7 +503,6 @@ fn transport_key_packet(
             src_address: Some(Ieee802154Address::Nwk(Nwk(0x0000))),
         },
         payload: nwk_frame.to_bytes(),
-        fcs: 0,
     });
 
     let phy = mac_frame.to_bytes();

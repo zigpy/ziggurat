@@ -386,7 +386,6 @@ mod tests {
                     association_status,
                 },
             ),
-            fcs: 0x0000,
         })
     }
 
@@ -476,7 +475,6 @@ mod tests {
                 src_address: Some(Ieee802154Address::Nwk(PARENT)),
             },
             payload,
-            fcs: 0x0000,
         })
     }
 

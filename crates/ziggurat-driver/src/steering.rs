@@ -184,7 +184,6 @@ const fn beacon_request(sequence_number: u8) -> Ieee802154Frame {
             src_address: None,
         },
         command_payload: Ieee802154CommandPayload::BeaconRequest(Ieee802154BeaconRequestCommand),
-        fcs: 0x0000,
     })
 }
 
@@ -228,7 +227,6 @@ const fn association_request(
                 allocate_address: true,
             },
         ),
-        fcs: 0x0000,
     })
 }
 
@@ -262,6 +260,5 @@ const fn data_request(
             src_address: Some(Ieee802154Address::Eui64(ieee_address)),
         },
         command_payload: Ieee802154CommandPayload::DataRequest(Ieee802154DataRequestCommand),
-        fcs: 0x0000,
     })
 }
