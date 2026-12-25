@@ -1877,6 +1877,7 @@ dependencies = [
  "ziggurat-driver",
  "ziggurat-ieee-802154",
  "ziggurat-phy",
+ "ziggurat-protocol",
  "ziggurat-runtime",
 ]
 

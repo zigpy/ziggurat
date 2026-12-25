@@ -45,3 +45,8 @@ opt-level = 3
 panic = "abort"
 strip = true
 # TODO, shared dependencies here
+
+# Every frame codec runs through its bit reader and writer. Unoptimized, they take most
+# of the time of the simulator tests
+[profile.dev.package.abstract-bits]
+opt-level = 2
