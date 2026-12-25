@@ -6,7 +6,7 @@ use std::time::Duration;
 use ziggurat_driver::zigbee_stack::{ApsAck, RouteDirective, TxPriority, ZigbeeNotification};
 use ziggurat_driver::ziggurat_ieee_802154::types::Nwk;
 use ziggurat_driver::ziggurat_zigbee::nwk::frame::BROADCAST_RX_ON_WHEN_IDLE;
-use ziggurat_phy::{RadioPhy, TxFrame};
+use ziggurat_phy::{RadioPhy, TxFrame, TxResult};
 use ziggurat_runtime::runtime::Runtime;
 use ziggurat_sim::network::CHANNEL;
 use ziggurat_sim::topology::Params;
@@ -16,6 +16,7 @@ const SEED: u64 = 1;
 const RSSI: f64 = -60.0;
 const NEAR: Nwk = Nwk(0x0001);
 const FAR: Nwk = Nwk(0x0002);
+const FARTHEST: Nwk = Nwk(0x0003);
 
 /// Time for link statuses and many-to-one routes to settle
 const WARMUP: Duration = Duration::from_secs(60);
@@ -24,17 +25,20 @@ const DELIVERY: Duration = Duration::from_secs(10);
 /// Longer than the APS duplicate rejection and the broadcast transaction table remember
 const FORGOTTEN: Duration = Duration::from_secs(60);
 
-/// The coordinator hears the near router only, and the near router the far one.
-async fn line() -> (Network, [NodeId; 3]) {
+/// The coordinator and three routers in a line, each hearing only the nodes next to it.
+async fn line() -> (Network, [NodeId; 4]) {
     let mut network = Network::new(Params::default());
     let nodes = [
         network.add_coordinator("coordinator"),
         network.add_router("near", NEAR),
         network.add_router("far", FAR),
+        network.add_router("farthest", FARTHEST),
     ];
     network.medium.change_topology(|topology| {
         topology.link_all(&nodes, RSSI);
         topology.cut(nodes[0], nodes[2]);
+        topology.cut(nodes[0], nodes[3]);
+        topology.cut(nodes[1], nodes[3]);
     });
     network.start().await;
     SimRuntime::sleep(WARMUP).await;
@@ -105,7 +109,7 @@ fn test_replayed_frame_is_dropped() {
         SimRuntime::sleep(FORGOTTEN).await;
 
         for frame in sent {
-            network[nodes[1]]
+            let result = network[nodes[1]]
                 .radio
                 .transmit(TxFrame {
                     psdu: frame.psdu.clone(),
@@ -116,8 +120,8 @@ fn test_replayed_frame_is_dropped() {
                     security_processed: true,
                     tx_at: None,
                 })
-                .await
-                .unwrap();
+                .await;
+            assert_eq!(result.unwrap(), TxResult::Acked);
         }
 
         assert_eq!(received(coordinator, 0xA1).await, 0);
@@ -148,7 +152,7 @@ fn test_relay_stops_a_frame_at_its_radius() {
 
     Sim::new(SEED).block_on(async {
         let (network, nodes) = line().await;
-        let (coordinator, near, far) = (&network[nodes[0]], &network[nodes[1]], &network[nodes[2]]);
+        let [coordinator, near, far, farthest] = nodes.map(|node| &network[node]);
         let broadcast = |payload, radius| {
             coordinator
                 .stack()
@@ -169,12 +173,19 @@ fn test_relay_stops_a_frame_at_its_radius() {
         assert_eq!(received(far, 0xC1).await, 0);
         unicast(coordinator, FAR, 0xC2, None, 2);
         assert_eq!(received(far, 0xC2).await, 1);
+        unicast(coordinator, FARTHEST, 0xC5, None, 2);
+        assert_eq!(received(farthest, 0xC5).await, 0);
+        unicast(coordinator, FARTHEST, 0xC6, None, 3);
+        assert_eq!(received(farthest, 0xC6).await, 1);
 
         broadcast(0xC3, 1);
         assert_eq!(received(far, 0xC3).await, 0);
         assert_eq!(received(near, 0xC3).await, 1);
         broadcast(0xC4, 2);
         assert_eq!(received(far, 0xC4).await, 1);
+        assert_eq!(received(farthest, 0xC4).await, 0);
+        broadcast(0xC7, 3);
+        assert_eq!(received(farthest, 0xC7).await, 1);
     });
 }
 

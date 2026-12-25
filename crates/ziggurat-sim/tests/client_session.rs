@@ -10,6 +10,7 @@ use ziggurat_driver::ziggurat_ieee_802154::types::Nwk;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
 use ziggurat_runtime::runtime::Runtime;
 use ziggurat_runtime::sync::{Mutex, Notify};
+use ziggurat_sim::network::CREDENTIALS;
 use ziggurat_sim::topology::Params;
 use ziggurat_sim::{Network, Sim, SimRuntime, executor, init_logging};
 
@@ -132,10 +133,9 @@ fn test_client_session() {
         assert_eq!(client.frame(HELLO, NOTIFICATION, 0).await, [2, 0]);
 
         let pan_id = [0x2B, 0x1A];
-        let extended_pan_id = [0xDD, 0x00, 0x00, 0x00, 0x12, 0x6E, 0x16, 0x5A];
+        let extended_pan_id = [0x5A, 0x16, 0x6E, 0x12, 0x00, 0x00, 0x00, 0xDD];
         let nwk_address = [0x00, 0x00];
-        let mut ieee_address = coordinator.eui64.0;
-        ieee_address.reverse();
+        let ieee_address = coordinator.eui64.0;
         let network_key = [1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 13];
         let tc_link_key = *b"ZigBeeAlliance09";
         let nwk_counter = [0x00, 0x10, 0x00, 0x00];
@@ -155,7 +155,7 @@ fn test_client_session() {
             (0x54, &ieee_address), // Trust center
             (0x35, &[15]),         // Channel
             (0x36, &[7]),          // Update ID
-            (0x3D, &[0]),          // Transmit power
+            (0x3D, &[3]),          // Transmit power
             (0x3C, &[1]),          // Concentrator
             (0x4E, &nwk_counter),
             (0x4F, &aps_counter),
@@ -167,6 +167,15 @@ fn test_client_session() {
         }
         assert_eq!(client.request(START_NETWORK, &[]).await.1, [0]);
         SimRuntime::sleep(WARMUP).await;
+
+        // The network info would return reversed addresses as they were sent, so check
+        // what the stack made of them
+        let stack = coordinator.stack();
+        assert_eq!(stack.state.ieee_address, coordinator.eui64);
+        assert_eq!(
+            stack.state.core.lock().nib.extended_pan_id,
+            CREDENTIALS.extended_pan_id
+        );
 
         let (_, info) = client.request(GET_NETWORK_INFO, &[]).await;
         let sent_counter = u32::from_le_bytes(info[40..44].try_into().unwrap());
@@ -182,7 +191,7 @@ fn test_client_session() {
             &info[40..44], // The NWK frame counter, checked above
             &tc_link_key,
             &[0; 18], // No TCLK seed
-            &[0],     // Transmit power
+            &[3],     // Transmit power
             &aps_counter,
             &[0, 0, 1, 0, 0], // No keys, started, coordinator at depth 0
             &ieee_address,
@@ -193,11 +202,11 @@ fn test_client_session() {
         .concat();
         assert_eq!(info, expected);
 
-        // From endpoint 2 to the router's endpoint 1 with an APS ack, any route
+        // From endpoint 2 to the router's endpoint 1 with an APS ack, radius 7, any route
         let unicast = [
             &[0x02, 0x01, 0x00][..],
             &[0; 8],
-            &[0x04, 0x01, 0x06, 0x00, 2, 1, 0, 0, 0, 0],
+            &[0x04, 0x01, 0x06, 0x00, 2, 1, 0, 7, 0, 0],
             &[3, 0, 0x01, 0x42, 0x02],
         ]
         .concat();
@@ -205,23 +214,35 @@ fn test_client_session() {
         assert_eq!((reply.len(), reply[0]), (2, 0));
         assert_eq!(client.frame(SEND_CONFIRM, NOTIFICATION, id).await, [0]);
         assert_eq!(client.frame(APS_ACK_CONFIRM, NOTIFICATION, id).await, [0]);
-        let arrived = router.notification(|notification| {
-            matches!(
-                notification,
-                ZigbeeNotification::ReceivedApsCommand {
-                    source: Nwk(0x0000),
-                    profile_id: 0x0104,
-                    cluster_id: 0x0006,
-                    src_ep: 2,
-                    dst_ep: 1,
-                    data,
-                    ..
-                } if *data == [0x01, 0x42, 0x02]
-            )
-        });
-        SimRuntime::timeout(REPLY_TIMEOUT, arrived)
+        let arrived = || {
+            let received = router.notification(|notification| {
+                matches!(
+                    notification,
+                    ZigbeeNotification::ReceivedApsCommand {
+                        source: Nwk(0x0000),
+                        profile_id: 0x0104,
+                        cluster_id: 0x0006,
+                        src_ep: 2,
+                        dst_ep: 1,
+                        data,
+                        ..
+                    } if *data == [0x01, 0x42, 0x02]
+                )
+            });
+            SimRuntime::timeout(REPLY_TIMEOUT, received)
+        };
+        arrived()
             .await
             .expect("the router did not receive the packet as sent");
+
+        // A retry with the APS counter from the reply is acked, but a duplicate
+        let mut retry = unicast;
+        retry[0] |= 0x10;
+        retry[17] = reply[1];
+        let (id, retry_reply) = client.request(SEND_UNICAST, &retry).await;
+        assert_eq!(retry_reply, reply);
+        assert_eq!(client.frame(APS_ACK_CONFIRM, NOTIFICATION, id).await, [0]);
+        assert!(arrived().await.is_err());
 
         router
             .stack()
@@ -248,14 +269,27 @@ fn test_client_session() {
                 break frame;
             }
         };
-        let rssi = received[14].cast_signed();
+        let reported = coordinator
+            .notification(|notification| {
+                matches!(
+                    notification,
+                    ZigbeeNotification::ReceivedApsCommand {
+                        cluster_id: 0x0402,
+                        ..
+                    }
+                )
+            })
+            .await;
+        let ZigbeeNotification::ReceivedApsCommand { lqi, rssi, .. } = reported else {
+            unreachable!();
+        };
         assert!((-65..=-55).contains(&rssi), "RSSI {rssi}");
         assert_eq!(
             received,
             [
                 &[0x01, 0x00, 0x00, 0x00, 0, 0, 0][..], // Router to us, no group
                 &[0x04, 0x01, 0x02, 0x04, 2, 1],
-                &received[13..15], // LQI and RSSI
+                &[lqi, rssi.cast_unsigned()],
                 &[2, 0, 0xAB, 0xCD],
             ]
             .concat()
