@@ -302,6 +302,7 @@ impl Routing {
         self.route_table.get(&destination).map(|entry| entry.status)
     }
 
+    /// The routing table, sorted by destination.
     pub fn entries(&self) -> impl Iterator<Item = &TableEntry> {
         self.route_table.values()
     }

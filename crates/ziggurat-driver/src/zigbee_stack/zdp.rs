@@ -6,6 +6,7 @@ use ziggurat_ieee_802154::{TooLong, energy_detect_value};
 use ziggurat_phy::RadioPhy;
 use ziggurat_zigbee::aps::asdu::AsduWriter;
 use ziggurat_zigbee::aps::frame::{ApsDataFrame, ApsDeliveryMode, Asdu, MAX_ASDU_SIZE};
+use ziggurat_zigbee::flat_map::sort_by_key;
 use ziggurat_zigbee::nwk::frame::{
     BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame, is_broadcast,
 };
@@ -461,7 +462,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             let core = self.core();
 
             let mut entries: Vec<&neighbors::TableEntry> = core.nib.neighbors.entries().collect();
-            entries.sort_by_key(|entry| entry.network_address.as_u16());
+            sort_by_key(&mut entries, |entry| entry.network_address);
 
             let (total, page) = mgmt_table_page(&entries, request.start_index);
 
@@ -544,8 +545,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         let (total, descriptors) = {
             let core = self.core();
 
-            let mut entries: Vec<&routing::TableEntry> = core.nib.routing.entries().collect();
-            entries.sort_by_key(|entry| entry.destination.as_u16());
+            let entries: Vec<&routing::TableEntry> = core.nib.routing.entries().collect();
 
             let (total, page) = mgmt_table_page(&entries, request.start_index);
 

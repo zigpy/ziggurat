@@ -316,6 +316,18 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
     }
 }
 
+/// A stable insertion sort. Each instantiation of the standard sorts costs 3 to 6 KB of
+/// code on the embedded build, and the stack sorts tens of entries.
+pub fn sort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+    for end in 1..items.len() {
+        let mut index = end;
+        while index > 0 && key(&items[index]) < key(&items[index - 1]) {
+            items.swap(index, index - 1);
+            index -= 1;
+        }
+    }
+}
+
 pub struct FlatSet<T> {
     values: Vec<T>,
 }
@@ -421,6 +433,15 @@ impl<T: Ord> Extend<T> for FlatSet<T> {
     }
 }
 
+impl<T> IntoIterator for FlatSet<T> {
+    type Item = T;
+    type IntoIter = alloc::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.into_iter()
+    }
+}
+
 impl<'a, T> IntoIterator for &'a FlatSet<T> {
     type Item = &'a T;
     type IntoIter = core::slice::Iter<'a, T>;
@@ -498,5 +519,24 @@ mod test {
         assert!(!set.remove(&3));
         assert_eq!(set.len(), 2);
         assert_eq!(set.as_slice(), [1, 2]);
+    }
+
+    #[test]
+    fn test_sort_by_key_matches_the_standard_stable_sort() {
+        // Few distinct keys, so many entries tie; the index shows their order
+        let mut state = 1u32;
+        for len in 0..40 {
+            let mut items: Vec<(u32, u32)> = (0..len)
+                .map(|index| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    ((state >> 16) % 8, index)
+                })
+                .collect();
+            let mut expected = items.clone();
+            expected.sort_by_key(|&(key, _)| key);
+
+            sort_by_key(&mut items, |&(key, _)| key);
+            assert_eq!(items, expected);
+        }
     }
 }
