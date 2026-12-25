@@ -124,6 +124,12 @@ impl Scan {
         None
     }
 
+    /// The beacon request was sent. 802.15.4 6.3.1.3 listens to the channel from then on,
+    /// so the time the radio took to change channel and send does not count.
+    pub fn handle_transmitted(&mut self, now: Instant) {
+        self.dwell_until = now + self.dwell;
+    }
+
     /// A received frame, with the channel and LQI it was received with.
     pub fn handle_frame(&mut self, frame: &Ieee802154Frame<&[u8]>, channel: u8, lqi: u8) {
         let Ieee802154Frame::Beacon(beacon) = frame else {

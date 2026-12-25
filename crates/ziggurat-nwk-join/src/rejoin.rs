@@ -231,6 +231,11 @@ impl Rejoin {
     }
 
     pub fn handle_transmitted(&mut self, now: Instant, acked: bool) {
+        if let Phase::Scanning(scan) = &mut self.phase {
+            scan.handle_transmitted(now);
+            return;
+        }
+
         let Phase::Requesting {
             awaiting: awaiting @ Awaiting::Ack { .. },
             ..
@@ -687,6 +692,26 @@ mod tests {
             drain(&mut rejoin),
             [scan_radio(20), Action::SendBeaconRequest]
         );
+    }
+
+    #[test]
+    fn channel_is_listened_to_from_the_beacon_request() {
+        let mut rejoin = Rejoin::new(config(true), Instant::from_micros(0));
+        assert_eq!(
+            drain(&mut rejoin),
+            [scan_radio(15), Action::SendBeaconRequest]
+        );
+
+        // The radio took longer to change channel and send than the scan duration
+        let sent = Instant::from_micros(200_000);
+        rejoin.handle_transmitted(sent, true);
+        rejoin.handle_timeout(sent);
+        assert_eq!(drain(&mut rejoin), []);
+
+        let dwell_end = sent + crate::BASE_SUPERFRAME_DURATION * 9;
+        assert_eq!(rejoin.next_timeout(), Some(dwell_end));
+        rejoin.handle_timeout(dwell_end);
+        assert_eq!(drain(&mut rejoin), [Action::ReturnToNetwork]);
     }
 
     #[test]

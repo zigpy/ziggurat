@@ -143,10 +143,14 @@ impl Steering {
     }
 
     pub fn handle_transmitted(&mut self, now: Instant, acked: bool) {
-        if let Phase::Joining { attach, .. } = &mut self.phase
-            && let Some(result) = attach.handle_transmitted(now, acked)
-        {
-            self.handle_attach_result(now, result);
+        match &mut self.phase {
+            Phase::Scanning(scan) => scan.handle_transmitted(now),
+            Phase::Joining { attach, .. } => {
+                if let Some(result) = attach.handle_transmitted(now, acked) {
+                    self.handle_attach_result(now, result);
+                }
+            }
+            Phase::AwaitingRetryWait | Phase::Waiting { .. } | Phase::Done => {}
         }
     }
 
@@ -280,5 +284,66 @@ impl Steering {
         self.actions.push_back(Action::WaitBeforeRetry {
             max_wait: self.retries.max_wait,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use ziggurat_ieee_802154::types::Nwk;
+
+    use super::*;
+
+    /// A beacon from router 0xABCD on PAN 0x1234, which permits joining.
+    const BEACON: [u8; 26] = [
+        0x00, 0x80, 0x01, 0x34, 0x12, 0xcd, 0xab, 0xff, 0x8f, 0x00, 0x00, 0x00, 0x22, 0x84, 0x93,
+        0xcb, 0x3c, 0x0b, 0x01, 0x44, 0x9f, 0x3a, 0xff, 0xff, 0xff, 0x00,
+    ];
+
+    #[test]
+    fn channel_is_listened_to_from_the_beacon_request() {
+        let mut steering = Steering::new(
+            SteeringConfig {
+                ieee_address: Eui64([0x11; 8]),
+                tc_link_key: Key([0x22; 16]),
+                extended_pan_id: None,
+                primary_channels: ChannelMask(1 << 15),
+                secondary_channels: ChannelMask(0),
+                scan_duration: 3,
+            },
+            SteeringRetries {
+                same_network_join_attempts: 1,
+                mac_response_wait_time: Duration::from_millis(500),
+                retries: 0,
+                max_wait: Duration::ZERO,
+            },
+            Instant::from_micros(0),
+        );
+        while steering.poll_action().is_some() {}
+
+        // The radio took longer to change channel and send than the scan duration
+        let sent = Instant::from_micros(200_000);
+        steering.handle_transmitted(sent, true);
+        steering.handle_timeout(sent);
+        assert_eq!(steering.poll_action(), None);
+
+        // The beacon that answers the request still counts
+        let beacon = Ieee802154Frame::from_bytes_without_fcs(&BEACON).unwrap();
+        let heard = sent + Duration::from_millis(20);
+        steering.handle_frame(heard, &beacon, 15, 200);
+        steering.handle_timeout(steering.next_timeout().unwrap());
+
+        let actions: Vec<Action> = core::iter::from_fn(|| steering.poll_action()).collect();
+        assert!(matches!(
+            actions[..],
+            [
+                Action::Radio(_),
+                Action::SendAssociationRequest {
+                    parent: Nwk(0xABCD),
+                    ..
+                }
+            ]
+        ));
     }
 }
