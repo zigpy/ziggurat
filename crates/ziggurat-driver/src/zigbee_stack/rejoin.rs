@@ -533,7 +533,6 @@ const fn rejoin_request_mac_frame<'a>(
             src_address: Some(Ieee802154Address::Nwk(network_address)),
         },
         payload,
-        fcs: 0x0000,
     })
 }
 

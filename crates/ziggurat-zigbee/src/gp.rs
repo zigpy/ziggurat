@@ -268,7 +268,6 @@ pub fn build_gpdf_to_gpd(
             src_address: None,
         },
         payload: mac_payload,
-        fcs: 0x0000,
     });
 
     // The payload fits in the MAC payload limit, but the MAC header may leave less room
