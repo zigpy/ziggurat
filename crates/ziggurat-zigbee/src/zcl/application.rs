@@ -16,6 +16,7 @@ use super::frame::{Direction, FrameType, ZclHeader};
 use crate::Instant;
 use crate::aps::asdu::AsduWriter;
 use crate::aps::frame::{ApsDataFrame, ApsDeliveryMode};
+use crate::flat_map::sort_by_key;
 use crate::zdp::SimpleDescriptor;
 
 /// ZCL 2.3.2.1: a frame to this endpoint reaches every endpoint with the cluster.
@@ -115,7 +116,7 @@ impl Application {
             );
         }
 
-        endpoints.sort_by_key(|endpoint| endpoint.endpoint);
+        sort_by_key(&mut endpoints, |endpoint| endpoint.endpoint);
 
         for pair in endpoints.windows(2) {
             assert!(

@@ -11,6 +11,7 @@ use ziggurat_ieee_802154::{Ieee802154Address, Ieee802154BeaconFrame, Ieee802154F
 use ziggurat_zigbee::Instant;
 use ziggurat_zigbee::beacon::ZigbeeBeacon;
 use ziggurat_zigbee::constants::{PROTOCOL_VERSION, STACK_PROFILE};
+use ziggurat_zigbee::flat_map::sort_by_key;
 
 use crate::{Action, BASE_SUPERFRAME_DURATION, NO_SHORT_ADDRESS, RadioSetup};
 
@@ -275,7 +276,7 @@ impl DiscoveryTable {
             }
         }
 
-        self.entries.sort_by_cached_key(|entry| {
+        sort_by_key(&mut self.entries, |entry| {
             let (_, reference) = references
                 .iter()
                 .find(|(id, _)| *id == entry.extended_pan_id)

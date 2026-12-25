@@ -4,6 +4,7 @@ use ziggurat_ieee_802154::types::{Eui64, Nwk};
 use ziggurat_phy::RadioPhy;
 
 use ziggurat_zigbee::aps::frame::ApsUpdateDeviceStatus;
+use ziggurat_zigbee::flat_map::sort_by_key;
 use ziggurat_zigbee::nwk::NwkDeviceType;
 use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand, NwkLinkStatusCommand};
 use ziggurat_zigbee::nwk::frame::{
@@ -225,7 +226,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         };
 
         // Link statuses are sorted in ascending order
-        link_statuses.sort_by_key(|a| a.address.as_u16());
+        sort_by_key(&mut link_statuses, |link_status| link_status.address);
 
         let total = link_statuses.len();
         let build_frame = |start: usize, end: usize| {

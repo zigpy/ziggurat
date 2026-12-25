@@ -1,4 +1,4 @@
-use crate::flat_map::{FlatMap, FlatSet};
+use crate::flat_map::{FlatMap, FlatSet, sort_by_key};
 use alloc::vec::Vec;
 use core::cmp;
 
@@ -235,7 +235,7 @@ pub struct Neighbors {
     activity_decayed_at: Instant,
     /// The children that joined, changed or left since [`Self::take_changed_children`]:
     /// their stored state is out of date.
-    changed_children: Vec<Eui64>,
+    changed_children: FlatSet<Eui64>,
 }
 
 impl Neighbors {
@@ -352,7 +352,7 @@ impl Neighbors {
             .filter(|entry| entry.is_child() && entry.device_type == NwkDeviceType::EndDevice)
             .map(|entry| entry.network_address)
             .collect();
-        addresses.sort_by_key(Nwk::as_u16);
+        sort_by_key(&mut addresses, |nwk| *nwk);
         addresses
     }
 
@@ -468,7 +468,7 @@ impl Neighbors {
         entry.end_device_configuration = configuration;
         entry.keepalive_received = true;
         let eui64 = entry.extended_address;
-        self.changed_children.push(eui64);
+        self.changed_children.insert(eui64);
 
         true
     }
@@ -485,7 +485,7 @@ impl Neighbors {
             );
             entry.network_address = nwk;
             if entry.is_child() {
-                self.changed_children.push(eui64);
+                self.changed_children.insert(eui64);
             }
         }
     }
@@ -497,16 +497,13 @@ impl Neighbors {
             return None;
         }
 
-        self.changed_children.push(eui64);
+        self.changed_children.insert(eui64);
         self.table.remove(&eui64).map(|entry| entry.network_address)
     }
 
-    /// The children that joined, changed or left since the last call, each once.
-    pub fn take_changed_children(&mut self) -> Vec<Eui64> {
-        let mut changed = core::mem::take(&mut self.changed_children);
-        changed.sort_unstable();
-        changed.dedup();
-        changed
+    /// The children that joined, changed or left since the last call.
+    pub fn take_changed_children(&mut self) -> FlatSet<Eui64> {
+        core::mem::take(&mut self.changed_children)
     }
 
     /// Every end device child, for the post-boot parent announcement
@@ -550,7 +547,7 @@ impl Neighbors {
 
             removed.push((eui64, entry.network_address));
             self.table.remove(&eui64);
-            self.changed_children.push(eui64);
+            self.changed_children.insert(eui64);
         }
 
         removed
@@ -579,7 +576,7 @@ impl Neighbors {
             } else {
                 removed.push((eui64, entry.network_address));
                 self.table.remove(&eui64);
-                self.changed_children.push(eui64);
+                self.changed_children.insert(eui64);
             }
         }
 
@@ -605,7 +602,7 @@ impl Neighbors {
 
         for (eui64, _) in &evicted {
             self.table.remove(eui64);
-            self.changed_children.push(*eui64);
+            self.changed_children.insert(*eui64);
         }
 
         evicted
@@ -627,7 +624,7 @@ impl Neighbors {
         _authenticated: &Authenticated,
     ) {
         let eui64 = child.eui64;
-        self.changed_children.push(eui64);
+        self.changed_children.insert(eui64);
         self.upsert(child, Relationship::Child, now, Some(now), activity);
 
         // The child authenticated with this frame, so it may give a link
@@ -737,7 +734,7 @@ impl Neighbors {
             .remove(&eui64)
             .is_some_and(|entry| entry.is_child());
         if was_child {
-            self.changed_children.push(eui64);
+            self.changed_children.insert(eui64);
         }
         was_child
     }
@@ -1014,7 +1011,7 @@ impl Neighbors {
             neighbor_entry.device_type = NwkDeviceType::Router;
             neighbor_entry.rx_on_when_idle = true;
             if neighbor_entry.is_child() {
-                self.changed_children.push(source_ieee);
+                self.changed_children.insert(source_ieee);
             }
         }
 
