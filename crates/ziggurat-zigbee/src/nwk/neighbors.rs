@@ -104,6 +104,10 @@ pub struct TableEntry {
     // Spec-expected field: `pub age: u8`, we instead keep track of a timestamp
     pub last_link_status_timestamp: Instant,
 
+    /// When we last received a secured NWK frame from the neighbor, or attached through
+    /// it. The LQI samples of a router are dropped once this is too long ago.
+    pub last_heard_at: Instant,
+
     pub incoming_beacon_timestamp: u32,
     pub beacon_transmission_time_offset: u32,
 
@@ -243,7 +247,7 @@ impl Neighbors {
     /// property of the radio link to the MAC transmitter; the frame's NWK originator
     /// may be several hops away. Returns whether a link status is due: ours lists the
     /// sender from now on and did not before.
-    pub fn record_lqa(&mut self, sender_nwk: Nwk, lqi: u8) -> bool {
+    pub fn record_lqa(&mut self, sender_nwk: Nwk, lqi: u8, now: Instant) -> bool {
         if let Some(entry) = self
             .table
             .values_mut()
@@ -251,6 +255,7 @@ impl Neighbors {
         {
             let was_in_link_status = entry.is_in_link_status();
             entry.lqas.push(lqi);
+            entry.last_heard_at = now;
 
             !was_in_link_status && entry.is_in_link_status()
         } else {
@@ -632,10 +637,12 @@ impl Neighbors {
 
         // The child authenticated with this frame, so it may give a link
         if let Some(lqi) = lqi {
-            self.table
+            let entry = self
+                .table
                 .get_mut(&eui64)
-                .expect("the child was just added")
-                .assume_symmetric_link(lqi, now);
+                .expect("the child was just added");
+            entry.assume_symmetric_link(lqi, now);
+            entry.last_heard_at = now;
         }
     }
 
@@ -666,11 +673,12 @@ impl Neighbors {
         self.upsert(parent, Relationship::Parent, now, Some(now), activity);
 
         // A link quality measured while joining, so our link status lists it at once
-        self.table
+        let entry = self
+            .table
             .get_mut(&eui64)
-            .expect("the parent was just added")
-            .lqas
-            .push(lqi);
+            .expect("the parent was just added");
+        entry.lqas.push(lqi);
+        entry.last_heard_at = now;
     }
 
     /// Seed a child entry restored by the client on startup. Unlike a device that
@@ -707,6 +715,7 @@ impl Neighbors {
             lqas: LqaSamples::default(),
             outgoing_cost: 0,
             last_link_status_timestamp: now,
+            last_heard_at: now,
             incoming_beacon_timestamp: 0,
             beacon_transmission_time_offset: 0,
             keepalive_received: false,
@@ -799,9 +808,10 @@ impl Neighbors {
             && (1..=max_link_cost).contains(&entry.incoming_link_cost())
     }
 
-    /// Reset link costs of neighbors that have been silent for `max_age` (stopped
-    /// sending link status frames), returning their addresses so routes through them
-    /// can be invalidated.
+    /// Reset the outgoing cost of neighbors that sent no link status for `max_age`,
+    /// returning their addresses so routes through them can be invalidated. Drop the LQI
+    /// samples of routers we heard nothing from for `max_age`, so our link status does
+    /// not list them any more. An end device may be silent for longer and is never listed.
     #[must_use = "routes through the returned aged-out neighbors must be invalidated; \
         dropping them leaves stale routes"]
     pub fn age(&mut self, now: Instant, max_age: Duration) -> Vec<Nwk> {
@@ -809,15 +819,18 @@ impl Neighbors {
 
         for neighbor in self.table.values_mut() {
             if neighbor.outgoing_cost > 0 && neighbor.last_link_status_timestamp + max_age <= now {
-                neighbor.lqas.clear();
                 neighbor.outgoing_cost = 0;
                 stale_neighbors.push(neighbor.network_address);
 
                 tracing::warn!(
-                    "Neighbor {:?} ({:?}) has ceased communicating, resetting link costs",
+                    "Neighbor {:?} ({:?}) has ceased sending link statuses, resetting its cost",
                     neighbor.network_address,
                     neighbor.extended_address
                 )
+            }
+
+            if neighbor.is_in_link_status() && neighbor.last_heard_at + max_age <= now {
+                neighbor.lqas.clear();
             }
         }
 
@@ -981,6 +994,7 @@ impl Neighbors {
                 lqas: LqaSamples::default(),
                 outgoing_cost: 0,
                 last_link_status_timestamp: now,
+                last_heard_at: now,
                 incoming_beacon_timestamp: 0,
                 beacon_transmission_time_offset: 0,
                 keepalive_received: true,
@@ -1021,6 +1035,7 @@ impl Neighbors {
         let previous_outgoing_cost = neighbor_entry.outgoing_cost;
 
         neighbor_entry.last_link_status_timestamp = now;
+        neighbor_entry.last_heard_at = now;
 
         if link_status_cmd.is_first_frame {
             neighbor_entry.router_connectivity = 0;
@@ -1172,15 +1187,15 @@ mod test {
         let mut neighbors = Neighbors::default();
 
         neighbors.on_link_status(own, router, old, 200, &link_status, now, ACTIVITY);
-        neighbors.record_lqa(old, 200);
-        neighbors.record_lqa(old, 200);
+        neighbors.record_lqa(old, 200, now);
+        neighbors.record_lqa(old, 200, now);
         assert_eq!(neighbors.link(old).unwrap().eui64, router);
 
         // The router moved to a new address and we missed its Device_annce: the
         // receive path buffers the LQI of its frames under the new address, then its
         // link status carries the new address with the router's EUI64
-        neighbors.record_lqa(new, 40);
-        neighbors.record_lqa(new, 40);
+        neighbors.record_lqa(new, 40, now);
+        neighbors.record_lqa(new, 40, now);
         let outcome = neighbors.on_link_status(own, router, new, 40, &link_status, now, ACTIVITY);
         assert_eq!(
             outcome,
@@ -1290,25 +1305,25 @@ mod test {
     fn test_first_frame_from_a_router_without_samples_makes_our_link_status_due() {
         let mut neighbors = neighbors_with(NwkDeviceType::Router);
 
-        assert!(neighbors.record_lqa(CHILD_NWK, 200));
-        assert!(!neighbors.record_lqa(CHILD_NWK, 200));
+        assert!(neighbors.record_lqa(CHILD_NWK, 200, Instant::from_micros(0)));
+        assert!(!neighbors.record_lqa(CHILD_NWK, 200, Instant::from_micros(0)));
     }
 
     #[test]
     fn test_frames_from_other_senders_do_not_make_our_link_status_due() {
         // An end device is never listed
         let mut neighbors = neighbors_with(NwkDeviceType::EndDevice);
-        assert!(!neighbors.record_lqa(CHILD_NWK, 200));
+        assert!(!neighbors.record_lqa(CHILD_NWK, 200, Instant::from_micros(0)));
 
         // Neither is a sender without a neighbor entry
-        assert!(!neighbors.record_lqa(Nwk(0x2222), 200));
+        assert!(!neighbors.record_lqa(Nwk(0x2222), 200, Instant::from_micros(0)));
     }
 
     #[test]
     fn test_link_status_from_a_heard_end_device_makes_ours_due() {
         // A child restored without its device type is loaded as an end device
         let mut neighbors = neighbors_with(NwkDeviceType::EndDevice);
-        neighbors.record_lqa(CHILD_NWK, 200);
+        neighbors.record_lqa(CHILD_NWK, 200, Instant::from_micros(0));
 
         let outcome = neighbors.on_link_status(
             Nwk(0x0000),
@@ -1436,11 +1451,11 @@ mod test {
         assert_eq!(neighbors.link_status_entries().len(), 1);
 
         // Two samples: their average
-        neighbors.record_lqa(router_nwk, 40);
+        neighbors.record_lqa(router_nwk, 40, now);
         assert_eq!(incoming_cost(&neighbors), lqi_to_link_cost(120));
 
         // Three samples: the median
-        neighbors.record_lqa(router_nwk, 40);
+        neighbors.record_lqa(router_nwk, 40, now);
         assert_eq!(incoming_cost(&neighbors), lqi_to_link_cost(40));
     }
 
@@ -1452,7 +1467,7 @@ mod test {
         let mut neighbors = Neighbors::default();
 
         // The receive path buffers the frame's LQI before the link status is digested
-        neighbors.record_lqa(router_nwk, 40);
+        neighbors.record_lqa(router_nwk, 40, now);
         neighbors.on_link_status(
             own,
             router,
@@ -1464,7 +1479,7 @@ mod test {
         );
 
         // The next frame makes two samples, whose average is the link quality
-        neighbors.record_lqa(router_nwk, 200);
+        neighbors.record_lqa(router_nwk, 200, now);
         assert_eq!(
             neighbors.link(router_nwk).unwrap().incoming_cost,
             lqi_to_link_cost(120)
@@ -1480,7 +1495,7 @@ mod test {
         let mut neighbors = Neighbors::default();
 
         // A sample buffered for the address before another device took it as our child
-        neighbors.record_lqa(contested, 40);
+        neighbors.record_lqa(contested, 40, now);
         neighbors.upsert_child(
             ChildDescriptor {
                 eui64: other,
@@ -1497,7 +1512,7 @@ mod test {
 
         // A new router's link status from that address: the receive path records the
         // frame's LQI on the neighbor holding the address, not in the buffer
-        neighbors.record_lqa(contested, 200);
+        neighbors.record_lqa(contested, 200, now);
         neighbors.on_link_status(
             own,
             router,
@@ -1512,6 +1527,135 @@ mod test {
             neighbors.table.get(&router).unwrap().incoming_link_cost(),
             lqi_to_link_cost(120)
         );
+    }
+
+    const MAX_AGE: Duration = Duration::from_secs(75);
+    const ALMOST_MAX_AGE: Duration = Duration::from_secs(74);
+
+    #[test]
+    fn test_silent_router_that_never_listed_us_leaves_our_link_status() {
+        let router = Eui64::from_hex("aa:bb:cc:dd:ee:ff:00:11");
+        let (own, router_nwk) = (Nwk(0x0000), Nwk(0x1111));
+        let start = Instant::from_micros(0);
+        let mut neighbors = Neighbors::default();
+
+        // We hear the router, but it does not list us: its outgoing cost is 0
+        let without_us = link_status_listing(Nwk(0x2222));
+        neighbors.on_link_status(own, router, router_nwk, 200, &without_us, start, ACTIVITY);
+        assert_eq!(neighbors.link(router_nwk).unwrap().outgoing_cost, 0);
+
+        assert!(neighbors.age(start + ALMOST_MAX_AGE, MAX_AGE).is_empty());
+        assert_eq!(neighbors.link_status_entries().len(), 1);
+
+        assert!(neighbors.age(start + MAX_AGE, MAX_AGE).is_empty());
+        assert!(neighbors.link_status_entries().is_empty());
+    }
+
+    #[test]
+    fn test_router_heard_in_other_frames_stays_in_our_link_status() {
+        let router = Eui64::from_hex("aa:bb:cc:dd:ee:ff:00:11");
+        let (own, router_nwk) = (Nwk(0x0000), Nwk(0x1111));
+        let mut time = Instant::from_micros(0);
+        let mut neighbors = Neighbors::default();
+
+        let listing = link_status_listing(own);
+        neighbors.on_link_status(own, router, router_nwk, 200, &listing, time, ACTIVITY);
+
+        // Its link statuses are lost, but not its other frames
+        let mut stale = Vec::new();
+        for _ in 0..10 {
+            time = time + ALMOST_MAX_AGE;
+            stale.extend(neighbors.age(time, MAX_AGE));
+            assert_eq!(neighbors.link_status_entries().len(), 1);
+            assert!(!neighbors.record_lqa(router_nwk, 200, time));
+        }
+
+        // Only the outgoing cost was reset, once
+        assert_eq!(stale, vec![router_nwk]);
+        assert_eq!(neighbors.link(router_nwk).unwrap().outgoing_cost, 0);
+
+        // Now it is silent
+        assert!(neighbors.age(time + MAX_AGE, MAX_AGE).is_empty());
+        assert!(neighbors.link_status_entries().is_empty());
+    }
+
+    #[test]
+    fn test_parent_with_an_old_entry_is_listed_at_once() {
+        let router = Eui64::from_hex("aa:bb:cc:dd:ee:ff:00:11");
+        let (own, router_nwk) = (Nwk(0x3333), Nwk(0x1111));
+        let start = Instant::from_micros(0);
+        let mut neighbors = Neighbors::default();
+
+        let listing = link_status_listing(own);
+        neighbors.on_link_status(own, router, router_nwk, 200, &listing, start, ACTIVITY);
+
+        let joined = start + 2 * MAX_AGE;
+        let device_type = NwkDeviceType::Router;
+        neighbors.add_parent(router, router_nwk, device_type, 200, joined, ACTIVITY);
+
+        // Its old outgoing cost is reset, the sample from joining is kept
+        assert_eq!(neighbors.age(joined, MAX_AGE), vec![router_nwk]);
+        assert_eq!(neighbors.link_status_entries().len(), 1);
+    }
+
+    #[test]
+    fn test_router_back_under_a_new_address_is_listed() {
+        let router = Eui64::from_hex("aa:bb:cc:dd:ee:ff:00:11");
+        let own = Nwk(0x0000);
+        let (old, new) = (Nwk(0x1111), Nwk(0x2222));
+        let start = Instant::from_micros(0);
+        let listing = link_status_listing(own);
+        let mut neighbors = Neighbors::default();
+
+        neighbors.on_link_status(own, router, old, 200, &listing, start, ACTIVITY);
+
+        // The sample is buffered until the link status tells whose address it is
+        let back = start + MAX_AGE;
+        neighbors.record_lqa(new, 200, back);
+        neighbors.on_link_status(own, router, new, 200, &listing, back, ACTIVITY);
+
+        assert!(neighbors.age(back, MAX_AGE).is_empty());
+        assert_eq!(neighbors.link_status_entries().len(), 1);
+    }
+
+    #[test]
+    fn test_router_child_rejoining_with_an_old_entry_stays_listed() {
+        let eui64 = Eui64::from_hex("00:11:22:33:44:55:66:77");
+        let start = Instant::from_micros(0);
+        let mut neighbors = neighbors_with(NwkDeviceType::Router);
+        neighbors.record_lqa(CHILD_NWK, 200, start);
+
+        // It rejoins from a new address, under which the sample of the request is buffered
+        let rejoined = start + MAX_AGE;
+        let new = Nwk(0x2222);
+        neighbors.record_lqa(new, 200, rejoined);
+        neighbors.upsert_child(
+            ChildDescriptor {
+                eui64,
+                network_address: new,
+                device_type: NwkDeviceType::Router,
+                rx_on_when_idle: true,
+                device_timeout: None,
+            },
+            Some(200),
+            rejoined,
+            ACTIVITY,
+            &Authenticated::new(eui64),
+        );
+
+        assert!(neighbors.age(rejoined, MAX_AGE).is_empty());
+        assert_eq!(neighbors.link_status_entries().len(), 1);
+    }
+
+    #[test]
+    fn test_aging_keeps_the_samples_of_end_device_children() {
+        let start = Instant::from_micros(0);
+        let mut neighbors = neighbors_with(NwkDeviceType::EndDevice);
+        neighbors.record_lqa(CHILD_NWK, 200, start);
+
+        assert!(neighbors.age(start + MAX_AGE, MAX_AGE).is_empty());
+        let entry = neighbors.entries().next().unwrap();
+        assert_eq!(entry.lqas.median(), Some(200));
     }
 
     #[test]
@@ -1567,13 +1711,13 @@ mod test {
 
         // More samples than the window buffered under the new address: the ring wraps
         for lqi in [10, 20, 200, 220] {
-            neighbors.record_lqa(new, lqi);
+            neighbors.record_lqa(new, lqi, now);
         }
         neighbors.on_link_status(own, router, new, 220, &link_status, now, ACTIVITY);
 
         // The window is [20, 200, 220] and its oldest (20) is replaced next, giving
         // [200, 220, 30]: a scrambled order would replace 220 and drop the median to 30
-        neighbors.record_lqa(new, 30);
+        neighbors.record_lqa(new, 30, now);
         assert_eq!(
             neighbors.link(new).unwrap().incoming_cost,
             lqi_to_link_cost(200)
