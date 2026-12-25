@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ziggurat_driver::zigbee_stack::{ApsAck, RouteDirective, TxPriority};
+use ziggurat_driver::zigbee_stack::{ApsAck, RouteDirective, TxPriority, ZigbeeNotification};
 use ziggurat_driver::ziggurat_ieee_802154::types::Nwk;
 use ziggurat_protocol::dispatch::{Closed, Frames, Requests, Server};
 use ziggurat_runtime::runtime::Runtime;
@@ -193,11 +193,11 @@ fn test_client_session() {
         .concat();
         assert_eq!(info, expected);
 
-        // To the router's endpoint 1 with an APS ack, any route
+        // From endpoint 2 to the router's endpoint 1 with an APS ack, any route
         let unicast = [
             &[0x02, 0x01, 0x00][..],
             &[0; 8],
-            &[0x04, 0x01, 0x06, 0x00, 1, 1, 0, 0, 0, 0],
+            &[0x04, 0x01, 0x06, 0x00, 2, 1, 0, 0, 0, 0],
             &[3, 0, 0x01, 0x42, 0x02],
         ]
         .concat();
@@ -205,6 +205,23 @@ fn test_client_session() {
         assert_eq!((reply.len(), reply[0]), (2, 0));
         assert_eq!(client.frame(SEND_CONFIRM, NOTIFICATION, id).await, [0]);
         assert_eq!(client.frame(APS_ACK_CONFIRM, NOTIFICATION, id).await, [0]);
+        let arrived = router.notification(|notification| {
+            matches!(
+                notification,
+                ZigbeeNotification::ReceivedApsCommand {
+                    source: Nwk(0x0000),
+                    profile_id: 0x0104,
+                    cluster_id: 0x0006,
+                    src_ep: 2,
+                    dst_ep: 1,
+                    data,
+                    ..
+                } if *data == [0x01, 0x42, 0x02]
+            )
+        });
+        SimRuntime::timeout(REPLY_TIMEOUT, arrived)
+            .await
+            .expect("the router did not receive the packet as sent");
 
         router
             .stack()
