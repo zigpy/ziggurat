@@ -1776,8 +1776,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 R::sleep(duration_per_channel).await;
             }
 
-            radio.set_promiscuous(false).await?;
+            // Return to the home channel even if promiscuous mode can't be turned off
+            let filter = radio.set_promiscuous(false).await;
             radio.set_channel(home_channel).await?;
+            filter?;
             sweep
         }
         .await;

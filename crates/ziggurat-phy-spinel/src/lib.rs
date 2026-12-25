@@ -334,6 +334,30 @@ impl<R: Runtime> ExclusiveRadio for SpinelExclusive<'_, R> {
             .map_err(map_err)?;
         Ok(map_status(status))
     }
+
+    async fn set_promiscuous(&self, promiscuous: bool) -> Result<(), RadioError> {
+        let mode = promiscuous_mode(promiscuous);
+        let (response, value) = set_spinel_prop(
+            &self.phy.client,
+            SpinelPropertyId::MacPromiscuousMode,
+            &[mode as u8],
+        )
+        .await?;
+        if response != SpinelPropertyId::MacPromiscuousMode {
+            return Err(RadioError::Rejected(format!(
+                "promiscuous mode {mode:?} rejected: {response:?}={value:02X?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+const fn promiscuous_mode(promiscuous: bool) -> SpinelMacPromiscuousMode {
+    if promiscuous {
+        SpinelMacPromiscuousMode::Full
+    } else {
+        SpinelMacPromiscuousMode::Off
+    }
 }
 
 fn map_err(err: SpinelError) -> RadioError {
@@ -397,15 +421,10 @@ async fn apply_config<R: Runtime>(
     set_spinel_prop(client, SpinelPropertyId::PhyEnabled, &[1]).await?;
     set_spinel_prop(client, SpinelPropertyId::PhyChan, &[config.channel]).await?;
 
-    let promiscuous = if config.promiscuous {
-        SpinelMacPromiscuousMode::Full
-    } else {
-        SpinelMacPromiscuousMode::Off
-    };
     set_spinel_prop(
         client,
         SpinelPropertyId::MacPromiscuousMode,
-        &[promiscuous as u8],
+        &[promiscuous_mode(config.promiscuous) as u8],
     )
     .await?;
 
@@ -606,6 +625,10 @@ impl<R: Runtime> RadioPhy for SpinelPhy<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use embedded_io_adapters::tokio_1::FromTokio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use ziggurat_runtime::runtime::TokioRuntime;
+    use ziggurat_spinel::{HdlcLiteFrame, SpinelCommandId, SpinelFrame, SpinelProtocol};
 
     #[test]
     fn test_full_queue_counts_what_it_drops() {
@@ -617,5 +640,58 @@ mod tests {
         let state = queue.state.lock();
         assert_eq!(state.items, [0, 1]);
         assert_eq!(state.dropped, 3);
+    }
+
+    /// Answer every property write like an RCP, with the value written. Keeps the
+    /// promiscuous modes it was given.
+    async fn run_rcp(mut link: DuplexStream, modes: &Mutex<Vec<u8>>) {
+        let mut protocol = SpinelProtocol::new();
+        let mut buffer = [0; 256];
+
+        loop {
+            let n = link.read(&mut buffer).await.unwrap();
+            for frame in protocol.parse_frames_from_bytes(&buffer[..n]) {
+                let write = SpinelFramePropValueIs::from_bytes(&frame.payload).unwrap();
+                if write.property_id == SpinelPropertyId::MacPromiscuousMode {
+                    modes.lock().extend(write.value);
+                }
+
+                let data = SpinelFrame {
+                    command_id: SpinelCommandId::PropValueIs,
+                    ..frame
+                }
+                .to_bytes();
+                link.write_all(&HdlcLiteFrame { data }.to_bytes_with_flags())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    // A network scan needs this: without it, a radio may drop the beacons of other PANs
+    #[tokio::test]
+    async fn test_exclusive_radio_sets_promiscuous_mode() {
+        let phy = SpinelPhy::<TokioRuntime>::new();
+        let modes = Mutex::new(Vec::new());
+        let (host, rcp) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(host);
+
+        tokio::select! {
+            error = phy.run(FromTokio::new(reader), FromTokio::new(writer)) => panic!("{error}"),
+            () = run_rcp(rcp, &modes) => {}
+            () = async {
+                let radio = phy.lock().await;
+                radio.set_promiscuous(true).await.unwrap();
+                radio.set_promiscuous(false).await.unwrap();
+            } => {}
+        }
+
+        assert_eq!(
+            *modes.lock(),
+            [
+                SpinelMacPromiscuousMode::Full as u8,
+                SpinelMacPromiscuousMode::Off as u8
+            ]
+        );
     }
 }
