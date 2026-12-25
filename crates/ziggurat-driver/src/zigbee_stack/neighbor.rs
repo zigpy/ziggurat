@@ -9,7 +9,7 @@ use ziggurat_zigbee::nwk::commands::{NwkCommand, NwkLeaveCommand, NwkLinkStatusC
 use ziggurat_zigbee::nwk::frame::{
     BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame, is_broadcast,
 };
-use ziggurat_zigbee::nwk::next_hop;
+use ziggurat_zigbee::nwk::{neighbors, next_hop};
 
 use super::TrafficClass;
 use super::authorization::Authorization;
@@ -23,11 +23,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Keep the router or coordinator we just joined through as our parent. We send to
     /// it directly until link statuses give us a link to it.
     pub fn add_parent(&self, eui64: Eui64, nwk: Nwk, lqi: u8) {
-        let device_type = if nwk == Nwk(0x0000) {
-            NwkDeviceType::Coordinator
-        } else {
-            NwkDeviceType::Router
-        };
+        let device_type = neighbors::router_device_type(nwk);
         let now = self.core_now();
         let activity = self.activity_params();
 

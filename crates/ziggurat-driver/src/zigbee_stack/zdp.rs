@@ -494,11 +494,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     // Spec Table 2-102: the neighbor's tree depth. We know only the
                     // coordinator's, the root's, our parent's, one above ours, and our
                     // children's, one below ours. Other neighbors are reported as if
-                    // they were our children. A coordinator first heard in a link status
-                    // is stored as a router, but its address is always 0x0000
-                    depth: if entry.device_type == NwkDeviceType::Coordinator
-                        || entry.network_address == Nwk(0x0000)
-                    {
+                    // they were our children
+                    depth: if entry.device_type == NwkDeviceType::Coordinator {
                         0
                     } else if entry.relationship == neighbors::Relationship::Parent {
                         core.nib.depth - 1

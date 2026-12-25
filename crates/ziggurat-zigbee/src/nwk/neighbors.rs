@@ -68,6 +68,16 @@ const fn lqi_to_link_cost(lqi: u8) -> u8 {
     }
 }
 
+/// The type of the router or coordinator at `address`: only the coordinator has the
+/// address 0x0000 (spec 3.6.1.8).
+pub fn router_device_type(address: Nwk) -> NwkDeviceType {
+    if address == Nwk(0x0000) {
+        NwkDeviceType::Coordinator
+    } else {
+        NwkDeviceType::Router
+    }
+}
+
 #[derive(Debug)]
 pub struct TableEntry {
     pub extended_address: Eui64,
@@ -484,6 +494,9 @@ impl Neighbors {
                 entry.network_address
             );
             entry.network_address = nwk;
+            if entry.device_type != NwkDeviceType::EndDevice {
+                entry.device_type = router_device_type(nwk);
+            }
             if entry.is_child() {
                 self.changed_children.push(eui64);
             }
@@ -971,7 +984,7 @@ impl Neighbors {
             let mut entry = TableEntry {
                 extended_address: source_ieee,
                 network_address: source_nwk,
-                device_type: NwkDeviceType::Router,
+                device_type: router_device_type(source_nwk),
                 rx_on_when_idle: true,
                 end_device_configuration: 0x0000,
                 timeout_at: None,
@@ -1008,10 +1021,12 @@ impl Neighbors {
         });
 
         // End devices do not send link status (spec 3.6.4.4). An entry restored without
-        // its device type is loaded as an end device, so correct it here.
-        if neighbor_entry.device_type == NwkDeviceType::EndDevice {
-            tracing::info!("Neighbor {source_ieee:?} sent a link status, marking it as a router");
-            neighbor_entry.device_type = NwkDeviceType::Router;
+        // its device type is loaded as an end device, so correct it here. A child that
+        // attached or was restored at 0x0000 may be stored as a router.
+        let device_type = router_device_type(neighbor_entry.network_address);
+        if neighbor_entry.device_type != device_type {
+            tracing::info!("Neighbor {source_ieee:?} sent a link status, it is a {device_type:?}");
+            neighbor_entry.device_type = device_type;
             neighbor_entry.rx_on_when_idle = true;
             if neighbor_entry.is_child() {
                 self.changed_children.push(source_ieee);
@@ -1284,6 +1299,105 @@ mod test {
             neighbors.on_link_status(own, other, Nwk(0x2222), 200, &listing, now, ACTIVITY);
         assert!(outcome.link_status_due);
         assert!(!outcome.link_status_answer_due);
+    }
+
+    #[test]
+    fn test_link_status_from_the_coordinator_creates_a_coordinator_entry() {
+        let own = Nwk(0x3333);
+        let now = Instant::from_micros(0);
+        let listing = link_status_listing(own);
+
+        for (address, device_type) in [
+            (Nwk(0x0000), NwkDeviceType::Coordinator),
+            (Nwk(0x1111), NwkDeviceType::Router),
+        ] {
+            let sender = Eui64::from_hex("aa:bb:cc:dd:ee:ff:00:11");
+            let mut neighbors = Neighbors::default();
+
+            neighbors.on_link_status(own, sender, address, 200, &listing, now, ACTIVITY);
+            assert_eq!(
+                neighbors.device_capability(sender),
+                Some((device_type, true))
+            );
+            assert_eq!(neighbors.link_status_entries().len(), 1);
+            assert_eq!(neighbors.live_router_links(), vec![address]);
+        }
+    }
+
+    #[test]
+    fn test_device_type_follows_the_address_of_a_router() {
+        let own = Nwk(0x3333);
+        let now = Instant::from_micros(0);
+        let listing = link_status_listing(own);
+        let sender = Eui64::from_hex("aa:bb:cc:dd:ee:ff:00:11");
+        let coordinator = (Nwk(0x0000), NwkDeviceType::Coordinator);
+        let router = (Nwk(0x1111), NwkDeviceType::Router);
+
+        for ((old, _), (new, device_type)) in [(router, coordinator), (coordinator, router)] {
+            // It announced its new address
+            let mut neighbors = Neighbors::default();
+            neighbors.on_link_status(own, sender, old, 200, &listing, now, ACTIVITY);
+            neighbors.update_network_address(sender, new);
+            assert_eq!(
+                neighbors.device_capability(sender),
+                Some((device_type, true))
+            );
+
+            // We missed the announcement and see the new address in its link status
+            let mut neighbors = Neighbors::default();
+            neighbors.on_link_status(own, sender, old, 200, &listing, now, ACTIVITY);
+            neighbors.on_link_status(own, sender, new, 200, &listing, now, ACTIVITY);
+            assert_eq!(
+                neighbors.device_capability(sender),
+                Some((device_type, true))
+            );
+        }
+    }
+
+    #[test]
+    fn test_link_status_corrects_the_type_of_a_child() {
+        let own = Nwk(0x3333);
+        let now = Instant::from_micros(0);
+        let listing = link_status_listing(own);
+        let child = Eui64::from_hex("00:11:22:33:44:55:66:77");
+
+        for stored in [NwkDeviceType::EndDevice, NwkDeviceType::Router] {
+            for (address, device_type) in [
+                (Nwk(0x0000), NwkDeviceType::Coordinator),
+                (Nwk(0x1111), NwkDeviceType::Router),
+            ] {
+                let mut neighbors = Neighbors::default();
+                neighbors.restore_child(
+                    ChildDescriptor {
+                        eui64: child,
+                        network_address: address,
+                        device_type: stored,
+                        rx_on_when_idle: true,
+                        device_timeout: None,
+                    },
+                    now,
+                    ACTIVITY,
+                );
+
+                neighbors.on_link_status(own, child, address, 200, &listing, now, ACTIVITY);
+                assert_eq!(
+                    neighbors.device_capability(child),
+                    Some((device_type, true))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_end_device_stays_an_end_device_when_its_address_changes() {
+        let mut neighbors = neighbors_with(NwkDeviceType::EndDevice);
+        let child = Eui64::from_hex("00:11:22:33:44:55:66:77");
+
+        neighbors.update_network_address(child, Nwk(0x2222));
+        assert_eq!(
+            neighbors.device_capability(child),
+            Some((NwkDeviceType::EndDevice, false))
+        );
     }
 
     #[test]
