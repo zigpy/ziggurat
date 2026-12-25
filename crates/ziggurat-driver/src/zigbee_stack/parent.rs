@@ -235,9 +235,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         })
     }
 
-    /// Zigbee spec 3.6.1.4.2: a previously joined device re-attaches to us, either
-    /// securely (it still has the network key) or via an unsecured trust center rejoin.
-    #[allow(clippy::significant_drop_tightening)]
     /// Spec 4.7.3.6: an unsecured / trust center rejoin re-delivers the network key. It
     /// is only safe for a device that already holds a unique link key (so the key is not
     /// exposed under the well-known key); the `allow_unsecured_rejoins` policy overrides
@@ -246,6 +243,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.tunables.allow_unsecured_rejoins() || self.core().has_unique_link_key(eui64)
     }
 
+    /// Zigbee spec 3.6.1.4.2: a previously joined device re-attaches to us, either
+    /// securely (it still has the network key) or via an unsecured trust center rejoin.
+    #[allow(clippy::significant_drop_tightening)]
     pub(super) fn handle_rejoin_request(
         &self,
         nwk_frame: &NwkFrame,

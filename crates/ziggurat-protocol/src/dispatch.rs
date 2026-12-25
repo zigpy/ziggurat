@@ -409,7 +409,6 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
             Request::StartNetwork => self.handle_start_network().await,
             Request::GetNetworkInfo => Ok(Response::NetworkInfo(bridge::network_info_payload(
                 &*self.running()?,
-                true,
             ))),
             Request::ScanKeyTable => {
                 self.scan_table(request_id, |stack| {
@@ -664,9 +663,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         };
 
         match self.ziggurat().steer(config).await {
-            Ok(stack) => Ok(Response::NetworkInfo(bridge::network_info_payload(
-                &stack, true,
-            ))),
+            Ok(stack) => Ok(Response::NetworkInfo(bridge::network_info_payload(&stack))),
             Err(SteerError::Busy(Busy)) => Err(Status::AlreadyStarted.into()),
             Err(SteerError::Radio(e)) => {
                 tracing::warn!("Steering failed: {e}");
