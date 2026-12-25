@@ -1750,9 +1750,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let result: Result<(), RadioError> = async {
             let radio = self.radio.lock().await;
-            radio.set_promiscuous(true).await?;
+            let mut sweep = radio.set_promiscuous(true).await;
+            let channels = if sweep.is_ok() { channels } else { &[] };
 
-            let mut sweep: Result<(), RadioError> = Ok(());
             for &channel in channels {
                 if let Err(e) = radio.set_channel(channel).await {
                     sweep = Err(e);
@@ -1776,11 +1776,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 R::sleep(duration_per_channel).await;
             }
 
-            // Return to the home channel even if promiscuous mode can't be turned off
+            // Undo both whatever failed: the radio may have taken a setting whose response got
+            // lost. In promiscuous mode, an EFR32 doesn't announce pending frames in its ACKs.
             let filter = radio.set_promiscuous(false).await;
-            radio.set_channel(home_channel).await?;
-            filter?;
-            sweep
+            let home = radio.set_channel(home_channel).await;
+            sweep.and(filter).and(home)
         }
         .await;
 
