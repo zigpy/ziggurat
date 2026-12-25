@@ -225,7 +225,7 @@ fn relay(
     // Spec 3.6.4.5.1: a relay discovers a route only for a frame from its own end device
     // child that allows discovery. End devices do not discover routes themselves, so
     // their parent does it for them. A relay never discovers on behalf of a router,
-    // which recovers through its own discovery or APS retries
+    // which discovers a route itself once the dropped frame is reported to it
     if frame.nwk_header.frame_control.discover_route == NwkRouteDiscovery::Enable
         && neighbors.end_device_child_eui64(source).is_some()
     {

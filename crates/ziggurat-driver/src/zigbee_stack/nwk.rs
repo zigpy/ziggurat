@@ -18,7 +18,7 @@ use ziggurat_zigbee::nwk::frame::{
     BROADCAST_ALL_DEVICES, BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_LOW_POWER_ROUTERS,
     Nsdu, NwkAuxHeader, NwkFrame, NwkFrameControl, NwkFrameType, NwkHeader, NwkPayload,
     NwkRouteDiscovery, NwkSecurityHeaderControlField, NwkSecurityHeaderKeyId, NwkSecurityLevel,
-    OutgoingNwkFrame,
+    OutgoingNwkFrame, is_broadcast,
 };
 use ziggurat_zigbee::nwk::next_hop::{self, NextHop};
 use ziggurat_zigbee::nwk::security::Authenticated;
@@ -1056,6 +1056,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
         }
 
+        let source = nwk_frame.nwk_header.source;
+        // A frame for a group or a broadcast address has no route to report. A source route
+        // that does not name us is not ours to report (spec 3.6.4.3.2). Commands are not
+        // reported either: a dropped report must not cause another one
+        let reports_drop = nwk_frame.nwk_header.frame_control.frame_type == NwkFrameType::Data
+            && !nwk_frame.nwk_header.frame_control.multicast
+            && !is_broadcast(destination)
+            && nwk_frame.nwk_header.source_route.is_none();
+
         let now = self.core_now();
         let mut core = self.core();
         let nib = &mut core.nib;
@@ -1101,6 +1110,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             }
             NextHop::Discard => {
                 tracing::debug!("Not relaying frame to {destination:?}, no route");
+                let network_address = core.nib.network_address;
+                drop(core);
+
+                // The sender's route goes through us, and we acked the frame. Without a
+                // report, the route would stay in use
+                if reports_drop && source != network_address {
+                    self.report_route_failure(source, destination, NwkNetworkStatus::LinkFailure);
+                }
                 return;
             }
         }
@@ -1128,10 +1145,6 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             return;
         }
 
-        let source = failed.source;
-
-        let destination_ieee = self.core().nib.address_map.eui64_for(source);
-
         // Spec 3.6.4.8.1: failures while relaying along a source route are reported
         // as such, so the concentrator can drop the stored route
         let status_code = if failed.source_routed {
@@ -1139,6 +1152,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         } else {
             NwkNetworkStatus::LinkFailure
         };
+
+        self.report_route_failure(failed.source, failed.destination, status_code);
+    }
+
+    /// Tell `source` that we could not relay its frame to `destination`, so it drops its
+    /// route.
+    fn report_route_failure(&self, source: Nwk, destination: Nwk, status_code: NwkNetworkStatus) {
+        // A malformed frame can name a broadcast address as its source
+        if is_broadcast(source) {
+            tracing::debug!("Not reporting a route failure to {source:?}, a broadcast address");
+            return;
+        }
+
+        let destination_ieee = self.core().nib.address_map.eui64_for(source);
 
         // The originator may be several hops away with no route cached; allow this
         // report to discover one.
@@ -1149,7 +1176,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 source,
                 NwkCommand::NetworkStatus(NwkNetworkStatusCommand {
                     status_code,
-                    network_address: failed.destination,
+                    network_address: destination,
                 }),
             )
             .with_destination_ieee(destination_ieee)
