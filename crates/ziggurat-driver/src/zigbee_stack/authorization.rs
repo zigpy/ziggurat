@@ -135,7 +135,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core()
             .nib
             .unauthenticated_children
-            .reset_security_timer(eui64, now);
+            .note_network_key_sent(eui64, now);
 
         let network_address = self.core().nib.network_address;
         let frame = self

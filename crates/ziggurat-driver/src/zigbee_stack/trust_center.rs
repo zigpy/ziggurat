@@ -332,7 +332,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core()
             .nib
             .unauthenticated_children
-            .reset_security_timer(destination_eui64, now);
+            .note_network_key_sent(destination_eui64, now);
 
         match sent {
             Ok(handle) => Some(handle),
