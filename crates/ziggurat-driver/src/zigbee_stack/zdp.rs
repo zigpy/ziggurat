@@ -28,7 +28,8 @@ use super::{
 /// A ZDP response's cluster is its request's with the high bit set (spec 2.4.4.1).
 const ZDP_RESPONSE_BIT: u16 = 0x8000;
 
-/// EUI64s per Parent_annce frame, keeping the ASDU within the NWK payload budget.
+/// EUI64s per Parent_annce or Parent_annce_rsp frame, keeping the ASDU within the NWK
+/// payload budget.
 const PARENT_ANNCE_CHILDREN_PER_FRAME: usize = 8;
 
 /// Neighbor records per Mgmt_Lqi_rsp: the spec caps the count field at 2 (Table
@@ -655,13 +656,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             claimed.len()
         );
 
-        let response = ParentAnnceRsp {
-            status: ZdpStatus::Success,
-            children: claimed,
-        };
+        // An announcement fits ten children, but a response only nine. Eight leave room for
+        // a source route
+        for children in claimed.chunks(PARENT_ANNCE_CHILDREN_PER_FRAME) {
+            let response = ParentAnnceRsp {
+                status: ZdpStatus::Success,
+                children: children.to_vec(),
+            };
 
-        if let Err(err) = self.send_zdp_unicast(source, tsn, response, None) {
-            tracing::warn!("Failed to send a parent announcement response to {source:?}: {err}");
+            if let Err(err) = self.send_zdp_unicast(source, tsn, response, None) {
+                tracing::warn!(
+                    "Failed to send a parent announcement response to {source:?}: {err}"
+                );
+            }
         }
     }
 
