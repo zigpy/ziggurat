@@ -21,3 +21,9 @@ tracing = { version = "0.1", default-features = false }
 default = ["tokio"]
 tokio = ["ziggurat-runtime/tokio", "ziggurat-spinel/tokio"]
 embassy = ["ziggurat-runtime/embassy", "ziggurat-spinel/embassy"]
+
+[dev-dependencies]
+ziggurat-runtime = { workspace = true, features = ["tokio"] }
+
+embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
+tokio = { version = "1.53.1", features = ["rt", "macros", "io-util"] }

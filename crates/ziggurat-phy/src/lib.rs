@@ -161,13 +161,10 @@ pub trait ExclusiveRadio: Send {
     fn transmit(&self, frame: TxFrame)
     -> impl Future<Output = Result<TxResult, RadioError>> + Send;
 
+    /// Receive every frame on the channel, or only the frames addressed to us. A radio may
+    /// drop the beacons of other PANs unless this is on.
     fn set_promiscuous(
         &self,
         promiscuous: bool,
-    ) -> impl Future<Output = Result<(), RadioError>> + Send {
-        async move {
-            let _ = promiscuous;
-            Ok(())
-        }
-    }
+    ) -> impl Future<Output = Result<(), RadioError>> + Send;
 }
