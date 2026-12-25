@@ -22,8 +22,8 @@ fn test_lock_is_handed_to_waiters_in_order() {
     let mutex = AsyncMutex::new(());
 
     let guard = mutex.try_lock().unwrap();
-    let mut first = Box::pin(mutex.lock());
-    let mut second = Box::pin(mutex.lock());
+    let mut first = pin!(mutex.lock());
+    let mut second = pin!(mutex.lock());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(second.as_mut().poll(&mut cx).is_pending());
 
@@ -31,7 +31,7 @@ fn test_lock_is_handed_to_waiters_in_order() {
     drop(guard);
     assert!(mutex.try_lock().is_none());
     assert!(second.as_mut().poll(&mut cx).is_pending());
-    let mut late = Box::pin(mutex.lock());
+    let mut late = pin!(mutex.lock());
     assert!(late.as_mut().poll(&mut cx).is_pending());
 
     let Poll::Ready(guard) = first.as_mut().poll(&mut cx) else {
@@ -51,7 +51,7 @@ fn test_waiter_that_gives_up_passes_the_lock_on() {
     let guard = mutex.try_lock().unwrap();
     let mut handed = Box::pin(mutex.lock());
     let mut queued = Box::pin(mutex.lock());
-    let mut last = Box::pin(mutex.lock());
+    let mut last = pin!(mutex.lock());
     assert!(handed.as_mut().poll(&mut cx).is_pending());
     assert!(queued.as_mut().poll(&mut cx).is_pending());
     assert!(last.as_mut().poll(&mut cx).is_pending());
