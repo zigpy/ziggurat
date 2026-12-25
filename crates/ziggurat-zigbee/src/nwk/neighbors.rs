@@ -728,6 +728,11 @@ impl Neighbors {
         entry.device_timeout = child.device_timeout;
         entry.timeout_at = child.device_timeout.map(|timeout| now + timeout);
         entry.relationship = relationship;
+
+        // A former router is no first hop of a source route any more
+        if entry.device_type == NwkDeviceType::EndDevice {
+            entry.outgoing_cost = 0;
+        }
     }
 
     /// Remove a neighbor. Returns whether it was our child.
@@ -1655,23 +1660,25 @@ mod test {
         let eui64 = Eui64::from_hex("00:11:22:33:44:55:66:77");
         let now = Instant::from_micros(0);
         let mut neighbors = Neighbors::default();
-        neighbors.upsert_child(
-            ChildDescriptor {
-                eui64,
-                network_address: CHILD_NWK,
-                device_type: NwkDeviceType::Router,
-                rx_on_when_idle: true,
-                device_timeout: None,
-            },
-            Some(200),
-            now,
-            ACTIVITY,
-            &Authenticated::new(Eui64([0; 8])),
-        );
+        let mut attach = |device_type| {
+            neighbors.upsert_child(
+                ChildDescriptor {
+                    eui64,
+                    network_address: CHILD_NWK,
+                    device_type,
+                    rx_on_when_idle: true,
+                    device_timeout: None,
+                },
+                Some(200),
+                now,
+                ACTIVITY,
+                &Authenticated::new(Eui64([0; 8])),
+            );
+            neighbors.link(CHILD_NWK).unwrap().outgoing_cost
+        };
 
-        assert_eq!(
-            neighbors.link(CHILD_NWK).unwrap().outgoing_cost,
-            lqi_to_link_cost(200)
-        );
+        assert_eq!(attach(NwkDeviceType::Router), lqi_to_link_cost(200));
+        // It loses the link when it attaches again as an end device
+        assert_eq!(attach(NwkDeviceType::EndDevice), 0);
     }
 }

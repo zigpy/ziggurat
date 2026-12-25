@@ -459,7 +459,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let handle = match resolved {
             NextHop::Resolved(next_hop) => {
-                let poll_address = Self::poll_address(&core.nib, next_hop);
+                let poll_address = match security {
+                    NwkSecurityMode::Unsecured => Self::unsecured_poll_address(&core.nib, next_hop),
+                    NwkSecurityMode::NetworkKey => Self::poll_address(&core.nib, next_hop),
+                };
                 self.enqueue_unicast_in(
                     &mut core,
                     Frame::nwk(nwk_frame, security),
