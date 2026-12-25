@@ -527,14 +527,9 @@ impl<R: Runtime> RadioPhy for SpinelPhy<R> {
     }
 
     async fn transmit(&self, frame: TxFrame) -> Result<TxResult, RadioError> {
-        let home = *self.home_channel.lock();
-        let spinel_frame = tx_frame_to_spinel(frame, home);
-        let status = self
-            .client
-            .transmit_frame(&spinel_frame)
-            .await
-            .map_err(map_err)?;
-        Ok(map_status(status))
+        // The frame carries the channel to return to. Whoever holds the radio may still
+        // change that channel, so build the frame only once we have the radio
+        self.lock().await.transmit(frame).await
     }
 
     async fn energy_detect(&self, channel: u8, duration: Duration) -> Result<i8, RadioError> {
@@ -606,6 +601,16 @@ impl<R: Runtime> RadioPhy for SpinelPhy<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::future::Future;
+    use embedded_io_adapters::tokio_1::FromTokio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use ziggurat_ieee_802154::Psdu;
+    use ziggurat_runtime::runtime::TokioRuntime;
+    use ziggurat_spinel::{HdlcLiteFrame, SpinelCommandId, SpinelFrame, SpinelProtocol};
+
+    const HOME_CHANNEL: u8 = 15;
+    const SCAN_CHANNEL: u8 = 20;
+    const NEW_CHANNEL: u8 = 25;
 
     #[test]
     fn test_full_queue_counts_what_it_drops() {
@@ -617,5 +622,121 @@ mod tests {
         let state = queue.state.lock();
         assert_eq!(state.items, [0, 1]);
         assert_eq!(state.dropped, 3);
+    }
+
+    /// Accept every property write, and follow the receive channel of an OpenThread RCP
+    /// that is already receiving: the one last set, or the one the last transmit
+    /// switched to.
+    async fn run_rcp(mut link: DuplexStream, rx_channel: &Mutex<u8>) {
+        let mut protocol = SpinelProtocol::new();
+        let mut buffer = [0; 256];
+
+        loop {
+            let n = link.read(&mut buffer).await.unwrap();
+            for frame in protocol.parse_frames_from_bytes(&buffer[..n]) {
+                let mut property = SpinelFramePropValueIs::from_bytes(&frame.payload).unwrap();
+                match property.property_id {
+                    SpinelPropertyId::PhyChan => *rx_channel.lock() = property.value[0],
+                    SpinelPropertyId::StreamRaw => {
+                        let psdu_len = u16::from_le_bytes([property.value[0], property.value[1]]);
+                        let metadata = &property.value[2 + usize::from(psdu_len)..];
+                        // The channel to receive on after the transmit follows the transmit
+                        // channel, six one-byte fields and two delay fields
+                        *rx_channel.lock() = *metadata.get(15).unwrap_or(&metadata[0]);
+
+                        property = SpinelFramePropValueIs {
+                            property_id: SpinelPropertyId::LastStatus,
+                            value: [SpinelStatus::Ok as u8].to_vec(),
+                        };
+                    }
+                    _ => {}
+                }
+
+                let data = SpinelFrame {
+                    command_id: SpinelCommandId::PropValueIs,
+                    payload: property.to_bytes(),
+                    ..frame
+                }
+                .to_bytes();
+                link.write_all(&HdlcLiteFrame { data }.to_bytes_with_flags())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    /// Run `test` with a PHY linked to an RCP, and return the channel the RCP receives on
+    /// afterwards.
+    async fn rx_channel_after<Fut: Future<Output = ()>>(
+        test: impl FnOnce(Arc<SpinelPhy<TokioRuntime>>) -> Fut,
+    ) -> u8 {
+        let phy = Arc::new(SpinelPhy::new());
+        let rx_channel = Mutex::new(0);
+        let (host, rcp) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(host);
+
+        tokio::select! {
+            error = phy.run(FromTokio::new(reader), FromTokio::new(writer)) => panic!("{error}"),
+            () = run_rcp(rcp, &rx_channel) => {}
+            () = test(phy.clone()) => {}
+        }
+
+        rx_channel.into_inner()
+    }
+
+    fn frame(channel: u8) -> TxFrame {
+        TxFrame {
+            psdu: Psdu::from_slice(&[0x01, 0x08, 0x2A]).unwrap(),
+            channel: Some(channel),
+            csma_ca: true,
+            max_frame_retries: 3,
+            max_csma_backoffs: 4,
+            security_processed: true,
+            tx_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_transmit_waiting_for_a_scan_returns_to_the_home_channel() {
+        let rx_channel = rx_channel_after(|phy| async move {
+            let radio = phy.lock().await;
+            radio.set_channel(SCAN_CHANNEL).await.unwrap();
+
+            // The transmit is polled first, so it waits before the scan ends
+            let mut transmit = core::pin::pin!(phy.transmit(frame(HOME_CHANNEL)));
+            tokio::select! {
+                biased;
+                _ = &mut transmit => panic!("the scan holds the radio"),
+                result = radio.set_channel(HOME_CHANNEL) => result.unwrap(),
+            }
+            drop(radio);
+
+            assert_eq!(transmit.await.unwrap(), TxResult::Acked);
+        })
+        .await;
+
+        assert_eq!(rx_channel, HOME_CHANNEL);
+    }
+
+    #[tokio::test]
+    async fn test_transmit_waiting_for_a_channel_change_stays_on_the_new_channel() {
+        let rx_channel = rx_channel_after(|phy| async move {
+            let radio = phy.lock().await;
+            radio.set_channel(HOME_CHANNEL).await.unwrap();
+
+            // The driver already sends on the new channel while the radio still changes
+            let mut transmit = core::pin::pin!(phy.transmit(frame(NEW_CHANNEL)));
+            tokio::select! {
+                biased;
+                _ = &mut transmit => panic!("the channel change holds the radio"),
+                result = radio.set_channel(NEW_CHANNEL) => result.unwrap(),
+            }
+            drop(radio);
+
+            assert_eq!(transmit.await.unwrap(), TxResult::Acked);
+        })
+        .await;
+
+        assert_eq!(rx_channel, NEW_CHANNEL);
     }
 }

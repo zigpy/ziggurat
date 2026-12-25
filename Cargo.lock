@@ -1806,7 +1806,9 @@ dependencies = [
 name = "ziggurat-phy-spinel"
 version = "0.1.0"
 dependencies = [
+ "embedded-io-adapters",
  "embedded-io-async",
+ "tokio",
  "tracing",
  "ziggurat-ieee-802154",
  "ziggurat-phy",
