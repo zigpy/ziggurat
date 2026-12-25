@@ -54,12 +54,12 @@ fn assert_on_network(coordinator: &SimNode, node: &SimNode) {
     assert!(has_parent, "{} has no parent", node.name);
 }
 
-/// Send `node` a leave request with Rejoin set.
-fn ask_to_rejoin(coordinator: &SimNode, node: &SimNode) {
-    let mut request = vec![coordinator.stack().next_aps_counter()];
+/// Send `node` a leave request with Rejoin set, from `sender`.
+fn ask_to_rejoin(sender: &SimNode, node: &SimNode) {
+    let mut request = vec![sender.stack().next_aps_counter()];
     request.extend_from_slice(&node.eui64.0);
     request.push(LEAVE_AND_REJOIN);
-    coordinator
+    sender
         .stack()
         .send_aps_unicast(
             node.nwk(),
@@ -197,10 +197,9 @@ async fn wait_until_rejoins(node: &SimNode, rejoining: bool) {
     }
 }
 
-/// A coordinator, a gateway and the routers behind it, in this order. The gateway lost
-/// its trust center and rejoins, then the coordinator came back. On this seed, a gateway
-/// that doesn't stop keeps failing to rejoin after the outage too.
-async fn network_after_outage() -> Network {
+/// A coordinator, a gateway and the routers behind it, in this order. The coordinator is
+/// off, and the gateway lost its trust center and rejoins.
+async fn network_in_outage() -> Network {
     let mut network = Network::new(Params::default());
     let coordinator = network.add_coordinator("coordinator");
     let gateway = network.add_unjoined("gateway");
@@ -240,9 +239,16 @@ async fn network_after_outage() -> Network {
     SimRuntime::timeout(OUTAGE, wait_until_rejoins(gateway, true))
         .await
         .expect("the gateway never noticed that the trust center is gone");
+    network
+}
+
+/// The network once the coordinator came back. On this seed, a gateway that doesn't stop
+/// keeps failing to rejoin after the outage too.
+async fn network_after_outage() -> Network {
+    let network = network_in_outage().await;
     SimRuntime::sleep(OUTAGE).await;
 
-    coordinator.power_on().await;
+    network.nodes[0].power_on().await;
     network
 }
 
@@ -278,6 +284,39 @@ fn test_leave_request_keeps_a_rejoin_going_once_the_trust_center_is_back() {
         SimRuntime::timeout(RECOVERY, wait_until_rejoins(gateway, true))
             .await
             .expect("the gateway never rejoined after the leave request");
+
+        wait_until_rejoins(gateway, false).await;
+        SimRuntime::timeout(OBSERVATION, wait_until_rejoins(gateway, true))
+            .await
+            .expect_err("the rejoin after the leave request didn't work");
+    });
+}
+
+#[test]
+fn test_leave_request_during_the_outage_waits_for_the_trust_center() {
+    init_logging();
+
+    Sim::new(SEED).block_on(async {
+        let network = network_in_outage().await;
+        let gateway = &network.nodes[1];
+
+        // The request comes from a router behind the gateway, between two rejoins
+        wait_until_rejoins(gateway, false).await;
+        SimRuntime::sleep(SETTLE).await;
+        ask_to_rejoin(&network.nodes[2], gateway);
+
+        // A secure rejoin through a router behind the gateway would work without the
+        // trust center, and end the rejoins
+        SimRuntime::sleep(OUTAGE).await;
+        SimRuntime::timeout(RECOVERY, wait_until_rejoins(gateway, true))
+            .await
+            .expect("the gateway rejoined without its trust center");
+        wait_until_rejoins(gateway, false).await;
+
+        network.nodes[0].power_on().await;
+        SimRuntime::timeout(RECOVERY, wait_until_rejoins(gateway, true))
+            .await
+            .expect("the gateway forgot the leave request");
 
         wait_until_rejoins(gateway, false).await;
         SimRuntime::timeout(OBSERVATION, wait_until_rejoins(gateway, true))

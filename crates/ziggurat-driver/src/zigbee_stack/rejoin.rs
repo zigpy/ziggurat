@@ -69,7 +69,8 @@ pub enum RejoinReason {
 }
 
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
-    /// Rejoin our network (BDB 10.1) until it works, unless a rejoin runs.
+    /// Rejoin our network (BDB 10.1) until it works, or for a lost trust center, until it
+    /// answers again. If a rejoin runs, a leave request makes it go on until it works.
     pub fn start_rejoin(&self, reason: RejoinReason) {
         {
             let mut rejoining = self.rejoining.lock();
