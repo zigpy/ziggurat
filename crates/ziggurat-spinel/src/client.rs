@@ -5,7 +5,6 @@ use crate::{
 };
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::pin::pin;
 use core::time::Duration;
@@ -246,8 +245,6 @@ pub enum SpinelError {
     U21ParsingError(#[from] SpinelFrameParsingError),
     #[error("invalid property id {property_id} in response")]
     InvalidResponsePropertyId { property_id: u32 },
-    #[error("NCP version is not valid UTF-8")]
-    NcpVersionNotUtf8,
     #[error("invalid hardware address: {got:02X?}")]
     InvalidHardwareAddress { got: Vec<u8> },
     #[error("unexpected response property: expected {expected:?}, got {got:?}")]
@@ -889,18 +886,6 @@ impl<R: Runtime> SpinelClient<R> {
             client: self,
             _guard: self.exclusive_lock.lock().await,
         }
-    }
-
-    // Convenience method wrapping broad functionality are below
-    pub async fn get_ncp_version(&self) -> Result<String, SpinelError> {
-        let ncp_version_rsp = self.prop_value_get(SpinelPropertyId::NcpVersion).await?;
-
-        let ncp_version_with_null =
-            String::from_utf8(ncp_version_rsp).map_err(|_| SpinelError::NcpVersionNotUtf8)?;
-
-        Ok(ncp_version_with_null
-            .trim_matches(char::from(0x00))
-            .to_string())
     }
 
     /// The radio's factory-programmed EUI64, a core property readable in any RCP state.

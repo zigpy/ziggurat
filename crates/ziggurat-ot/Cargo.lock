@@ -1458,7 +1458,6 @@ name = "ziggurat-ieee-802154"
 version = "0.1.0"
 dependencies = [
  "abstract-bits",
- "educe",
  "heapless",
  "hex",
  "num_enum",

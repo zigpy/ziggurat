@@ -84,7 +84,6 @@ pub(crate) fn configure_state(payload: &ConfigurePayload) -> Vec<Persisted> {
 
 pub fn network_info_payload<P: RadioPhy, R: Runtime>(
     stack: &ZigbeeStack<P, R>,
-    started: bool,
 ) -> NetworkInfoPayload {
     let stack_state = &stack.state;
     let core = stack_state.core.lock();
@@ -126,7 +125,7 @@ pub fn network_info_payload<P: RadioPhy, R: Runtime>(
             aps_frame_counter: aps_security.outgoing_frame_counter(),
         },
         key_count: aps_security.device_key_count() as u16,
-        started,
+        started: true,
         device_type: match core.nib.device_type {
             NwkDeviceType::Coordinator => NodeRole::Coordinator,
             NwkDeviceType::Router => NodeRole::Router,

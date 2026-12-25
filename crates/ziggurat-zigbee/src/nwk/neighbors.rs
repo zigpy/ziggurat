@@ -747,8 +747,6 @@ impl Neighbors {
         self.table.get(&eui64).filter(|entry| entry.is_child())
     }
 
-    /// Whether any router neighbor has established a bidirectional link with us,
-    /// i.e. a received link status lists us with a nonzero cost.
     /// The routers and coordinator we have a working link to, in both directions.
     pub fn live_router_links(&self) -> Vec<Nwk> {
         self.table
@@ -760,6 +758,8 @@ impl Neighbors {
             .collect()
     }
 
+    /// Whether any router neighbor has established a bidirectional link with us,
+    /// i.e. a received link status lists us with a nonzero cost.
     pub fn any_live_router_link(&self) -> bool {
         self.table
             .values()

@@ -229,24 +229,6 @@ pub enum ApsAck {
 /// The APS counter of a frame we originate.
 pub type ApsCounter = u8;
 
-#[derive(Debug)]
-pub enum NwkCapabilityInformationDeviceType {
-    EndDevice = 0,
-    Router = 1,
-}
-
-#[derive(Debug)]
-pub enum NwkCapabilityInformationPowerSource {
-    MainsPower = 0,
-    Battery = 1,
-}
-
-#[derive(Debug)]
-pub enum NwkSecurityCapability {
-    NotCapable = 0,
-    Capable = 1,
-}
-
 /// `nwkParentInformation` (spec Table 3-62): the keepalive methods and features we
 /// advertise to end device children. The spec allows advertising only a single
 /// keepalive method (3.6.10.2).
@@ -255,18 +237,6 @@ pub struct ParentInformation {
     pub mac_data_poll_keepalive: bool,
     pub end_device_timeout_request_keepalive: bool,
     pub power_negotiation: bool,
-}
-
-#[derive(Debug)]
-pub struct NwkCapabilityInformation {
-    pub alternate_pan_coordinator: bool,
-    pub device_type: NwkCapabilityInformationDeviceType,
-    pub power_source: NwkCapabilityInformationPowerSource,
-    pub receiver_on_when_idle: bool,
-    pub reserved1: bool,
-    pub reserved2: bool,
-    pub security_capability: NwkSecurityCapability,
-    pub allocate_address: bool, // = 1
 }
 
 /// The network's identity and keys, in contrast to the spec-defaulted [`Tunables`].
@@ -595,29 +565,9 @@ pub struct State {
     /// much slower but ensures that routing logic is always followed.
     pub hack_force_route_discovery: bool,
 
-    pub capability_information: NwkCapabilityInformation,
     pub ieee_address: Eui64,
 
-    pub security_level: u8,
-
-    /// A flag that determines if a timestamp indication is provided on incoming and
-    /// outgoing packets.
-    pub time_stamp: bool,
-
-    /// This policy determines whether or not a remote NWK leave request command frame
-    /// received by the local device is accepted.
-    pub leave_request_allowed: bool,
-
     pub parent_information: ParentInformation,
-
-    /// This policy determines whether a NWK leave request is accepted when the Rejoin
-    /// bit in the message is set to FALSE
-    pub leave_request_without_rejoin_allowed: bool,
-
-    /// This indicates whether the router has Hub Connectivity as defined by a higher
-    /// level application. The higher level application sets this value and the stack
-    /// advertises it.
-    pub hub_connectivity: bool,
 }
 
 impl State {
@@ -691,32 +641,12 @@ impl State {
             hack_disable_tx: false,
             hack_force_route_discovery: false,
 
-            capability_information: NwkCapabilityInformation {
-                alternate_pan_coordinator: false,
-                device_type: match config.device_type {
-                    NwkDeviceType::EndDevice => NwkCapabilityInformationDeviceType::EndDevice,
-                    NwkDeviceType::Coordinator | NwkDeviceType::Router => {
-                        NwkCapabilityInformationDeviceType::Router
-                    }
-                },
-                power_source: NwkCapabilityInformationPowerSource::MainsPower,
-                receiver_on_when_idle: true,
-                reserved1: false,
-                reserved2: false,
-                security_capability: NwkSecurityCapability::Capable,
-                allocate_address: true,
-            },
-            security_level: 5,
-            time_stamp: false,
-            leave_request_allowed: false,
             parent_information: ParentInformation {
                 mac_data_poll_keepalive: true,
                 end_device_timeout_request_keepalive: false,
                 power_negotiation: false,
             },
-            leave_request_without_rejoin_allowed: false,
             ieee_address: config.ieee_address,
-            hub_connectivity: true,
         }
     }
 }
