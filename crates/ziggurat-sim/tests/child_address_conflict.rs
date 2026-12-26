@@ -461,7 +461,7 @@ fn test_child_polls_count_as_its_own_keepalive() {
 }
 
 /// Another device took the child's address and rejoins through us with it. What it needs
-/// to rejoin waits for its own poll, not the child's.
+/// to rejoin is held for it, not for the child, so its poll releases it.
 #[test]
 fn test_device_that_took_the_address_can_rejoin_through_us() {
     init_logging();
@@ -486,8 +486,17 @@ fn test_device_that_took_the_address_can_rejoin_through_us() {
         let response = EncryptedNwkFrame::from_bytes(&response).unwrap();
         assert_eq!(response.nwk_header.destination_ieee, Some(OTHER_EUI64));
 
-        let key = other.poll_payload(SHARED_NWK).await;
-        assert!(key.is_some(), "the device was not sent the network key");
+        // The key goes to a device without it, so its frame has no NWK security
+        let key = other
+            .poll_payload(SHARED_NWK)
+            .await
+            .expect("the device was not sent the network key");
+        let frame_control = EncryptedNwkFrame::from_bytes(&key)
+            .unwrap()
+            .nwk_header
+            .frame_control;
+        assert_eq!(frame_control.frame_type, NwkFrameType::Data);
+        assert!(!frame_control.security);
     });
 }
 
