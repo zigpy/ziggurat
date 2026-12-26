@@ -210,10 +210,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// The address a next hop polls under, if it is a sleepy child whose frames await
-    /// its poll.
+    /// its poll. Its polls are matched to the same child ([`Nib::poll_source_eui64`]).
     pub(super) fn poll_address(nib: &Nib, next_hop: Nwk) -> Option<Ieee802154Address> {
-        nib.neighbors
-            .sleepy_child_eui64(next_hop)
+        nib.polling_child(next_hop)
+            .filter(|child| !child.rx_on_when_idle)
+            .map(|child| child.extended_address)
             .or_else(|| nib.unauthenticated_children.sleepy_eui64(next_hop))
             .map(Ieee802154Address::Eui64)
     }

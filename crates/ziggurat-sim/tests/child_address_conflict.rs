@@ -400,8 +400,64 @@ fn test_child_polls_count_as_its_own_keepalive() {
     });
 }
 
+/// A router that joined through us stays our child, but it never polls: the polls are the
+/// end device's.
+#[test]
+fn test_child_keeps_its_polls_when_a_router_child_has_its_address() {
+    init_logging();
+
+    Sim::new(SEED).block_on(async {
+        let mut network = Network::new(Params::default());
+        let coordinator = network.add_coordinator("coordinator");
+        let mut child = Device::new(&network, "child", CHILD_EUI64);
+        let mut router = Device::new(&network, "router", OTHER_EUI64);
+        network.medium.change_topology(|topology| {
+            topology.link(coordinator, child.radio.id(), RSSI);
+            topology.link(coordinator, router.radio.id(), RSSI);
+        });
+        let coordinator = &network[coordinator];
+        store_child(
+            coordinator,
+            CHILD_EUI64,
+            SHARED_NWK,
+            NwkDeviceType::EndDevice,
+            false,
+        )
+        .await;
+        store_child(
+            coordinator,
+            OTHER_EUI64,
+            FREE_NWK,
+            NwkDeviceType::Router,
+            true,
+        )
+        .await;
+        network.start().await;
+        child.configure(SHARED_NWK).await;
+        SimRuntime::sleep(WARMUP).await;
+
+        router.configure(SHARED_NWK).await;
+        router.announce(SHARED_NWK, false).await;
+        SimRuntime::sleep(SETTLE).await;
+
+        let reached = reaches_child(coordinator, &mut child, SHARED_NWK).await;
+        assert!(reached, "the child was sent nothing for its poll");
+
+        for _ in 0..6 {
+            SimRuntime::sleep(POLL_INTERVAL).await;
+            child.poll(SHARED_NWK).await;
+        }
+
+        assert!(
+            has_neighbor(coordinator, CHILD_EUI64),
+            "the child timed out although it polled"
+        );
+    });
+}
+
 /// A child that is gone still has its neighbor entry when another child, stored with
-/// `device_type`, takes its address.
+/// `device_type`, takes its address. The other child gets its frames, and its polls count
+/// for it.
 fn polls_count_for_the_child_that_took_the_address(device_type: NwkDeviceType) {
     init_logging();
 
@@ -427,6 +483,10 @@ fn polls_count_for_the_child_that_took_the_address(device_type: NwkDeviceType) {
 
         other.configure(SHARED_NWK).await;
         other.announce(SHARED_NWK, false).await;
+        SimRuntime::sleep(SETTLE).await;
+
+        let reached = reaches_child(coordinator, &mut other, SHARED_NWK).await;
+        assert!(reached, "the child was sent nothing for its poll");
 
         for _ in 0..6 {
             SimRuntime::sleep(POLL_INTERVAL).await;
