@@ -386,3 +386,63 @@ fn test_own_child_changes_link_keys_only_once_admitted() {
     );
     assert!(security.device_key(JOINER).is_none());
 }
+
+/// An install code registered for a device on the network with `key_in_use` takes effect
+/// only once the device joins fresh.
+fn check_provisional_key_waits_for_the_join(
+    trust_center: &mut TrustCenter,
+    security: &mut ApsSecurity,
+    key_in_use: &Key,
+) {
+    const INSTALL_CODE_KEY: Key = Key([0x77; 16]);
+    const OTHER_INSTALL_CODE_KEY: Key = Key([0x78; 16]);
+
+    // The last install code entered counts
+    trust_center.set_provisional_key(security, device(), OTHER_INSTALL_CODE_KEY);
+    trust_center.set_provisional_key(security, device(), INSTALL_CODE_KEY);
+
+    // The device was not reset: it still secures its frames with its own key, and
+    // reads the network key under it when it rejoins
+    assert!(receive(trust_center, security, key_in_use, 5000));
+    assert_eq!(
+        trust_center.link_key_for_network_key(security, device(), JoinKind::Rejoin),
+        *key_in_use
+    );
+
+    // Once reset, it joins with its install code
+    assert_eq!(
+        trust_center.link_key_for_network_key(security, device(), JoinKind::New),
+        INSTALL_CODE_KEY
+    );
+    trust_center.begin_join(security, device());
+    assert_eq!(
+        trust_center.link_key_for_network_key(security, device(), JoinKind::New),
+        INSTALL_CODE_KEY
+    );
+    assert!(receive(trust_center, security, &INSTALL_CODE_KEY, 5));
+    assert!(!receive(trust_center, security, key_in_use, 5001));
+
+    // The first install code was used up: another one entered now replaces it
+    trust_center.set_provisional_key(security, device(), OTHER_INSTALL_CODE_KEY);
+    assert_eq!(
+        trust_center.link_key_for_network_key(security, device(), JoinKind::New),
+        OTHER_INSTALL_CODE_KEY
+    );
+}
+
+#[test]
+fn test_provisional_key_keeps_the_verified_key_until_the_join() {
+    let mut trust_center = TrustCenter::new(None);
+    let mut security = device_with_used_key();
+
+    check_provisional_key_waits_for_the_join(&mut trust_center, &mut security, &OLD_KEY);
+}
+
+#[test]
+fn test_provisional_key_keeps_the_seed_key_until_the_join() {
+    let mut trust_center = seeded(Key([0x33; 16]));
+    let mut security = security();
+    let seed_key = trust_center.device_link_key(&security, device());
+
+    check_provisional_key_waits_for_the_join(&mut trust_center, &mut security, &seed_key);
+}

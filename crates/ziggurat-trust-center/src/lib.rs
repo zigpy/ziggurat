@@ -84,6 +84,9 @@ pub struct TrustCenter {
     tclk_seed: Option<TclkSeed>,
     /// Keys issued and not yet verified, keyed by device
     pending_keys: FlatMap<Eui64, PendingKey>,
+    /// Install-code keys of devices that may still use another unique key, keyed by
+    /// device. Each takes effect once its device joins fresh.
+    provisional_keys: FlatMap<Eui64, Key>,
     /// Deadline until which new devices may join through a router. Opened on every
     /// permit, independent of the beacon window, so a steered join completes while the
     /// coordinator's own beacon stays closed. Rejoins are never gated by this.
@@ -95,6 +98,7 @@ impl TrustCenter {
         Self {
             tclk_seed,
             pending_keys: FlatMap::new(),
+            provisional_keys: FlatMap::new(),
             joins_until: None,
         }
     }
@@ -153,6 +157,10 @@ impl TrustCenter {
     /// key. A joiner never holds a seed-derived key yet, nor a key it was issued before:
     /// those stay stored until the join is admitted.
     pub fn join_link_key(&self, aps_security: &ApsSecurity, eui64: Eui64) -> Key {
+        if let Some(key) = self.provisional_keys.get(&eui64) {
+            return key.clone();
+        }
+
         aps_security
             .device_key(eui64)
             .filter(|link_key| link_key.attributes == KeyAttributes::Provisional)
@@ -171,14 +179,28 @@ impl TrustCenter {
     /// Register a link key provisioned out of band (derived from an install code)
     /// for a device expected to join: an `apsDeviceKeyPairSet` entry with
     /// `PROVISIONAL_KEY` attributes, replacing the well-known key for that device.
-    pub fn set_provisional_key(&self, aps_security: &mut ApsSecurity, eui64: Eui64, key: Key) {
-        aps_security.set_device_key(eui64, key, KeyAttributes::Provisional);
+    ///
+    /// With a verified key on record, or a TCLK seed that derives one, the device may be
+    /// on the network and keeps using that key unless it is reset. The provisional key
+    /// then waits for the device's next fresh join.
+    pub fn set_provisional_key(&mut self, aps_security: &mut ApsSecurity, eui64: Eui64, key: Key) {
+        let has_other_unique_key = match aps_security.device_key(eui64) {
+            Some(link_key) => link_key.attributes != KeyAttributes::Provisional,
+            None => self.tclk_seed.is_some(),
+        };
+
+        if has_other_unique_key {
+            self.provisional_keys.insert(eui64, key);
+        } else {
+            aps_security.set_device_key(eui64, key, KeyAttributes::Provisional);
+        }
     }
 
-    /// A device is joining fresh. A provisional (install-code) entry is its
-    /// pre-configured link key and survives the join, returned for the client to
-    /// persist; any other key on record is stale, since a factory-new device only
-    /// knows the well-known link key.
+    /// A device is joining fresh. A provisional (install-code) key is its
+    /// pre-configured link key: one waiting for this join takes effect now, one already
+    /// in the key table survives the join. It is returned for the client to persist; any
+    /// other key on record is stale, since a factory-new device only knows the
+    /// well-known link key.
     ///
     /// A key issued but not yet verified is stale too, and so is the device's incoming
     /// frame counter: a factory-new device may count its frames from scratch, and the
@@ -192,10 +214,12 @@ impl TrustCenter {
     ) -> Option<Key> {
         self.pending_keys.remove(&eui64);
 
-        let provisional_key = aps_security
-            .device_key(eui64)
-            .filter(|link_key| link_key.attributes == KeyAttributes::Provisional)
-            .map(|link_key| link_key.key.clone());
+        let provisional_key = self.provisional_keys.remove(&eui64).or_else(|| {
+            aps_security
+                .device_key(eui64)
+                .filter(|link_key| link_key.attributes == KeyAttributes::Provisional)
+                .map(|link_key| link_key.key.clone())
+        });
 
         aps_security.forget_device(eui64);
 
