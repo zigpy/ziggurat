@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use ziggurat_driver::zigbee_stack::{ApsAck, NwkDeviceType, Persisted, RouteDirective, TxPriority};
 use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk};
-use ziggurat_driver::ziggurat_zigbee::nwk::commands::NwkCommand;
+use ziggurat_driver::ziggurat_zigbee::nwk::commands::{
+    NwkCommand, NwkRejoinCapabilityInformation, NwkRejoinCapabilityInformationDeviceType,
+    NwkRejoinCapabilityInformationPowerSource, NwkRejoinRequestCommand,
+};
 use ziggurat_driver::ziggurat_zigbee::nwk::frame::{
     BROADCAST_RX_ON_WHEN_IDLE, EncryptedNwkFrame, Nsdu, NwkAuxHeader, NwkFrame, NwkFrameControl,
     NwkFrameType, NwkHeader, NwkPayload, NwkRouteDiscovery, NwkSecurityHeaderControlField,
@@ -15,7 +18,7 @@ use ziggurat_ieee_802154::commands::Ieee802154DataRequestCommand;
 use ziggurat_ieee_802154::{
     Ieee802154Address, Ieee802154AddressingMode, Ieee802154CommandFrame, Ieee802154CommandPayload,
     Ieee802154DataFrame, Ieee802154Frame, Ieee802154FrameControl, Ieee802154FrameHeader,
-    Ieee802154FrameType, Ieee802154FrameVersion,
+    Ieee802154FrameType, Ieee802154FrameVersion, write_frame,
 };
 use ziggurat_phy::{RadioConfig, RadioPhy, Receiver, TxFrame};
 use ziggurat_runtime::runtime::Runtime;
@@ -125,8 +128,16 @@ impl Device {
             .unwrap();
     }
 
-    /// Poll the coordinator as `nwk`, and take the first NWK frame it answers with.
+    /// Poll the coordinator as `nwk`, and decrypt the first NWK frame it answers with.
     async fn poll(&mut self, nwk: Nwk) -> Option<NwkFrame> {
+        let payload = self.poll_payload(nwk).await?;
+        let encrypted = EncryptedNwkFrame::from_bytes(&payload).unwrap();
+        Some(encrypted.decrypt(&CREDENTIALS.network_key).unwrap().0)
+    }
+
+    /// Poll the coordinator as `nwk`, and take the bytes of the first NWK frame it
+    /// answers with.
+    async fn poll_payload(&mut self, nwk: Nwk) -> Option<Vec<u8>> {
         // What was sent to the address before the poll never reached a sleeping device
         while SimRuntime::timeout(Duration::ZERO, self.rx.recv())
             .await
@@ -151,8 +162,7 @@ impl Device {
                 if data.header.dest_address != Some(Ieee802154Address::Nwk(nwk)) {
                     continue;
                 }
-                let encrypted = EncryptedNwkFrame::from_bytes(data.payload).unwrap();
-                return encrypted.decrypt(&CREDENTIALS.network_key).unwrap().0;
+                return data.payload.to_vec();
             }
         };
         SimRuntime::timeout(RECEIVE_TIMEOUT, receive).await.ok()
@@ -210,6 +220,56 @@ impl Device {
         let frame = Ieee802154Frame::Data(Ieee802154DataFrame {
             header,
             payload: nwk_frame.encrypt(&CREDENTIALS.network_key),
+            fcs: 0x0000,
+        });
+        self.transmit(frame.to_bytes_without_fcs()).await;
+    }
+
+    /// Ask to rejoin as a sleepy end device at `nwk`, without the network key.
+    async fn request_unsecured_rejoin(&mut self, nwk: Nwk) {
+        let header = self.header(Ieee802154FrameType::Data, nwk, COORDINATOR);
+        let nwk_frame = NwkFrame {
+            nwk_header: NwkHeader {
+                frame_control: NwkFrameControl {
+                    frame_type: NwkFrameType::Command,
+                    protocol_version: 2,
+                    discover_route: NwkRouteDiscovery::Suppress,
+                    multicast: false,
+                    security: false,
+                    source_route: false,
+                    destination: false,
+                    extended_source: true,
+                    end_device_initiator: false,
+                    reserved1: 0,
+                },
+                destination: COORDINATOR,
+                source: nwk,
+                radius: 1,
+                sequence_number: self.counter,
+                destination_ieee: None,
+                source_ieee: Some(self.eui64),
+                multicast_control: None,
+                source_route: None,
+            },
+            aux_header: None,
+            payload: NwkPayload::Command(NwkCommand::RejoinRequest(NwkRejoinRequestCommand {
+                capability_information: NwkRejoinCapabilityInformation {
+                    alternate_pan_coordinator: false,
+                    device_type: NwkRejoinCapabilityInformationDeviceType::EndDevice,
+                    power_source: NwkRejoinCapabilityInformationPowerSource::OtherPowerSource,
+                    receiver_on_when_idle: false,
+                    reserved1: 0,
+                    reserved2: 0,
+                    security_capability: false,
+                    allocate_address: true,
+                },
+            })),
+        };
+        let payload = write_frame(|writer| nwk_frame.serialize(writer, None)).unwrap();
+
+        let frame = Ieee802154Frame::Data(Ieee802154DataFrame {
+            header,
+            payload,
             fcs: 0x0000,
         });
         self.transmit(frame.to_bytes_without_fcs()).await;
@@ -397,6 +457,37 @@ fn test_child_polls_count_as_its_own_keepalive() {
             has_neighbor(coordinator, CHILD_EUI64),
             "the child timed out although it polled"
         );
+    });
+}
+
+/// Another device took the child's address and rejoins through us with it. What it needs
+/// to rejoin waits for its own poll, not the child's.
+#[test]
+fn test_device_that_took_the_address_can_rejoin_through_us() {
+    init_logging();
+
+    Sim::new(SEED).block_on(async {
+        let (network, _child, mut other) = setup().await;
+        let coordinator = &network.nodes[0];
+        coordinator
+            .stack()
+            .set_tunable("allow_unsecured_rejoins", 1)
+            .unwrap();
+
+        other.announce(SHARED_NWK, false).await;
+        SimRuntime::sleep(SETTLE).await;
+        other.request_unsecured_rejoin(SHARED_NWK).await;
+        SimRuntime::sleep(SETTLE).await;
+
+        let response = other
+            .poll_payload(SHARED_NWK)
+            .await
+            .expect("the device was sent no rejoin response");
+        let response = EncryptedNwkFrame::from_bytes(&response).unwrap();
+        assert_eq!(response.nwk_header.destination_ieee, Some(OTHER_EUI64));
+
+        let key = other.poll_payload(SHARED_NWK).await;
+        assert!(key.is_some(), "the device was not sent the network key");
     });
 }
 

@@ -210,13 +210,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// The address a next hop polls under, if it is a sleepy child whose frames await
-    /// its poll. Its polls are matched to the same child ([`Nib::poll_source_eui64`]).
+    /// its poll. It is found in the order of [`Nib::poll_source_eui64`], so that its poll
+    /// releases them: a device attaching to us with the address comes first.
     pub(super) fn poll_address(nib: &Nib, next_hop: Nwk) -> Option<Ieee802154Address> {
-        nib.polling_child(next_hop)
-            .filter(|child| !child.rx_on_when_idle)
-            .map(|child| child.extended_address)
-            .or_else(|| nib.unauthenticated_children.sleepy_eui64(next_hop))
-            .map(Ieee802154Address::Eui64)
+        let attaching = &nib.unauthenticated_children;
+
+        let sleepy_child = if attaching.has_network_address(next_hop) {
+            attaching.sleepy_eui64(next_hop)
+        } else {
+            nib.polling_child(next_hop)
+                .filter(|child| !child.rx_on_when_idle)
+                .map(|child| child.extended_address)
+        };
+        sleepy_child.map(Ieee802154Address::Eui64)
     }
 
     /// Resolve the route of an unrouted frame again: its next hop, and the address it
