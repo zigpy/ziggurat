@@ -21,8 +21,9 @@ use super::{
 impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// Register an install-code-derived link key for a device expected to join:
     /// an `apsDeviceKeyPairSet` entry with `PROVISIONAL_KEY` attributes that
-    /// replaces the well-known key for that device's network key delivery. A device that
-    /// has a unique key already keeps it until it joins fresh.
+    /// replaces the well-known key for that device's network key delivery. A
+    /// verified key, or one a TCLK seed derives, stays in use until the device joins
+    /// fresh.
     pub fn set_provisional_key(&self, ieee: Eui64, key: Key) {
         tracing::info!("Registered provisional link key for {ieee:?}");
 

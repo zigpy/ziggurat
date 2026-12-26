@@ -84,7 +84,7 @@ pub struct TrustCenter {
     tclk_seed: Option<TclkSeed>,
     /// Keys issued and not yet verified, keyed by device
     pending_keys: FlatMap<Eui64, PendingKey>,
-    /// Install-code keys of devices that share another unique key with us, keyed by
+    /// Install-code keys of devices that may still use another unique key, keyed by
     /// device. Each takes effect once its device joins fresh.
     provisional_keys: FlatMap<Eui64, Key>,
     /// Deadline until which new devices may join through a router. Opened on every
@@ -180,8 +180,8 @@ impl TrustCenter {
     /// for a device expected to join: an `apsDeviceKeyPairSet` entry with
     /// `PROVISIONAL_KEY` attributes, replacing the well-known key for that device.
     ///
-    /// A device that is on the network with a unique key (a verified one, or the one a
-    /// TCLK seed derives) keeps using that key unless it is reset. The provisional key
+    /// With a verified key on record, or a TCLK seed that derives one, the device may be
+    /// on the network and keeps using that key unless it is reset. The provisional key
     /// then waits for the device's next fresh join.
     pub fn set_provisional_key(&mut self, aps_security: &mut ApsSecurity, eui64: Eui64, key: Key) {
         let has_other_unique_key = match aps_security.device_key(eui64) {
@@ -196,10 +196,11 @@ impl TrustCenter {
         }
     }
 
-    /// A device is joining fresh. A provisional (install-code) entry is its
-    /// pre-configured link key and survives the join, returned for the client to
-    /// persist; any other key on record is stale, since a factory-new device only
-    /// knows the well-known link key.
+    /// A device is joining fresh. A provisional (install-code) key is its
+    /// pre-configured link key: one waiting for this join takes effect now, one already
+    /// in the key table survives the join. It is returned for the client to persist; any
+    /// other key on record is stale, since a factory-new device only knows the
+    /// well-known link key.
     ///
     /// A key issued but not yet verified is stale too, and so is the device's incoming
     /// frame counter: a factory-new device may count its frames from scratch, and the

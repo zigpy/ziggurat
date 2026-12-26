@@ -396,6 +396,9 @@ fn check_provisional_key_waits_for_the_join(
 ) {
     const INSTALL_CODE_KEY: Key = Key([0x77; 16]);
     const OTHER_INSTALL_CODE_KEY: Key = Key([0x78; 16]);
+
+    // The last install code entered counts
+    trust_center.set_provisional_key(security, device(), OTHER_INSTALL_CODE_KEY);
     trust_center.set_provisional_key(security, device(), INSTALL_CODE_KEY);
 
     // The device was not reset: it still secures its frames with its own key, and
