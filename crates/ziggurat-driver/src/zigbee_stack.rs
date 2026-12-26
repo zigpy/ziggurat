@@ -365,6 +365,8 @@ pub struct Broadcast {
 /// and decision tables.
 #[derive(Debug)]
 pub struct Nib {
+    /// `nwkSequenceNumber`. Randomly seeded, since a restart must not reuse the numbers
+    /// of broadcasts that neighbors still hold in their broadcast transaction tables.
     pub sequence_number: u8,
     /// `nwkLogicalChannel`
     pub channel: u8,
@@ -621,7 +623,12 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(config: &NetworkParams, application: Application, aps_counter: u8) -> Self {
+    pub fn new(
+        config: &NetworkParams,
+        application: Application,
+        nwk_sequence_number: u8,
+        aps_counter: u8,
+    ) -> Self {
         let mut descriptors = Descriptors::new(config.ieee_address);
         for descriptor in application.simple_descriptors() {
             descriptors.add_endpoint(descriptor);
@@ -636,7 +643,7 @@ impl State {
         Self {
             core: Mutex::new(ZigbeeCore {
                 nib: Nib {
-                    sequence_number: 0,
+                    sequence_number: nwk_sequence_number,
                     // Restored before the network starts
                     channel: 0,
                     update_id: 0,
@@ -1152,7 +1159,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         Arc::new_cyclic(|weak_self| Self {
             self_weak: weak_self.clone(),
             start_time: R::now(),
-            state: State::new(&config, application, crate::rng::random_u8::<R>()),
+            state: State::new(
+                &config,
+                application,
+                crate::rng::random_u8::<R>(),
+                crate::rng::random_u8::<R>(),
+            ),
             tunables,
             radio,
             notifications: Arc::new(Notifications::default()),

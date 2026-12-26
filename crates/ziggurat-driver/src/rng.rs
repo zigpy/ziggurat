@@ -8,7 +8,7 @@ pub fn random_f32<R: Runtime>() -> f32 {
     (u32::from_le_bytes(random_array::<R, 4>()) >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// A uniform `u8`, for the initial APS counter.
+/// A uniform `u8`, for the initial APS counter and NWK sequence number.
 pub fn random_u8<R: Runtime>() -> u8 {
     random_array::<R, 1>()[0]
 }
