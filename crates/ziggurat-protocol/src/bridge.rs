@@ -655,6 +655,7 @@ pub fn notification_frame(update: &ZigbeeNotification) -> Option<Vec<u8>> {
                 router_ieee: router_ieee.unwrap_or(Eui64([0; 8])),
             })
         }
+        ZigbeeNotification::NetworkLeft => Notification::NetworkLeft,
         ZigbeeNotification::ReceivedGpdf {
             mac_sequence_number,
             source_ieee,

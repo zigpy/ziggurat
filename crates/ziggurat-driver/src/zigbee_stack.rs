@@ -829,6 +829,9 @@ pub enum ZigbeeNotification {
         ieee: Option<Eui64>,
         reason: DeviceLeaveReason,
     },
+    /// A remote device made us leave the network for good, and the network was erased; the
+    /// client stops restoring it, and keeps only the outgoing NWK frame counter
+    NetworkLeft,
     /// An APS command frame from a device could not be decrypted with any key we hold
     /// (its trust center link key, a configured TCLK seed, or the well-known key).
     /// This almost always means the device's link key is wrong/missing and it silently
