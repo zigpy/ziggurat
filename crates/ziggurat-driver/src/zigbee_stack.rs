@@ -434,18 +434,37 @@ impl Nib {
     }
 
     /// The short address a device polls with. A device attaching to us polls with the
-    /// one we gave it, which the address map does not know yet.
+    /// one we gave it, which the address map does not know yet. The map also loses the
+    /// address of a child that another device announced as its own.
     pub fn poll_short_address(&self, eui64: Eui64) -> Option<Nwk> {
         self.unauthenticated_children
             .address(eui64, &self.neighbors)
             .or_else(|| self.address_map.nwk_for(eui64))
+            .or_else(|| {
+                self.neighbors
+                    .child(eui64)
+                    .map(|entry| entry.network_address)
+            })
     }
 
-    /// The device that polls with `nwk`.
+    /// The device that polls with `nwk`. The address map may have another device for the
+    /// address of our child, so its device counts first only if it is our child, too. Of
+    /// two children with one address, it is the one the map has.
     pub fn poll_source_eui64(&self, nwk: Nwk) -> Option<Eui64> {
+        let mapped = self.address_map.eui64_for(nwk);
+
         self.unauthenticated_children
             .eui64_for(nwk)
-            .or_else(|| self.address_map.eui64_for(nwk))
+            .or_else(|| {
+                mapped.filter(|&eui64| {
+                    self.neighbors
+                        .child(eui64)
+                        .is_some_and(|entry| entry.network_address == nwk)
+                })
+            })
+            .or_else(|| self.neighbors.sleepy_child_eui64(nwk))
+            .or_else(|| self.neighbors.end_device_child_eui64(nwk))
+            .or(mapped)
     }
 }
 
