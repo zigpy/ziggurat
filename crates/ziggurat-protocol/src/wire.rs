@@ -140,6 +140,10 @@ pub enum NotificationCommand {
     // Network membership.
     DeviceJoined = 0x20,
     DeviceLeft = 0x21,
+    /// No payload. A remote device made the node leave its network for good, and the
+    /// network was erased: the client stops restoring it. The outgoing NWK frame counter
+    /// is still needed for the next network.
+    NetworkLeft = 0x22,
     // Security and routing state the host must persist or act on.
     FrameCounter = 0x30,
     ApsFrameCounter = 0x31,
@@ -1399,6 +1403,7 @@ pub enum Notification {
     ReceivedGpdf(ReceivedGpdfPayload),
     DeviceJoined(DeviceJoinedPayload),
     DeviceLeft(DeviceLeftPayload),
+    NetworkLeft,
     FrameCounter(FrameCounterPayload),
     LinkKey(LinkKeyPayload),
     ApsDecryptFailure(ApsDecryptFailPayload),
@@ -1432,6 +1437,7 @@ impl Notification {
             Self::ReceivedGpdf(_) => (NotificationCommand::ReceivedGpdf, 0),
             Self::DeviceJoined(_) => (NotificationCommand::DeviceJoined, 0),
             Self::DeviceLeft(_) => (NotificationCommand::DeviceLeft, 0),
+            Self::NetworkLeft => (NotificationCommand::NetworkLeft, 0),
             Self::FrameCounter(_) => (NotificationCommand::FrameCounter, 0),
             Self::LinkKey(_) => (NotificationCommand::LinkKey, 0),
             Self::ApsDecryptFailure(_) => (NotificationCommand::ApsDecryptFailure, 0),
@@ -1461,6 +1467,7 @@ impl Notification {
             Self::ReceivedGpdf(payload) => append(&mut bytes, payload),
             Self::DeviceJoined(payload) => append(&mut bytes, payload),
             Self::DeviceLeft(payload) => append(&mut bytes, payload),
+            Self::NetworkLeft => true,
             Self::FrameCounter(payload) => append(&mut bytes, payload),
             Self::LinkKey(payload) => append(&mut bytes, payload),
             Self::ApsDecryptFailure(payload) => append(&mut bytes, payload),
@@ -1523,4 +1530,15 @@ pub fn parse<T: AbstractBits>(payload: &[u8]) -> Option<T> {
 
 pub fn require<T: AbstractBits>(payload: &[u8]) -> Result<T, Error> {
     parse(payload).ok_or(Error::Status(Status::MalformedPayload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_left_is_a_bare_header() {
+        let frame = Notification::NetworkLeft.frame().unwrap();
+        assert_eq!(frame, [0x22, FrameType::Notification as u8, 0x00]);
+    }
 }

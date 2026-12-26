@@ -243,6 +243,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
                     if let Err(e) = self.stop_and_erase(false).await {
                         tracing::warn!("Failed to clear the frame-pending table: {e}");
                     }
+                    // The stopped stack delivered its events, so this comes after them
+                    self.bus.publish(ZigbeeNotification::NetworkLeft);
                     continue;
                 }
             };
