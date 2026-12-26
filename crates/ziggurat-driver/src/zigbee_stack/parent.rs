@@ -22,11 +22,11 @@ use super::authorization::Authorization;
 use ziggurat_zigbee::nwk::unauthenticated_children::{AttachRefusal, AttachRequest, NeighborEntry};
 
 use super::{
-    Confirm, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SendHandle, SendMode, TxPolicy,
-    Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
+    Confirm, Frame, NwkDeviceType, NwkSecurityMode, RadioPhy, SecondaryPhy, SendHandle, SendMode,
+    TxPolicy, Unicast, ZigbeeNotification, ZigbeeStack, neighbors,
 };
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Spec 3.6.1.6.1.3: keep a device that attached without the network key as an
     /// unauthenticated child, until its first NWK-secured frame authenticates it (spec
     /// 4.3.1.2 step 8). `status` is how it attached. Returns the address it gets.

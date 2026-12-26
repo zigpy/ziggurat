@@ -14,11 +14,11 @@ use ziggurat_zigbee::nwk::security::Authenticated;
 
 use super::{
     Confirm, DeviceLeaveReason, EnqueueError, NwkSecurityMode, Persisted, PersistedKey, RadioPhy,
-    RouteDirective, SendHandle, SendMode, TxPolicy, Unicast, ZigbeeCore, ZigbeeNotification,
-    ZigbeeStack,
+    RouteDirective, SecondaryPhy, SendHandle, SendMode, TxPolicy, Unicast, ZigbeeCore,
+    ZigbeeNotification, ZigbeeStack,
 };
 
-impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
+impl<P: RadioPhy, S: SecondaryPhy, R: Runtime> ZigbeeStack<P, S, R> {
     /// Register an install-code-derived link key for a device expected to join:
     /// an `apsDeviceKeyPairSet` entry with `PROVISIONAL_KEY` attributes that
     /// replaces the well-known key for that device's network key delivery.
