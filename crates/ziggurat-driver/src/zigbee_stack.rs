@@ -434,18 +434,47 @@ impl Nib {
     }
 
     /// The short address a device polls with. A device attaching to us polls with the
-    /// one we gave it, which the address map does not know yet.
+    /// one we gave it, which the address map does not know yet. The map also loses the
+    /// address of a child that another device announced as its own.
     pub fn poll_short_address(&self, eui64: Eui64) -> Option<Nwk> {
         self.unauthenticated_children
             .address(eui64, &self.neighbors)
             .or_else(|| self.address_map.nwk_for(eui64))
+            .or_else(|| {
+                self.neighbors
+                    .child(eui64)
+                    .map(|entry| entry.network_address)
+            })
     }
 
-    /// The device that polls with `nwk`.
+    /// The device that polls with `nwk`. The address map may have another device for the
+    /// address of our child, so our children come before it.
     pub fn poll_source_eui64(&self, nwk: Nwk) -> Option<Eui64> {
         self.unauthenticated_children
             .eui64_for(nwk)
+            .or_else(|| self.polling_child(nwk).map(|child| child.extended_address))
             .or_else(|| self.address_map.eui64_for(nwk))
+    }
+
+    /// Our child that polls with `nwk`: an end device, or a router whose receiver is off
+    /// when idle. Any other router never polls, so a poll is not from it even if the
+    /// address map has it. Of two children with one address, it is the one the map has.
+    pub fn polling_child(&self, nwk: Nwk) -> Option<&neighbors::TableEntry> {
+        let polls = |child: &&neighbors::TableEntry| {
+            child.network_address == nwk
+                && (child.device_type == NwkDeviceType::EndDevice || !child.rx_on_when_idle)
+        };
+
+        self.address_map
+            .eui64_for(nwk)
+            .and_then(|eui64| self.neighbors.child(eui64))
+            .filter(polls)
+            .or_else(|| {
+                self.neighbors
+                    .sleepy_child_eui64(nwk)
+                    .or_else(|| self.neighbors.end_device_child_eui64(nwk))
+                    .and_then(|eui64| self.neighbors.child(eui64))
+            })
     }
 }
 
