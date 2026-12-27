@@ -191,11 +191,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         if let Some(aux_header) = &nwk_frame.aux_header
             && let Some(relaying_eui64) = aux_header.extended_source
         {
-            let old_frame_counter = self
-                .core()
-                .nib
-                .nwk_security
-                .note_inbound_frame_counter(relaying_eui64, aux_header.frame_counter);
+            let old_frame_counter = self.core().nib.nwk_security.note_inbound_frame_counter(
+                relaying_eui64,
+                aux_header.key_sequence_number,
+                aux_header.frame_counter,
+            );
 
             tracing::debug!(
                 "Incremented frame counter for {relaying_eui64:?} from {:?} to {}",
@@ -546,9 +546,18 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         if security == NwkSecurityMode::NetworkKey {
             // The encryption frame counter always increments
             let frame_counter = self.next_nwk_frame_counter().await;
-            nwk_frame.aux_header = Some(self.outgoing_aux_header(frame_counter));
+            let mut aux_header = self.outgoing_aux_header(frame_counter);
 
-            Some(self.core().nib.nwk_security.network_key())
+            // Our rejoin can replace the key at any time, so the key and its sequence
+            // number are read under one lock
+            let key = {
+                let core = self.core();
+                aux_header.key_sequence_number = core.nib.nwk_security.active_key_seq_number();
+                core.nib.nwk_security.network_key()
+            };
+            nwk_frame.aux_header = Some(aux_header);
+
+            Some(key)
         } else {
             None
         }
@@ -993,10 +1002,11 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         if let Some(aux_header) = &nwk_frame.aux_header
             && let Some(relaying_eui64) = aux_header.extended_source
         {
-            self.core()
-                .nib
-                .nwk_security
-                .note_inbound_frame_counter(relaying_eui64, aux_header.frame_counter);
+            self.core().nib.nwk_security.note_inbound_frame_counter(
+                relaying_eui64,
+                aux_header.key_sequence_number,
+                aux_header.frame_counter,
+            );
         }
 
         // Transit frames are link quality measurements for the transmitting neighbor
