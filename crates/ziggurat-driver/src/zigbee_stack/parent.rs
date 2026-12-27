@@ -279,6 +279,20 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
         let requested_nwk = nwk_frame.nwk_header.source;
         let capability = &rejoin_request.capability_information;
+        let rx_on_when_idle = capability.receiver_on_when_idle;
+
+        // Spec 3.4.7.1: the response to a sleepy device waits for its poll. The device
+        // polls with the address it has, which may belong to another device by now
+        let poll_address = (!rx_on_when_idle).then_some(Ieee802154Address::Nwk(requested_nwk));
+
+        // A poll the device sent while it had no neighbor entry queued a leave under
+        // its short address, telling it to rejoin. It just did, and a poll extracts the
+        // oldest frame first: a sleepy device would get that leave ahead of its rejoin
+        // response and leave again. The response to an earlier attempt is stale, too. Only
+        // such frames wait for a poll under a short address (every other held frame waits
+        // under the EUI64). If one was meant for another device claiming the same address,
+        // that device polls or asks to rejoin again.
+        self.drop_indirect_transactions(None, requested_nwk);
 
         let device_type = match capability.device_type {
             NwkRejoinCapabilityInformationDeviceType::Router => NwkDeviceType::Router,
@@ -305,6 +319,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     Nwk(0xFFFF),
                     Nwk802154AssociationStatus::PanAtCapacity,
                     secured,
+                    poll_address,
                 );
                 return;
             }
@@ -336,7 +351,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     eui64: source_ieee,
                     network_address: assigned_nwk,
                     device_type,
-                    rx_on_when_idle: capability.receiver_on_when_idle,
+                    rx_on_when_idle,
                     device_timeout,
                 },
                 Some(lqi),
@@ -353,7 +368,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                 eui64: source_ieee,
                 requested_address: Some(requested_nwk),
                 device_type,
-                rx_on_when_idle: capability.receiver_on_when_idle,
+                rx_on_when_idle,
             };
             let status = ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin;
             match self.attach_unauthenticated_child(request, status) {
@@ -372,6 +387,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                         Nwk(0xFFFF),
                         status,
                         secured,
+                        poll_address,
                     );
                     return;
                 }
@@ -379,20 +395,22 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         };
         tracing::info!("Device {source_ieee:?} is rejoining as {assigned_nwk:?}");
 
-        // A poll the device sent while it had no neighbor entry queued a leave under
-        // its short address, telling it to rejoin. It just did, and a poll extracts the
-        // oldest frame first: a sleepy device would get that leave ahead of its rejoin
-        // response and leave again. Only such leaves wait for a poll under a short
-        // address (every other held frame waits under the EUI64). One meant for another
-        // device claiming the same address is queued again on that device's next poll.
-        self.drop_indirect_transactions(None, requested_nwk);
-
+        // With its address unchanged, the device's other frames wait under its EUI64. The
+        // response joins them, so its frame-pending bit announces them
+        let poll_address = poll_address.map(|short_address| {
+            if self.core().nib.poll_source_eui64(requested_nwk) == Some(source_ieee) {
+                Ieee802154Address::Eui64(source_ieee)
+            } else {
+                short_address
+            }
+        });
         self.send_rejoin_response(
             requested_nwk,
             source_ieee,
             assigned_nwk,
             Nwk802154AssociationStatus::AssociationSuccessful,
             secured,
+            poll_address,
         );
 
         // The rejoin is reported to the trust center. The join is announced once the
@@ -422,7 +440,8 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     /// Zigbee spec 3.4.7: the response is secured exactly like the request it answers,
-    /// and is sent to the address the device used in its request.
+    /// and is sent to the address the device used in its request. It is held until the
+    /// device polls under `poll_address` if it is given.
     pub(super) fn send_rejoin_response(
         &self,
         destination: Nwk,
@@ -430,6 +449,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         assigned: Nwk,
         status: Nwk802154AssociationStatus,
         secured: bool,
+        poll_address: Option<Ieee802154Address>,
     ) {
         let network_address = self.core().nib.network_address;
         let mut response_frame = self
@@ -451,16 +471,16 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             NwkSecurityMode::Unsecured
         };
 
+        response_frame.nwk_header.sequence_number = self.next_nwk_sequence_number();
+
         // The rejoining device is within radio range
-        self.send_unicast(Unicast {
-            frame: response_frame,
-            security,
-            mode: SendMode::Direct,
-            policy: TxPolicy::STACK_CRITICAL,
-            confirm: Confirm::OnHandoff,
-        })
-        .map_err(|err| tracing::warn!("Failed to send rejoin response: {err}"))
-        .ok();
+        self.enqueue_unicast(
+            Frame::nwk(response_frame, security),
+            TxPolicy::STACK_CRITICAL,
+            Confirm::OnHandoff,
+            destination,
+            poll_address,
+        );
     }
 
     /// Spec 3.6.10.2: an end device child negotiates its keepalive timeout. The
@@ -597,12 +617,14 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             "Moving end device child {eui64:?} away from conflicted {old_address:?} to {new_address:?}"
         );
 
+        let poll_address = Self::poll_address(&self.core().nib, old_address);
         self.send_rejoin_response(
             old_address,
             eui64,
             new_address,
             Nwk802154AssociationStatus::AssociationSuccessful,
             true,
+            poll_address,
         );
     }
 }
