@@ -158,6 +158,52 @@ fn test_request_key_after_verification_issues_a_new_key() {
     );
 }
 
+// A copy of the first Request-Key can arrive after the device verified its key. The key
+// it brings up must not stop the device from verifying the one it holds again, which it
+// does when our Confirm-Key got lost.
+#[test]
+fn test_verified_key_verifies_again_while_another_is_pending() {
+    let mut trust_center = TrustCenter::new(None);
+    let mut security = security();
+
+    trust_center.issue_device_key(&security, JOINER, FIRST_KEY, AppliedKey::Global);
+    assert_eq!(
+        trust_center.verify_device_key(&mut security, JOINER, &verify_key_hash(&FIRST_KEY)),
+        Some(true)
+    );
+    trust_center.issue_device_key(&security, JOINER, SECOND_KEY, AppliedKey::Global);
+    security.restore_incoming_frame_counter(JOINER, 4097);
+
+    assert_eq!(
+        trust_center.verify_device_key(&mut security, JOINER, &verify_key_hash(&FIRST_KEY)),
+        Some(true)
+    );
+    assert_eq!(trust_center.device_link_key(&security, JOINER), FIRST_KEY);
+    assert_eq!(security.incoming_frame_counter(JOINER), Some(4097));
+
+    // The device may have taken the second key instead
+    assert_eq!(
+        trust_center.verify_device_key(&mut security, JOINER, &verify_key_hash(&SECOND_KEY)),
+        Some(true)
+    );
+    assert_eq!(trust_center.device_link_key(&security, JOINER), SECOND_KEY);
+}
+
+// An install-code key the device never verified gives way to the key issued under it.
+#[test]
+fn test_provisional_key_does_not_verify_while_another_is_pending() {
+    const INSTALL_CODE_KEY: Key = Key([0x77; 16]);
+    let mut trust_center = TrustCenter::new(None);
+    let mut security = security();
+    trust_center.set_provisional_key(&mut security, JOINER, INSTALL_CODE_KEY);
+    trust_center.issue_device_key(&security, JOINER, FIRST_KEY, AppliedKey::Device);
+
+    assert_eq!(
+        trust_center.verify_device_key(&mut security, JOINER, &verify_key_hash(&INSTALL_CODE_KEY)),
+        Some(false)
+    );
+}
+
 #[test]
 fn test_seed_derived_key_is_issued_on_every_request() {
     let mut trust_center = seeded(Key([0x5A; 16]));

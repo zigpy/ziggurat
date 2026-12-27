@@ -265,27 +265,35 @@ impl TrustCenter {
         let current_key = self.device_link_key(aps_security, eui64);
 
         // A just-issued pending key is verified first and, on success, promoted to the
-        // device's active key; otherwise the device is re-verifying its current key.
-        if let Some(pending) = self.pending_key(aps_security, eui64) {
-            let pending = pending.key.clone();
-            if !bool::from(verify_key_hash(&pending).ct_eq(hash)) {
-                return Some(false);
-            }
-
+        // device's active key.
+        let pending = self
+            .pending_key(aps_security, eui64)
+            .map(|pending| pending.key.clone());
+        if let Some(pending) = &pending
+            && bool::from(verify_key_hash(pending).ct_eq(hash))
+        {
             // Spec 4.4.8.1.3 step 6: the counter restarts with the confirmed key, as the
             // device may restart its own (BDB 9.2 step 3). Unlike step 6, not for a
             // re-issued identical key (from a TCLK seed), mirroring the same-key
             // exception of spec 4.6.3.5.3.1: Verify-Key is sent unencrypted, so a
             // replayed one must not reset replay protection.
-            if pending != current_key {
+            if *pending != current_key {
                 aps_security.reset_incoming_frame_counter(eui64);
             }
-            aps_security.set_device_key(eui64, pending, KeyAttributes::Verified);
+            aps_security.set_device_key(eui64, pending.clone(), KeyAttributes::Verified);
             self.pending_keys.remove(&eui64);
             return Some(true);
         }
 
-        let link_key = aps_security.device_key(eui64)?.key.clone();
+        // Otherwise the device is verifying its current key again. A pending key does not
+        // stand in the way if the current one was verified before: a late copy of the
+        // Request-Key brings up a new pending key that the device does not take.
+        let link_key = aps_security
+            .device_key(eui64)
+            .filter(|link_key| pending.is_none() || link_key.attributes == KeyAttributes::Verified);
+        let Some(link_key) = link_key.map(|link_key| link_key.key.clone()) else {
+            return pending.map(|_| false);
+        };
         if !bool::from(verify_key_hash(&link_key).ct_eq(hash)) {
             return Some(false);
         }
