@@ -17,7 +17,8 @@ const WARMUP: Duration = Duration::from_secs(60);
 /// Before the first rejoin, which follows three unanswered node descriptor requests
 const RESTARTED: Duration = Duration::from_secs(20);
 
-/// Over the first two rejoins
+const REJOINS: usize = 2;
+/// Over these rejoins
 const MESSAGES: u32 = 220;
 const SEND_INTERVAL: Duration = Duration::from_secs(1);
 /// The longest trip away is two seconds, in the second rejoin
@@ -72,9 +73,19 @@ fn test_router_relays_while_it_rejoins_without_a_trust_center() {
         let to = to.nwk();
         let sends = (0..MESSAGES).map(|i| async move {
             SimRuntime::sleep(SEND_INTERVAL * i).await;
-            from.send(to).await.is_ok()
+            let rejoining = relay.stack().state.core.lock().rejoin.is_some();
+            (rejoining, from.send(to).await.is_ok())
         });
-        let delivered = futures::future::join_all(sends).await;
+        let (rejoining, delivered): (Vec<_>, Vec<_>) =
+            futures::future::join_all(sends).await.into_iter().unzip();
+
+        // Without the rejoins, the relay would lose nothing either
+        let rejoins = rejoining
+            .chunk_by(|a, b| a == b)
+            .filter(|run| run[0])
+            .count();
+        assert_eq!(rejoins, REJOINS, "the relay did not rejoin twice");
+
         let longest = delivered
             .split(|&delivered| delivered)
             .map(<[bool]>::len)
