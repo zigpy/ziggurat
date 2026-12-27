@@ -472,8 +472,6 @@ impl Routing {
         }
     }
 
-    /// Mark every active route through the given next hop as inactive, forcing a fresh
-    /// discovery on next use.
     /// Whether the active route to `destination` was learned from its many-to-one
     /// route request and goes through `next_hop`.
     pub fn is_many_to_one_route_via(&self, destination: Nwk, next_hop: Nwk) -> bool {
@@ -484,6 +482,8 @@ impl Routing {
         })
     }
 
+    /// Mark every active route through the given next hop as inactive, forcing a fresh
+    /// discovery on next use.
     pub fn invalidate_via(&mut self, next_hop: Nwk) {
         for entry in self.route_table.values_mut() {
             if entry.status == Status::Active && entry.next_hop_address == next_hop {

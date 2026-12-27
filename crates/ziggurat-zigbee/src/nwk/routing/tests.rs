@@ -49,6 +49,39 @@ fn receive(routing: &mut Routing, request: RouteRequest, now: Instant) -> bool {
         .accepted
 }
 
+// A frame can go straight to a concentrator while the many-to-one route goes through a
+// neighbor. Only a failure at the route's own next hop broke the route.
+#[test]
+fn test_many_to_one_route_is_only_via_its_next_hop() {
+    let mut routing = Routing::default();
+    routing.accept_route_request(
+        ROUTER,
+        1,
+        BROADCAST_ALL_ROUTERS_AND_COORDINATOR,
+        NEIGHBOR,
+        2,
+        NwkRouteRequestManyToOne::ManyToOneSenderSupportsRouteRecordTable,
+        START,
+        ROUTE_DISCOVERY_TIME,
+        ACTIVITY,
+    );
+    assert!(routing.is_many_to_one_route_via(ROUTER, NEIGHBOR));
+    assert!(!routing.is_many_to_one_route_via(ROUTER, ROUTER));
+
+    routing.invalidate_via(NEIGHBOR);
+    assert!(!routing.is_many_to_one_route_via(ROUTER, NEIGHBOR));
+
+    // A route from a plain route request is not a many-to-one route
+    let request = RouteRequest {
+        originator: OTHER_DEVICE,
+        destination: DEVICE,
+        path_cost: 1,
+    };
+    assert!(receive(&mut routing, request, START));
+    assert_eq!(routing.next_hop(OTHER_DEVICE), Some(NEIGHBOR));
+    assert!(!routing.is_many_to_one_route_via(OTHER_DEVICE, NEIGHBOR));
+}
+
 // Issue #88: a device that joins again never heard the route request we sent before it
 // joined. Our discovery toward it must go, or it blocks a new one until it expires.
 #[test]
