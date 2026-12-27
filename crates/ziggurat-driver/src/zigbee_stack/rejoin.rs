@@ -37,6 +37,11 @@ const TRUST_CENTER_CONTACT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60
 /// BDB 7.3.3: contact is lost after this many unanswered node descriptor requests.
 const TRUST_CENTER_CONTACT_ATTEMPTS: u8 = 3;
 
+/// How long our first rejoin waits for the network key off our network. The key comes
+/// within a fraction of a second when the trust center is on. Each rejoin after a failed
+/// one waits twice as long, so a slow trust center gets its key through too.
+const INITIAL_NETWORK_KEY_TRIP: Duration = Duration::from_secs(1);
+
 /// Spec Table 3-71: the capabilities of a router.
 const ROUTER_CAPABILITY: NwkRejoinCapabilityInformation = NwkRejoinCapabilityInformation {
     alternate_pan_coordinator: false,
@@ -82,8 +87,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// network throughout and never leave it on our own.
     async fn rejoin_until_rejoined(&self, trust_center_lost: bool) {
         let mut delay = self.tunables.rejoin_retry_initial_delay();
+        let mut network_key_trip = INITIAL_NETWORK_KEY_TRIP;
         loop {
-            match self.run_rejoin(trust_center_lost).await {
+            match self.run_rejoin(trust_center_lost, network_key_trip).await {
                 Ok(Ok(())) => {
                     tracing::info!("Rejoined the network");
                     self.rejoining.store(false, AtomicOrdering::Release);
@@ -98,6 +104,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
 
             R::sleep(delay).await;
             delay = (delay * 2).min(self.tunables.rejoin_retry_max_delay());
+            network_key_trip = (network_key_trip * 2).min(APS_SECURITY_TIMEOUT);
         }
     }
 
@@ -105,8 +112,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     async fn run_rejoin(
         &self,
         trust_center_lost: bool,
+        network_key_trip: Duration,
     ) -> Result<Result<(), RejoinError>, StackError> {
-        self.begin_rejoin(trust_center_lost);
+        self.begin_rejoin(trust_center_lost, network_key_trip);
         let outcome = self.drive_rejoin().await;
         self.core().rejoin = None;
 
@@ -141,7 +149,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     }
 
     #[allow(clippy::significant_drop_tightening)] // the rejoin is built under the core lock
-    fn begin_rejoin(&self, trust_center_lost: bool) {
+    fn begin_rejoin(&self, trust_center_lost: bool, network_key_trip: Duration) {
         let now = self.core_now();
         let mut guard = self.core();
         let core = &mut *guard;
@@ -162,6 +170,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             scan_duration: SCAN_DURATION,
             mac_response_wait_time: self.tunables.mac_response_wait_time(),
             rest: self.tunables.rejoin_rest(),
+            network_key_trip,
         };
         core.rejoin = Some(ActiveRejoin {
             rejoin: Rejoin::new(config, now),

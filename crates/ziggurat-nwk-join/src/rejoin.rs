@@ -43,6 +43,12 @@ pub struct RejoinConfig {
     pub mac_response_wait_time: Duration,
     /// How long we stay on our network after each trip away from it
     pub rest: Duration,
+    /// How long we wait for the network key off our network, at most
+    /// apsSecurityTimeOutPeriod. We wait for the rest of that period on our network, as
+    /// we drop our neighbors' frames while we are off it.
+    // Our first secured frame authenticates us with the parent, which may then no longer
+    // relay the key. So this has to cover the time the key normally takes.
+    pub network_key_trip: Duration,
 }
 
 impl RejoinConfig {
@@ -128,6 +134,10 @@ enum Awaiting {
     NetworkKey {
         network_address: Nwk,
         parent_ieee: Eui64,
+        /// When we go back to our network and wait there. `None` once we are back, or
+        /// when the key could not reach us there: the parent is on another channel or
+        /// PAN, or gave us another address.
+        return_at: Option<Instant>,
         deadline: Instant,
     },
 }
@@ -192,7 +202,13 @@ impl Rejoin {
         match &self.phase {
             Phase::Scanning(scan) => Some(scan.next_timeout()),
             Phase::Requesting {
-                awaiting: Awaiting::Response { deadline } | Awaiting::NetworkKey { deadline, .. },
+                awaiting:
+                    Awaiting::NetworkKey {
+                        return_at: Some(deadline),
+                        ..
+                    }
+                    | Awaiting::Response { deadline }
+                    | Awaiting::NetworkKey { deadline, .. },
                 ..
             }
             | Phase::Resting {
@@ -221,6 +237,14 @@ impl Rejoin {
             } if now >= *deadline => {
                 tracing::debug!("Rejoin attempt timed out");
                 self.fail_attempt(now);
+            }
+            Phase::Requesting {
+                awaiting: Awaiting::NetworkKey { return_at, .. },
+                ..
+            } if return_at.is_some_and(|return_at| now >= return_at) => {
+                tracing::debug!("Waiting for the network key on our network");
+                *return_at = None;
+                self.actions.push_back(Action::ReturnToNetwork);
             }
             Phase::Resting { until, attempts } if now >= *until => {
                 let attempts = core::mem::take(attempts);
@@ -319,9 +343,13 @@ impl Rejoin {
             short_address: network_address,
             promiscuous: false,
         }));
+        let unchanged = attempt.parent.channel == self.config.channel
+            && attempt.parent.pan_id == self.config.pan_id
+            && network_address == self.config.network_address;
         *awaiting = Awaiting::NetworkKey {
             network_address,
             parent_ieee: source_ieee,
+            return_at: unchanged.then(|| now + self.config.network_key_trip),
             deadline: now + APS_SECURITY_TIMEOUT,
         };
     }
@@ -532,6 +560,7 @@ mod tests {
             scan_duration: 3,
             mac_response_wait_time: crate::BASE_SUPERFRAME_DURATION * 32,
             rest: Duration::from_secs(1),
+            network_key_trip: Duration::from_secs(1),
         }
     }
 
@@ -736,5 +765,95 @@ mod tests {
         rejoin.handle_transmitted(now, false);
         rest(&mut rejoin);
         assert_eq!(drain(&mut rejoin), [PARENT_RADIO, rejoin_request(false)]);
+    }
+
+    /// The wait for the network key moves to our network only when the key can reach us
+    /// there, and not when the trip is as long as the wait.
+    #[test]
+    fn waits_for_the_network_key_on_our_unchanged_network() {
+        let now = Instant::from_micros(0);
+        // Our network as the beacon describes it
+        let unchanged = RejoinConfig {
+            pan_id: PanId(0x1234),
+            channel: 11,
+            ..config(true)
+        };
+        let trip = unchanged.network_key_trip;
+
+        let cases = [
+            (unchanged.clone(), OUR_ADDRESS, true),
+            (unchanged.clone(), Nwk(0x3333), false),
+            (
+                RejoinConfig {
+                    pan_id: OUR_PAN_ID,
+                    ..unchanged.clone()
+                },
+                OUR_ADDRESS,
+                false,
+            ),
+            (
+                RejoinConfig {
+                    channel: 15,
+                    ..unchanged.clone()
+                },
+                OUR_ADDRESS,
+                false,
+            ),
+            (
+                RejoinConfig {
+                    network_key_trip: APS_SECURITY_TIMEOUT,
+                    ..unchanged
+                },
+                OUR_ADDRESS,
+                false,
+            ),
+        ];
+
+        for ((config, network_address, returns), key_comes) in cases
+            .into_iter()
+            .flat_map(|case| [(case.clone(), true), (case, false)])
+        {
+            let current_channel_scans = usize::from(config.channel != 11);
+            let mut rejoin = Rejoin::new(config, now);
+            for _ in 0..current_channel_scans {
+                rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+                rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+            }
+
+            let beacon = Ieee802154Frame::from_bytes_without_fcs(&BEACON).unwrap();
+            rejoin.handle_frame(&beacon, 11, 200);
+            rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+            rejoin.handle_timeout(rejoin.next_timeout().unwrap());
+            rejoin.handle_transmitted(now, true);
+            rejoin.handle_rejoin_response(
+                now,
+                Nwk(0xABCD),
+                Eui64([1; 8]),
+                network_address,
+                Nwk802154AssociationStatus::AssociationSuccessful,
+                false,
+            );
+            drain(&mut rejoin);
+
+            if returns {
+                assert_eq!(rejoin.next_timeout(), Some(now + trip));
+                rejoin.handle_timeout(now + trip);
+                assert_eq!(drain(&mut rejoin), [Action::ReturnToNetwork]);
+            }
+            assert_eq!(rejoin.next_timeout(), Some(now + APS_SECURITY_TIMEOUT));
+
+            if key_comes {
+                rejoin.handle_network_key(Key([7; 16]), 4);
+                assert!(matches!(
+                    drain(&mut rejoin)[..],
+                    [Action::RejoinDone(Ok(_))]
+                ));
+            } else {
+                // The attempt ends, whether we are back already or not
+                rejoin.handle_timeout(now + APS_SECURITY_TIMEOUT);
+                assert_eq!(drain(&mut rejoin), [Action::ReturnToNetwork]);
+                assert!(matches!(rejoin.phase, Phase::Resting { .. }));
+            }
+        }
     }
 }
