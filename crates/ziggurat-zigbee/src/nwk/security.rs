@@ -263,8 +263,18 @@ impl NwkSecurity {
     }
 
     /// Store the security frame counter of a successfully decrypted frame for its
-    /// relaying device, the baseline for future replay checks.
-    pub fn note_inbound_frame_counter(&mut self, sender: Eui64, frame_counter: u32) -> Option<u32> {
+    /// relaying device, the baseline for future replay checks. A counter under a key
+    /// that was replaced meanwhile says nothing about the new key, and is not stored.
+    pub fn note_inbound_frame_counter(
+        &mut self,
+        sender: Eui64,
+        key_sequence_number: u8,
+        frame_counter: u32,
+    ) -> Option<u32> {
+        if key_sequence_number != self.active_key_seq_number {
+            return None;
+        }
+
         self.primary
             .incoming_frame_counter_set
             .insert(sender, frame_counter)
@@ -342,5 +352,25 @@ mod tests {
             security.request_frame_counter_reservation(),
             Some(12_345 + RESERVATION_SIZE)
         );
+    }
+
+    #[test]
+    fn test_counter_under_a_replaced_key_is_not_stored() {
+        let sender = Eui64([1; 8]);
+        let mut security = NwkSecurity::new(Key([0; 16]), 0);
+        security.note_inbound_frame_counter(sender, 0, 1000);
+        assert_eq!(security.inbound_network_key(sender, 0, 1000), None);
+
+        // A frame that was decrypted just before the key was replaced
+        security.replace_network_key(Key([1; 16]), 1);
+        security.note_inbound_frame_counter(sender, 0, 1001);
+
+        // The sender may start again at zero under the new key
+        assert_eq!(
+            security.inbound_network_key(sender, 1, 0),
+            Some(Key([1; 16]))
+        );
+        security.note_inbound_frame_counter(sender, 1, 0);
+        assert_eq!(security.inbound_network_key(sender, 1, 0), None);
     }
 }
