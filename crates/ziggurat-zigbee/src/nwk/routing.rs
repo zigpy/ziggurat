@@ -475,11 +475,13 @@ impl Routing {
     /// Mark every active route through the given next hop as inactive, forcing a fresh
     /// discovery on next use.
     /// Whether the active route to `destination` was learned from its many-to-one
-    /// route request.
-    pub fn is_many_to_one_route(&self, destination: Nwk) -> bool {
-        self.route_table
-            .get(&destination)
-            .is_some_and(|entry| entry.status == Status::Active && entry.many_to_one)
+    /// route request and goes through `next_hop`.
+    pub fn is_many_to_one_route_via(&self, destination: Nwk, next_hop: Nwk) -> bool {
+        self.route_table.get(&destination).is_some_and(|entry| {
+            entry.status == Status::Active
+                && entry.many_to_one
+                && entry.next_hop_address == next_hop
+        })
     }
 
     pub fn invalidate_via(&mut self, next_hop: Nwk) {

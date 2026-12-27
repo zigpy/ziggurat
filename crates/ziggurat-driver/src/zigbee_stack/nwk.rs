@@ -1113,13 +1113,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// advertised, otherwise back to the frame's originator.
     fn handle_relay_failure(&self, failed: FailedNwkUnicast, next_hop: Nwk) {
         // A failure on a route a concentrator advertised is reported to the
-        // concentrator, not to the frame's source
+        // concentrator, not to the frame's source. A frame sent straight to the
+        // concentrator while that route goes another way did not use it: the source is
+        // told, so that it can find another way
         let many_to_one = !failed.source_routed
             && self
                 .core()
                 .nib
                 .routing
-                .is_many_to_one_route(failed.destination);
+                .is_many_to_one_route_via(failed.destination, next_hop);
 
         self.invalidate_routes_via(next_hop);
 
