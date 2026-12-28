@@ -419,9 +419,11 @@ fn test_router_child_with_relayed_announcement_stays() {
     Sim::new(SEED).block_on(async {
         let (network, [_, old_parent, _], mut device) = setup(NwkDeviceType::Router).await;
 
+        // The new address shows that the announcement reached the parent
+        device.set_address(OTHER_NWK).await;
         device.announce(NEW_PARENT).await;
         SimRuntime::sleep(SETTLE).await;
 
-        assert_eq!(child_address(&network[old_parent]), Some(DEVICE_NWK));
+        assert_eq!(child_address(&network[old_parent]), Some(OTHER_NWK));
     });
 }
