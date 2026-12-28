@@ -55,8 +55,8 @@ extern "C" {
 
 /*
  Initialize and start the embedded stack. Called once, after OpenThread's instance
- and the NCP exist — there is no stop; switching the firmware back to plain-RCP use
- is an MCU reset. Idle until the first host frame arrives.
+ and the NCP exist — there is no stop. The stack reset a plain-RCP host begins with
+ takes the radio away from it. Idle until the first host frame arrives.
  */
 void ziggurat_start(void);
 

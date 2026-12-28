@@ -65,6 +65,12 @@ namespace {
 
 bool sStarted;
 
+// Whether the embedded stack drives the radio. A host that uses the firmware as a plain RCP
+// resets OpenThread's radio stack first, which takes the radio away without a callback.
+bool sOwnsRadio;
+bool sTransmitting;
+bool sEnergyScanning;
+
 otInstance *instance(void)
 {
 #if defined(ESP_PLATFORM)
@@ -135,6 +141,8 @@ void handleTxDone(otInstance *aInstance, otRadioFrame *aFrame, otRadioFrame *aAc
 
     ziggurat_tx_status status;
 
+    sTransmitting = false;
+
     switch (aError)
     {
     case OT_ERROR_NONE:
@@ -160,7 +168,14 @@ void handleTxDone(otInstance *aInstance, otRadioFrame *aFrame, otRadioFrame *aAc
 void handleEnergyScanDone(otInstance *aInstance, int8_t aMaxRssi)
 {
     OT_UNUSED_VARIABLE(aInstance);
+    sEnergyScanning = false;
     ziggurat_radio_energy_scan_done(aMaxRssi);
+}
+
+bool ownsRadio(void)
+{
+    ziggurat_glue_check_radio();
+    return sOwnsRadio;
 }
 
 int32_t status(otError aError)
@@ -561,6 +576,8 @@ extern "C" int32_t ziggurat_platform_radio_configure(const ziggurat_radio_config
     otExtAddress ext;
     otError      error = OT_ERROR_NONE;
 
+    VerifyOrExit(ownsRadio(), error = OT_ERROR_INVALID_STATE);
+
     memcpy(ext.m8, config->extended_address, sizeof(ext.m8));
 
     SuccessOrExit(error = otLinkRawSetReceiveDone(inst, handleRxDone));
@@ -581,6 +598,7 @@ extern "C" int32_t ziggurat_platform_radio_set_channel(uint8_t channel)
     otInstance *inst  = instance();
     otError     error = OT_ERROR_NONE;
 
+    VerifyOrExit(ownsRadio(), error = OT_ERROR_INVALID_STATE);
     SuccessOrExit(error = otLinkSetChannel(inst, channel));
     SuccessOrExit(error = otLinkRawReceive(inst));
 
@@ -590,25 +608,31 @@ exit:
 
 extern "C" int32_t ziggurat_platform_radio_set_promiscuous(bool promiscuous)
 {
-    return status(otLinkRawSetPromiscuous(instance(), promiscuous));
+    return ownsRadio() ? status(otLinkRawSetPromiscuous(instance(), promiscuous)) : -1;
 }
 
 extern "C" int32_t ziggurat_platform_radio_set_tx_power(int8_t dbm)
 {
-    return status(otPlatRadioSetTransmitPower(instance(), dbm));
+    // Not an error without the radio: the stack sets the power as it starts, and panics if
+    // that fails. Its client's next network start sets it again.
+    return ownsRadio() ? status(otPlatRadioSetTransmitPower(instance(), dbm)) : 0;
 }
 
 extern "C" void ziggurat_platform_radio_src_match_clear(void)
 {
     otInstance *inst = instance();
 
+    VerifyOrExit(ownsRadio());
     IgnoreError(otLinkRawSrcMatchClearShortEntries(inst));
     IgnoreError(otLinkRawSrcMatchClearExtEntries(inst));
+
+exit:
+    return;
 }
 
 extern "C" int32_t ziggurat_platform_radio_src_match_add_short(uint16_t address)
 {
-    return status(otLinkRawSrcMatchAddShortEntry(instance(), address));
+    return ownsRadio() ? status(otLinkRawSrcMatchAddShortEntry(instance(), address)) : -1;
 }
 
 extern "C" int32_t ziggurat_platform_radio_src_match_add_ext(const uint8_t *address)
@@ -616,7 +640,7 @@ extern "C" int32_t ziggurat_platform_radio_src_match_add_ext(const uint8_t *addr
     otExtAddress ext;
 
     memcpy(ext.m8, address, sizeof(ext.m8));
-    return status(otLinkRawSrcMatchAddExtEntry(instance(), &ext));
+    return ownsRadio() ? status(otLinkRawSrcMatchAddExtEntry(instance(), &ext)) : -1;
 }
 
 extern "C" int32_t ziggurat_platform_radio_transmit(const uint8_t *psdu,
@@ -631,8 +655,9 @@ extern "C" int32_t ziggurat_platform_radio_transmit(const uint8_t *psdu,
 {
     otInstance   *inst  = instance();
     otRadioFrame *frame = otLinkRawGetTransmitBuffer(inst);
+    otError       error;
 
-    if (frame == nullptr)
+    if (frame == nullptr || !ownsRadio())
     {
         return -1;
     }
@@ -649,12 +674,25 @@ extern "C" int32_t ziggurat_platform_radio_transmit(const uint8_t *psdu,
     frame->mInfo.mTxInfo.mIsSecurityProcessed  = true; // ziggurat frames arrive encrypted
     frame->mInfo.mTxInfo.mIsHeaderUpdated      = true;
 
-    return status(otLinkRawTransmit(inst, handleTxDone));
+    error         = otLinkRawTransmit(inst, handleTxDone);
+    sTransmitting = error == OT_ERROR_NONE;
+
+    return status(error);
 }
 
 extern "C" int32_t ziggurat_platform_radio_energy_scan(uint8_t channel, uint16_t duration_ms)
 {
-    return status(otLinkRawEnergyScan(instance(), channel, duration_ms, handleEnergyScanDone));
+    otError error;
+
+    if (!ownsRadio())
+    {
+        return -1;
+    }
+
+    error           = otLinkRawEnergyScan(instance(), channel, duration_ms, handleEnergyScanDone);
+    sEnergyScanning = error == OT_ERROR_NONE;
+
+    return status(error);
 }
 
 // -- lifecycle -----------------------------------------------------------------------
@@ -671,12 +709,44 @@ extern "C" void ziggurat_glue_start(void)
     sProcess = new (&sProcessRaw) ot::Tasklet(inst, handleProcess);
     sTimer   = new (&sTimerRaw) ZigguratTimer(inst, handleTimer);
 
-    // Enable link-raw up front: energy scans are radio operations that must work
-    // before any network is configured.
-    IgnoreError(otLinkRawSetReceiveDone(instance(), handleRxDone));
-
     ziggurat_start();
     sStarted = true;
+}
+
+extern "C" void ziggurat_glue_claim_radio(void)
+{
+    ziggurat_glue_check_radio();
+
+    if (!sOwnsRadio)
+    {
+        // Enable link-raw up front: energy scans are radio operations that must work
+        // before any network is configured.
+        sOwnsRadio = otLinkRawSetReceiveDone(instance(), handleRxDone) == OT_ERROR_NONE;
+    }
+}
+
+extern "C" void ziggurat_glue_check_radio(void)
+{
+    if (!sOwnsRadio || otLinkRawIsEnabled(instance()))
+    {
+        return;
+    }
+
+    sOwnsRadio = false;
+
+    // The reset also dropped the callbacks of a running transmit or scan. The stack waits
+    // for them with the radio locked, so finish both here.
+    if (sTransmitting)
+    {
+        sTransmitting = false;
+        ziggurat_radio_tx_done(ZIGGURAT_TX_STATUS_ABORTED);
+    }
+
+    if (sEnergyScanning)
+    {
+        sEnergyScanning = false;
+        ziggurat_radio_energy_scan_done(OT_RADIO_RSSI_INVALID);
+    }
 }
 
 extern "C" bool ziggurat_glue_started(void)
