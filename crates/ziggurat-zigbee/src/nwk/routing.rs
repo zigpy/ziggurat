@@ -608,6 +608,22 @@ impl Routing {
         self.route_record_table.remove(&destination).is_some()
     }
 
+    /// Remove the route records whose path starts with `first_hop`: as the last relay, or
+    /// as the destination itself. Returns the destinations they were for.
+    pub fn remove_route_records_via(&mut self, first_hop: Nwk) -> Vec<Nwk> {
+        let mut removed = Vec::new();
+
+        self.route_record_table.retain(|&destination, relays| {
+            let keep = *relays.last().unwrap_or(&destination) != first_hop;
+            if !keep {
+                removed.push(destination);
+            }
+            keep
+        });
+
+        removed
+    }
+
     /// Spec 3.6.4.8.1: a router could not deliver a frame of ours toward `destination`.
     /// The route record goes with the routing entry: it wins over the routing table, so
     /// a stale one would keep the broken path in use. Returns whether a route record

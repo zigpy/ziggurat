@@ -359,6 +359,26 @@ fn test_forget_route_to_leaves_other_destinations_alone() {
     );
 }
 
+// The first hop is the last relay, or the destination of a route without relays. A route
+// that only passes the router further on stays.
+#[test]
+fn test_remove_route_records_via_a_first_hop() {
+    let mut routing = Routing::default();
+    routing.restore_route_record(ROUTER, vec![]);
+    routing.restore_route_record(DEVICE, vec![NEIGHBOR, ROUTER]);
+    routing.restore_route_record(OTHER_DEVICE, vec![ROUTER, NEIGHBOR]);
+
+    let removed = routing.remove_route_records_via(ROUTER);
+
+    assert_eq!(removed, [DEVICE, ROUTER]);
+    assert_eq!(routing.route_record(ROUTER), None);
+    assert_eq!(routing.route_record(DEVICE), None);
+    assert_eq!(
+        routing.route_record(OTHER_DEVICE),
+        Some(&[ROUTER, NEIGHBOR][..])
+    );
+}
+
 /// A frame of ours wants a route to `DEVICE`. Returns whether that starts a discovery.
 fn want(routing: &mut Routing, now: Instant, attempts: u8) -> bool {
     routing
