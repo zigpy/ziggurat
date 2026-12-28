@@ -191,6 +191,9 @@ impl SimRadio {
     /// without a later await, so that no new ACK slips in before it.
     async fn wait_for_ack_end(&self) {
         loop {
+            // A frame that ends right now may still need its ACK
+            self.medium.run_due_events();
+
             let end = self.medium.medium(|medium| medium.ack_end(self.id));
             if executor::now() >= end {
                 return;
