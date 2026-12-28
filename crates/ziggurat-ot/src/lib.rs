@@ -51,11 +51,20 @@ mod target {
     pub const PLATFORM_INFO: &str = "ESP-IDF";
 }
 
+#[cfg(test)]
+mod target {
+    pub const PLATFORM_INFO: &str = "test";
+}
+
 use target::PLATFORM_INFO;
 
 mod crypto;
 mod link_ops;
+// The tests have no panic handler, the only caller of `ziggurat_platform_panic`
+#[cfg_attr(test, allow(dead_code))]
 mod platform;
+#[cfg(test)]
+mod tests;
 mod time_driver;
 
 use alloc::boxed::Box;
@@ -77,8 +86,10 @@ use ziggurat_zigbee::zcl::application::Application;
 
 use link_ops::LINK_OPS;
 
-/// Complete inbound request lines from the host tunnel.
-const INBOUND_DEPTH: usize = 16;
+/// Complete inbound request lines from the host tunnel. A full queue drops the next
+/// request without a reply, and a scan holds up every request behind it for seconds. So
+/// there is room for the client's 32 concurrent sends, next to its other requests.
+const INBOUND_DEPTH: usize = 64;
 static INBOUND: Channel<CriticalSectionRawMutex, Vec<u8>, INBOUND_DEPTH> = Channel::new();
 
 /// NCP buffer space became available; retry a failed `ziggurat_platform_host_send`.
