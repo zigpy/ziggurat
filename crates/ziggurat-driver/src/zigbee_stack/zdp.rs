@@ -10,6 +10,7 @@ use ziggurat_zigbee::nwk::frame::{
     BROADCAST_ALL_ROUTERS_AND_COORDINATOR, BROADCAST_RX_ON_WHEN_IDLE, NwkFrame, is_broadcast,
 };
 
+use ziggurat_zigbee::nwk::security::Authenticated;
 use ziggurat_zigbee::zdp::nwk_update::{self, NwkUpdate};
 use ziggurat_zigbee::zdp::{
     DeviceAnnce, MgmtBindReq, MgmtBindRsp, MgmtLeaveReq, MgmtLeaveRsp, MgmtLqiReq, MgmtLqiRsp,
@@ -42,6 +43,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     pub(super) fn handle_zdp_frame(
         &self,
         nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
         aps_frame: &ApsDataFrame,
         aps_security: Option<Eui64>,
         passthrough_zcl_zdo: bool,
@@ -81,7 +83,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         if passthrough_zcl_zdo {
             match cluster_id {
                 // These are always handled by the stack
-                Ok(ZdpClusterId::DeviceAnnce) => self.handle_device_annce(nwk_frame, aps_frame),
+                Ok(ZdpClusterId::DeviceAnnce) => {
+                    self.handle_device_annce(nwk_frame, authenticated, aps_frame);
+                }
                 Ok(ZdpClusterId::ParentAnnce) => self.handle_parent_annce(nwk_frame, aps_frame),
                 Ok(ZdpClusterId::ParentAnnceRsp) => {
                     self.handle_parent_annce_rsp(nwk_frame, aps_frame)
@@ -95,7 +99,9 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         } else {
             match cluster_id {
                 // These are always handled by the stack
-                Ok(ZdpClusterId::DeviceAnnce) => self.handle_device_annce(nwk_frame, aps_frame),
+                Ok(ZdpClusterId::DeviceAnnce) => {
+                    self.handle_device_annce(nwk_frame, authenticated, aps_frame);
+                }
                 Ok(ZdpClusterId::ParentAnnce) => self.handle_parent_annce(nwk_frame, aps_frame),
                 Ok(ZdpClusterId::ParentAnnceRsp) => {
                     self.handle_parent_annce_rsp(nwk_frame, aps_frame)
@@ -585,7 +591,12 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// map is refreshed; any other device mapped to the announced network address is
     /// stale and forgotten. Full address conflict resolution (3.6.1.10.3) is not
     /// implemented yet.
-    fn handle_device_annce(&self, nwk_frame: &NwkFrame, aps_frame: &ApsDataFrame) {
+    fn handle_device_annce(
+        &self,
+        nwk_frame: &NwkFrame,
+        authenticated: &Authenticated,
+        aps_frame: &ApsDataFrame,
+    ) {
         let source = nwk_frame.nwk_header.source;
 
         let (_tsn, annce) = match DeviceAnnce::deserialize(&aps_frame.asdu) {
@@ -607,6 +618,13 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .nib
             .address_map
             .claim(annce.ieee_addr, annce.nwk_addr);
+
+        // Spec 3.6.2.3: an end device sends its broadcasts to its parent alone (spec
+        // 3.6.6), so an announcement of our child that another device relayed to us
+        // means that the child has a new parent
+        if authenticated.sender() != annce.ieee_addr {
+            self.forget_child_announced_elsewhere(annce.ieee_addr);
+        }
 
         // A child of ours confirming an address change (e.g. after conflict
         // resolution) must keep its neighbor entry in sync, or its new address

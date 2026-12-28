@@ -132,6 +132,26 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         }
     }
 
+    /// Drop our end device child after it announced itself through another router. The
+    /// announcement doesn't tell which router is its new parent. A router child sends
+    /// its broadcasts to every neighbor, so a relayed copy says nothing about it.
+    pub(super) fn forget_child_announced_elsewhere(&self, eui64: Eui64) {
+        let mut core = self.core();
+        let neighbors = &mut core.nib.neighbors;
+        if neighbors.end_device_child_nwk(eui64).is_none() {
+            return;
+        }
+        let removed = neighbors.take_child(eui64);
+        drop(core);
+
+        if let Some(nwk) = removed {
+            tracing::info!("Child {eui64:?} ({nwk:?}) has a new parent");
+
+            self.drop_indirect_transactions(Some(eui64), nwk);
+            self.core().nib.routing.remove_route(nwk);
+        }
+    }
+
     pub(super) fn maybe_age_neighbors(&self) {
         // Spec 3.6.4.4.4: link costs reset once `router_age_limit` link status frames
         // in a row are missed. Wait one extra period, so a frame that arrives a little
