@@ -40,6 +40,10 @@ esp-idf = ["dep:riscv"]
 # Nordic nRF52 (firmwares/nrf52840): allocate from the RAM ot-nrf528xx leaves unused.
 nrf52 = ["dep:cortex-m", "dep:embedded-alloc"]
 
+[dev-dependencies]
+# The host's critical section, for the tests.
+critical-section = { version = "1", features = ["std"] }
+
 [build-dependencies]
 cbindgen = "0.29"
 
