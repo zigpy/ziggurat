@@ -113,6 +113,9 @@ void NcpBase::VendorHandleFrameRemovedFromNcpBuffer(Spinel::Buffer::FrameTag aFr
 
     if (ziggurat_glue_started())
     {
+        // The answer to a stack reset is a frame too, and it leaves the buffer before the
+        // host sees it
+        ziggurat_glue_check_radio();
         ziggurat_host_send_ready();
     }
 }
@@ -135,8 +138,10 @@ otError NcpBase::VendorSetPropertyHandler(spinel_prop_key_t aPropKey)
 
         SuccessOrExit(error = mDecoder.ReadDataWithLen(data, len));
         // Start the embedded stack on first use (idempotent), then tunnel the frame.
-        // The stack stays started until a reset; a plain-RCP host never writes here.
+        // The stack stays started until the MCU resets; a plain-RCP host never writes here,
+        // and its stack reset takes the radio away from the embedded stack.
         ziggurat_glue_start();
+        ziggurat_glue_claim_radio();
         ziggurat_host_frame(data, len);
         break;
     }
