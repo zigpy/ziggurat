@@ -7,7 +7,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::pending;
 use core::pin::pin;
-use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
 
 use futures::future::{Either, select};
@@ -30,6 +30,9 @@ const SUBSCRIPTION_DEPTH: usize = 64;
 
 /// The transmit power in dBm of a radio no network set one for.
 const DEFAULT_TX_POWER: i8 = 8;
+
+/// The channel of a radio on no network.
+const OFF_NETWORK_CHANNEL: u8 = 11;
 
 #[derive(Error, Debug)]
 pub enum StartError {
@@ -95,6 +98,9 @@ pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
     // stack: scans and joins send too. So it is held here, and a stack programs it again
     // after a radio reset.
     tx_power: Arc<Mutex<i8>>,
+    /// The radio may have a network's addresses, and ACK frames to them. Set at first
+    /// too: an RCP keeps those an earlier process gave it. Only `run` changes it.
+    radio_on_network: AtomicBool,
     /// Every stack's network events, for every subscriber.
     bus: Arc<Bus>,
 }
@@ -123,6 +129,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             stack: Mutex::new(None),
             mac_sequence_number: Arc::new(AtomicU8::new(mac_sequence_number[0])),
             tx_power: Arc::new(Mutex::new(DEFAULT_TX_POWER)),
+            radio_on_network: AtomicBool::new(true),
             bus,
         }
     }
@@ -179,8 +186,8 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         self.request(Command::Start).await
     }
 
-    /// Stop any network completely, then clear the radio's frame-pending table. The
-    /// NVRAM keeps the network: a node with durable storage starts it again at boot.
+    /// Stop any network completely, and take the radio off it. The NVRAM keeps the
+    /// network: a node with durable storage starts it again at boot.
     pub async fn shutdown(&self) -> Result<(), RadioError> {
         self.request(Command::Shutdown).await
     }
@@ -241,7 +248,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
                     // The stack already told its neighbors
                     tracing::info!("Leaving the network on request");
                     if let Err(e) = self.stop_and_erase(false).await {
-                        tracing::warn!("Failed to clear the frame-pending table: {e}");
+                        tracing::warn!("Failed to program the radio after the stop: {e}");
                     }
                     continue;
                 }
@@ -302,8 +309,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
                     let result = if self.stack().is_some() {
                         Err(CaptureError::NetworkRunning)
                     } else {
-                        self.radio
-                            .reconfigure(&capture_config(channel))
+                        self.program_off_network(&off_network_config(channel, true))
                             .await
                             .map_err(CaptureError::from)
                     };
@@ -385,6 +391,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         let bus = self.bus.clone();
         stack.spawn_notifier(move |notification| bus.publish(notification));
 
+        self.radio_on_network.store(true, Ordering::Relaxed);
         let started = match stack.start_network().await {
             Ok(()) => stack
                 .spawn_tracked(|arc_self| async move {
@@ -396,6 +403,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         if let Err(e) = started {
             // Gives the NVRAM back
             stack.shutdown().await;
+            self.abandon_network().await;
             return Err(e.into());
         }
         *self.stack.lock() = Some(stack.clone());
@@ -422,14 +430,42 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         self.radio.set_tx_power(DEFAULT_TX_POWER).await
     }
 
-    /// Stop any network completely, then clear the radio's frame-pending table.
+    /// Stop any network completely, and take the radio off it.
     async fn stop_stack(&self) -> Result<(), RadioError> {
         let stack = self.stack.lock().take();
         if let Some(stack) = stack {
             stack.shutdown().await;
         }
 
-        self.radio.set_frame_pending_table(&[], &[]).await
+        self.take_radio_off_network().await
+    }
+
+    /// Give the radio the addresses of no device. It ACKs frames to its addresses by
+    /// itself: with a network's still set, the neighbors and children there would take us
+    /// for alive.
+    async fn take_radio_off_network(&self) -> Result<(), RadioError> {
+        if !self.radio_on_network.load(Ordering::Relaxed) {
+            // The radio may be capturing, so its other settings stay
+            return self.radio.set_frame_pending_table(&[], &[]).await;
+        }
+
+        self.program_off_network(&off_network_config(OFF_NETWORK_CHANNEL, false))
+            .await
+    }
+
+    /// Program the radio with a `config` that has no network's addresses.
+    async fn program_off_network(&self, config: &RadioConfig) -> Result<(), RadioError> {
+        self.radio.reconfigure(config).await?;
+        self.radio_on_network.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Take the radio off a network that did not start or was not joined. If that fails,
+    /// the next stop tries again.
+    async fn abandon_network(&self) {
+        if let Err(e) = self.take_radio_off_network().await {
+            tracing::warn!("Failed to take the radio off the network: {e}");
+        }
     }
 
     /// The NVRAM, while no stack holds it.
@@ -454,14 +490,19 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
 
         let ieee_address = config.ieee_address;
         let tc_link_key = config.tc_link_key.clone();
-        let joined = crate::steering::steer::<P, R>(
+        self.radio_on_network.store(true, Ordering::Relaxed);
+        let steered = crate::steering::steer::<P, R>(
             &self.radio,
             &self.mac_sequence_number,
             config,
             &Tunables::default(),
         )
-        .await?
-        .map_err(SteerError::Steering)?;
+        .await;
+        if !matches!(steered, Ok(Ok(_))) {
+            // An attempt that got an address had programmed it
+            self.abandon_network().await;
+        }
+        let joined = steered?.map_err(SteerError::Steering)?;
 
         let tx_power = *self.tx_power.lock();
         for entry in crate::steering::persisted(&joined, ieee_address, tc_link_key, tx_power) {
@@ -473,6 +514,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
             Err(e) => {
                 // Without its parent and key exchange, the network must not start later
                 self.erase_network().await;
+                self.abandon_network().await;
                 return Err(e.into());
             }
         };
@@ -515,16 +557,15 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
     }
 }
 
-/// Radio programming for promiscuous capture: receive every frame on `channel`, no
-/// PAN/address filtering, no network required. Dummy addresses since nothing is
-/// addressed to us.
-const fn capture_config(channel: u8) -> RadioConfig {
+/// Radio programming without a network, on `channel`: the addresses are those of no
+/// device, so the radio ACKs nothing. A capture is `promiscuous`, to receive every frame.
+const fn off_network_config(channel: u8, promiscuous: bool) -> RadioConfig {
     RadioConfig {
         channel,
         short_address: Nwk(0xFFFF),
         extended_address: Eui64([0; 8]),
         pan_id: PanId(0xFFFF),
-        promiscuous: true,
+        promiscuous,
         rx_on_when_idle: true,
         frame_pending_short: Vec::new(),
         frame_pending_extended: Vec::new(),
