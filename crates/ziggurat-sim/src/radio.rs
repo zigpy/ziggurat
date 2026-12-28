@@ -7,6 +7,7 @@
 // frames to the driver.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -111,6 +112,8 @@ pub struct SimRadio {
     eui64: Eui64,
     port: Arc<Port>,
     resets: Subscribers<ResetEvent>,
+    /// How many of the next configurations fail
+    failing_configurations: AtomicUsize,
     /// One transmit or energy scan at a time
     busy: AsyncMutex<()>,
     exclusive: AsyncMutex<()>,
@@ -144,6 +147,7 @@ impl SimRadio {
             eui64,
             port,
             resets: Subscribers::new(),
+            failing_configurations: AtomicUsize::new(0),
             busy: AsyncMutex::new(()),
             exclusive: AsyncMutex::new(()),
         })
@@ -157,6 +161,16 @@ impl SimRadio {
     pub fn power_off(&self) {
         self.medium
             .medium(|medium| medium.reset(executor::now(), self.id));
+    }
+
+    /// Let the next `count` configurations fail, as when the radio does not answer.
+    pub fn fail_configurations(&self, count: usize) {
+        self.failing_configurations.store(count, Ordering::Relaxed);
+    }
+
+    /// How many of the next configurations still fail.
+    pub fn failing_configurations(&self) -> usize {
+        self.failing_configurations.load(Ordering::Relaxed)
     }
 
     fn start_operation(&self, channel: u8) -> Operation<'_> {
@@ -326,6 +340,16 @@ impl RadioPhy for SimRadio {
     }
 
     async fn reconfigure(&self, config: &RadioConfig) -> Result<(), RadioError> {
+        let fails = self
+            .failing_configurations
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok();
+        if fails {
+            return Err(RadioError::Timeout);
+        }
+
         self.medium
             .medium(|medium| medium.configure(executor::now(), self.id, config));
         Ok(())

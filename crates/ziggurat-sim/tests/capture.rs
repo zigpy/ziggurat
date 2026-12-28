@@ -1,4 +1,5 @@
-//! With no network running, a radio reset ends no capture and loses no transmit power.
+//! With no network running, a capture goes on after a radio reset, and a join sends at
+//! the transmit power set before it.
 
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use ziggurat_driver::ziggurat_ieee_802154::types::Nwk;
 use ziggurat_driver::ziggurat_nwk_join::{ChannelMask, SteeringConfig};
 use ziggurat_phy::{RadioPhy, Receiver};
 use ziggurat_runtime::runtime::Runtime;
-use ziggurat_sim::network::{CHANNEL, SCAN_DURATION};
+use ziggurat_sim::network::{CHANNEL, SCAN_DURATION, TX_POWER};
 use ziggurat_sim::topology::Params;
 use ziggurat_sim::{Network, Sim, SimRuntime, init_logging};
 
@@ -16,8 +17,8 @@ const RSSI: f64 = -60.0;
 /// Several link status periods, each with a frame from the router and the coordinator
 const LISTEN: Duration = Duration::from_secs(60);
 
-#[test]
-fn test_capture_goes_on_after_a_radio_reset() {
+/// Reset the radio during a capture, and let it fail the next `failures` configurations.
+fn reset_during_a_capture(failures: usize) {
     init_logging();
 
     Sim::new(SEED).block_on(async {
@@ -39,7 +40,23 @@ fn test_capture_goes_on_after_a_radio_reset() {
             .await
             .expect("the capture has a frame before the reset");
 
+        sniffer.radio.fail_configurations(failures);
         sniffer.radio.reset().await.unwrap();
+
+        // Commands are carried out between two attempts. Without a failure no command is
+        // sent, as it would wake `run`, which the reset has to do by itself.
+        if failures > 0 {
+            SimRuntime::sleep(Duration::from_millis(100)).await;
+            SimRuntime::timeout(
+                Duration::from_millis(100),
+                sniffer.act(sniffer.ziggurat.set_tx_power(TX_POWER)),
+            )
+            .await
+            .expect("the command does not wait for the capture")
+            .unwrap();
+            assert!(sniffer.radio.failing_configurations() > 0);
+        }
+
         // Frames received before the reset may still be queued
         while SimRuntime::timeout(Duration::ZERO, frames.recv())
             .await
@@ -50,6 +67,16 @@ fn test_capture_goes_on_after_a_radio_reset() {
             .await
             .expect("the capture has a frame after the reset");
     });
+}
+
+#[test]
+fn test_capture_goes_on_after_a_radio_reset() {
+    reset_during_a_capture(0);
+}
+
+#[test]
+fn test_capture_goes_on_once_the_radio_answers_again() {
+    reset_during_a_capture(3);
 }
 
 #[test]
