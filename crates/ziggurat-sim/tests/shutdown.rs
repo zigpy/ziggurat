@@ -1,5 +1,6 @@
 //! A node that stopped its network, or failed to join one, takes its radio off it.
 
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use ziggurat_driver::zigbee_stack::WELL_KNOWN_LINK_KEY;
@@ -7,7 +8,7 @@ use ziggurat_driver::ziggurat::SteerError;
 use ziggurat_driver::ziggurat_ieee_802154::types::{Key, Nwk};
 use ziggurat_driver::ziggurat_nwk_join::{ChannelMask, SteeringConfig};
 use ziggurat_ieee_802154::{Ieee802154Address, Ieee802154Frame, Psdu};
-use ziggurat_phy::{RadioError, RadioPhy, TxFrame, TxResult};
+use ziggurat_phy::{RadioError, RadioPhy, Receiver, TxFrame, TxResult};
 use ziggurat_runtime::runtime::Runtime;
 use ziggurat_sim::network::{CHANNEL, SCAN_DURATION};
 use ziggurat_sim::topology::Params;
@@ -18,6 +19,9 @@ const RSSI: f64 = -60.0;
 const ROUTER_NWK: Nwk = Nwk(0x1234);
 const SETTLE: Duration = Duration::from_secs(10);
 const JOIN_WINDOW: u64 = 600;
+const CHANNELS: RangeInclusive<u8> = 11..=26;
+/// Long enough for a coordinator to send a link status.
+const LINK_STATUS_WAIT: Duration = Duration::from_secs(60);
 
 /// The last frame `sender` sent to a short address with a MAC ACK asked for, of those
 /// recorded since the last call.
@@ -37,25 +41,34 @@ fn last_unicast(network: &Network, sender: &SimNode) -> Psdu {
         .psdu
 }
 
-/// Send `psdu` again, and return whether a radio ACKed it.
-async fn repeat(sender: &SimNode, psdu: &Psdu) -> TxResult {
-    sender
-        .radio
-        .transmit(TxFrame {
-            psdu: psdu.clone(),
-            channel: None,
-            csma_ca: true,
-            max_frame_retries: 3,
-            max_csma_backoffs: 4,
-            security_processed: true,
-            tx_at: None,
-        })
-        .await
-        .unwrap()
+/// Send `psdu` again on every channel, and return whether a radio ACKed it. On the
+/// network's channel alone, a radio that was only retuned would pass for one without the
+/// addresses.
+async fn repeat(sender: &SimNode, psdu: &Psdu) -> bool {
+    let mut acked = false;
+
+    for channel in CHANNELS {
+        let result = sender
+            .radio
+            .transmit(TxFrame {
+                psdu: psdu.clone(),
+                channel: Some(channel),
+                csma_ca: true,
+                max_frame_retries: 3,
+                max_csma_backoffs: 4,
+                security_processed: true,
+                tx_at: None,
+            })
+            .await
+            .unwrap();
+        acked |= result == TxResult::Acked;
+    }
+
+    acked
 }
 
-/// Run `stop` on a router and return what a frame repeated to it before and after gets.
-fn stop_router(stop: impl AsyncFnOnce(&SimNode) -> Result<(), RadioError>) -> [TxResult; 2] {
+/// Run `stop` on a router and return whether it ACKs a repeated frame before and after.
+fn stop_router(stop: impl AsyncFnOnce(&SimNode) -> Result<(), RadioError>) -> [bool; 2] {
     init_logging();
 
     Sim::new(SEED).block_on(async {
@@ -82,19 +95,19 @@ fn stop_router(stop: impl AsyncFnOnce(&SimNode) -> Result<(), RadioError>) -> [T
 #[test]
 fn test_radio_acks_nothing_after_a_shutdown() {
     let acks = stop_router(async |node| node.act(node.ziggurat.shutdown()).await);
-    assert_eq!(acks, [TxResult::Acked, TxResult::NoAck]);
+    assert_eq!(acks, [true, false]);
 }
 
 #[test]
 fn test_radio_acks_nothing_after_a_leave() {
     let acks = stop_router(async |node| node.act(node.ziggurat.leave()).await);
-    assert_eq!(acks, [TxResult::Acked, TxResult::NoAck]);
+    assert_eq!(acks, [true, false]);
 }
 
 #[test]
 fn test_radio_acks_nothing_after_a_factory_reset() {
     let acks = stop_router(async |node| node.act(node.ziggurat.factory_reset()).await);
-    assert_eq!(acks, [TxResult::Acked, TxResult::NoAck]);
+    assert_eq!(acks, [true, false]);
 }
 
 #[test]
@@ -132,6 +145,29 @@ fn test_radio_acks_nothing_after_a_failed_join() {
         assert!(matches!(steered, Err(SteerError::Steering(_))));
 
         let psdu = last_unicast(&network, coordinator);
-        assert_eq!(repeat(coordinator, &psdu).await, TxResult::NoAck);
+        assert!(!repeat(coordinator, &psdu).await);
+    });
+}
+
+#[test]
+fn test_shutdown_without_a_network_keeps_a_capture() {
+    init_logging();
+
+    Sim::new(SEED).block_on(async {
+        let mut network = Network::new(Params::default());
+        let coordinator = network.add_coordinator("coordinator");
+        let sniffer = network.add_unjoined("sniffer");
+        network.medium.change_topology(|topology| {
+            topology.link(coordinator, sniffer, RSSI);
+        });
+        network.start().await;
+
+        let sniffer = &network[sniffer];
+        let mut capture = sniffer.ziggurat.capture(CHANNEL).await.unwrap();
+        // From another client: a client's own shutdown ends its capture
+        sniffer.act(sniffer.ziggurat.shutdown()).await.unwrap();
+
+        let captured = SimRuntime::timeout(LINK_STATUS_WAIT, capture.recv()).await;
+        assert!(matches!(captured, Ok(Some(_))));
     });
 }
