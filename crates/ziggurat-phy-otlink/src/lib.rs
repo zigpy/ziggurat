@@ -138,6 +138,33 @@ pub fn deliver_energy_result(max_rssi_dbm: i8) {
 /// Serializes access to the shared radio and tracks the last applied configuration.
 struct RadioState {
     config: Option<RadioConfig>,
+    /// The operation submitted last, until its completion is taken. Its caller may have
+    /// stopped waiting for it.
+    pending: Option<Operation>,
+}
+
+/// An operation OpenThread completes later.
+enum Operation {
+    Transmit,
+    EnergyScan,
+}
+
+impl RadioState {
+    /// Wait out an operation whose caller stopped waiting. To be called before anything
+    /// that sends, scans or restarts the receiver: OpenThread may refuse that meanwhile,
+    /// or drop the operation without completing it.
+    async fn settle(&mut self) {
+        match self.pending {
+            Some(Operation::Transmit) => {
+                TX_COMPLETE.wait().await;
+            }
+            Some(Operation::EnergyScan) => {
+                ENERGY_COMPLETE.wait().await;
+            }
+            None => {}
+        }
+        self.pending = None;
+    }
 }
 
 pub struct OtLinkPhy {
@@ -152,14 +179,18 @@ impl OtLinkPhy {
     pub const fn new(ops: &'static dyn LinkOps) -> Self {
         Self {
             ops,
-            state: AsyncMutex::new(RadioState { config: None }),
+            state: AsyncMutex::new(RadioState {
+                config: None,
+                pending: None,
+            }),
             exclusive: AsyncMutex::new(()),
         }
     }
 
     async fn transmit_inner(&self, frame: &TxFrame) -> Result<TxResult, RadioError> {
         // Hold the radio lock across the completion wait: one transmit in flight.
-        let _state = self.state.lock().await;
+        let mut state = self.state.lock().await;
+        state.settle().await;
         let orig_channel = CURRENT_CHANNEL.load(Ordering::Relaxed);
         TX_COMPLETE.reset();
         self.ops.transmit(
@@ -171,7 +202,10 @@ impl OtLinkPhy {
             frame.max_csma_backoffs,
             frame.tx_at,
         )?;
-        Ok(TX_COMPLETE.wait().await)
+        state.pending = Some(Operation::Transmit);
+        let result = TX_COMPLETE.wait().await;
+        state.pending = None;
+        Ok(result)
     }
 }
 
@@ -209,7 +243,8 @@ pub struct OtLinkExclusive<'a> {
 
 impl ExclusiveRadio for OtLinkExclusive<'_> {
     async fn set_channel(&self, channel: u8) -> Result<(), RadioError> {
-        let _state = self.phy.state.lock().await;
+        let mut state = self.phy.state.lock().await;
+        state.settle().await;
         CURRENT_CHANNEL.store(channel, Ordering::Relaxed);
         self.phy.ops.set_channel(channel)
     }
@@ -242,6 +277,7 @@ impl RadioPhy for OtLinkPhy {
 
     async fn reconfigure(&self, config: &RadioConfig) -> Result<(), RadioError> {
         let mut state = self.state.lock().await;
+        state.settle().await;
         CURRENT_CHANNEL.store(config.channel, Ordering::Relaxed);
         self.ops
             .set_frame_pending_table(&config.frame_pending_short, &config.frame_pending_extended)?;
@@ -274,10 +310,13 @@ impl RadioPhy for OtLinkPhy {
     }
 
     async fn energy_detect(&self, channel: u8, duration: Duration) -> Result<i8, RadioError> {
-        let _state = self.state.lock().await;
+        let mut state = self.state.lock().await;
+        state.settle().await;
         ENERGY_COMPLETE.reset();
         self.ops.energy_scan(channel, duration)?;
+        state.pending = Some(Operation::EnergyScan);
         let rssi = ENERGY_COMPLETE.wait().await;
+        state.pending = None;
         // Return the receiver to the home channel; OT leaves the radio wherever the
         // scan ended. Skip when no network has been configured yet (channel 0).
         let home = CURRENT_CHANNEL.load(Ordering::Relaxed);

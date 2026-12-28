@@ -571,7 +571,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         *capture_change = Some(CaptureChange::Stop);
 
         if let Err(e) = self.ziggurat().shutdown().await {
-            tracing::warn!("Failed to clear the frame-pending table: {e}");
+            tracing::warn!("Failed to program the radio after the stop: {e}");
             return Err(Status::RadioError.into());
         }
 
@@ -587,7 +587,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         *capture_change = Some(CaptureChange::Stop);
 
         if let Err(e) = self.ziggurat().leave().await {
-            tracing::warn!("Failed to clear the frame-pending table: {e}");
+            tracing::warn!("Failed to program the radio after the stop: {e}");
             return Err(Status::RadioError.into());
         }
 
@@ -620,7 +620,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Session<'_, P,
         *capture_change = Some(CaptureChange::Stop);
 
         if let Err(e) = self.ziggurat().factory_reset().await {
-            tracing::warn!("Failed to clear the frame-pending table: {e}");
+            tracing::warn!("Failed to program the radio after the stop: {e}");
             return Err(Status::RadioError.into());
         }
 
