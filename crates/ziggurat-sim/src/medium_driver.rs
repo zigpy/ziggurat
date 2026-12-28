@@ -75,22 +75,25 @@ impl MediumDriver {
         end
     }
 
-    /// Run the medium's events as they fall due, and hand their outputs to the radios. The
-    /// network spawns it once; it never returns.
+    /// Run the medium's events that are due, and hand their outputs to the radios.
+    pub(crate) fn run_due_events(&self) {
+        let now = executor::now();
+        let outputs = executor::rng(|rng| self.medium.lock().handle_events(now, rng));
+
+        let ports = self.ports.lock();
+        for output in outputs {
+            match output {
+                Output::Received(node, frame) => ports[node.0].rx.push(&frame),
+                Output::Acked(node) => ports[node.0].ack.notify_one(),
+            }
+        }
+    }
+
+    /// Run the medium's events as they fall due. The network spawns it once; it never
+    /// returns.
     pub async fn run(&self) {
         loop {
-            let now = executor::now();
-            let outputs = executor::rng(|rng| self.medium.lock().handle_events(now, rng));
-
-            {
-                let ports = self.ports.lock();
-                for output in outputs {
-                    match output {
-                        Output::Received(node, frame) => ports[node.0].rx.push(&frame),
-                        Output::Acked(node) => ports[node.0].ack.notify_one(),
-                    }
-                }
-            }
+            self.run_due_events();
 
             let next = self.medium.lock().next_event();
             match next {
