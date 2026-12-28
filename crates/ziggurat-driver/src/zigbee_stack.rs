@@ -1414,6 +1414,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                     let passthrough_zcl_zdo = !self.core().descriptors.has_endpoints();
                     self.handle_zdp_frame(
                         &nwk_frame,
+                        &authenticated,
                         &aps_frame,
                         aps_source_eui64,
                         passthrough_zcl_zdo,
