@@ -14,11 +14,11 @@ use futures::future::{Either, select};
 use thiserror::Error;
 use ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
 use ziggurat_nwk_join::{SteeringConfig, SteeringError};
-use ziggurat_phy::{RadioConfig, RadioError, RadioPhy};
+use ziggurat_phy::{RadioConfig, RadioError, RadioPhy, Receiver};
 use ziggurat_zigbee::constants::MIN_COMMISSIONING_TIME;
 use ziggurat_zigbee::zcl::application::Application;
 
-use crate::runtime::Runtime;
+use crate::runtime::{RtInstant, Runtime};
 use crate::sync::{Mutex, Notify};
 use crate::zigbee_stack::{
     KeyExchangeError, Nvram, Persisted, ShutDown, StackError, Tunables, ZigbeeNotification,
@@ -30,6 +30,9 @@ const SUBSCRIPTION_DEPTH: usize = 64;
 
 /// The transmit power in dBm of a radio no network set one for.
 const DEFAULT_TX_POWER: i8 = 8;
+
+/// How long to wait before programming a capture again when the radio did not take it.
+const CAPTURE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Error, Debug)]
 pub enum StartError {
@@ -92,8 +95,8 @@ pub struct Ziggurat<P: RadioPhy, R: Runtime, N: Nvram> {
     // the MAC standard asks.
     mac_sequence_number: Arc<AtomicU8>,
     // The transmit power is a network setting, but the radio uses it with or without a
-    // stack: scans and joins send too. So it is held here, and a stack programs it again
-    // after a radio reset.
+    // stack: scans and joins send too. So it is held here. A stack programs it again
+    // after a radio reset, and a join before it sends.
     tx_power: Arc<Mutex<i8>>,
     /// Every stack's network events, for every subscriber.
     bus: Arc<Bus>,
@@ -225,19 +228,48 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
 
     /// Carry out the commands in the order they came, each to its end before the next
     /// begins, and stop and erase the network when a remote device makes the running
-    /// stack leave it. The platform spawns it once; it never returns.
+    /// stack leave it. After a radio reset, program a capture again; a running stack
+    /// programs its network itself. The platform spawns it once; it never returns.
     pub async fn run(&self) {
+        let mut capture: Option<Capture<P, R>> = None;
+
         loop {
             let stack = self.stack();
-            let leave_requested = async {
-                match &stack {
-                    Some(stack) => stack.leave_requested().await,
-                    None => pending().await,
+            if stack.is_some() {
+                // It took the radio over
+                capture = None;
+            }
+
+            let wake = {
+                let leave_requested = pin!(async {
+                    match &stack {
+                        Some(stack) => stack.leave_requested().await,
+                        None => pending().await,
+                    }
+                });
+                let capture_lost = pin!(async {
+                    match &mut capture {
+                        Some(capture) => capture.lost().await,
+                        None => pending().await,
+                    }
+                });
+                let unasked = select(leave_requested, capture_lost);
+
+                match select(pin!(self.commands.recv()), unasked).await {
+                    Either::Left((command, _)) => Wake::Command(command),
+                    Either::Right((Either::Left(((), _)), _)) => Wake::LeaveRequested,
+                    Either::Right((Either::Right(((), _)), _)) => Wake::CaptureLost,
                 }
             };
-            let command = match select(pin!(self.commands.recv()), pin!(leave_requested)).await {
-                Either::Left((command, _)) => command,
-                Either::Right(((), _)) => {
+            let command = match wake {
+                Wake::Command(command) => command,
+                Wake::CaptureLost => {
+                    if let Some(capture) = &mut capture {
+                        capture.program(&self.radio).await;
+                    }
+                    continue;
+                }
+                Wake::LeaveRequested => {
                     // The stack already told its neighbors
                     tracing::info!("Leaving the network on request");
                     if let Err(e) = self.stop_and_erase(false).await {
@@ -302,10 +334,17 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
                     let result = if self.stack().is_some() {
                         Err(CaptureError::NetworkRunning)
                     } else {
-                        self.radio
-                            .reconfigure(&capture_config(channel))
-                            .await
-                            .map_err(CaptureError::from)
+                        // Opened first, so that no later reset is missed
+                        let resets = self.radio.subscribe_reset();
+                        let programmed = self.radio.reconfigure(&capture_config(channel)).await;
+                        if programmed.is_ok() {
+                            capture = Some(Capture {
+                                channel,
+                                resets,
+                                retry_at: None,
+                            });
+                        }
+                        programmed.map_err(CaptureError::from)
                     };
                     reply.send(result);
                 }
@@ -452,6 +491,10 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         // Nothing of an earlier network may carry over into the one we join
         self.erase_network().await;
 
+        // A radio that reset with no stack running lost its power
+        let tx_power = *self.tx_power.lock();
+        self.radio.set_tx_power(tx_power).await?;
+
         let ieee_address = config.ieee_address;
         let tc_link_key = config.tc_link_key.clone();
         let joined = crate::steering::steer::<P, R>(
@@ -463,7 +506,6 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         .await?
         .map_err(SteerError::Steering)?;
 
-        let tx_power = *self.tx_power.lock();
         for entry in crate::steering::persisted(&joined, ieee_address, tc_link_key, tx_power) {
             self.commit(entry).await;
         }
@@ -504,7 +546,7 @@ impl<P: RadioPhy, R: Runtime<Spawner: Clone>, N: Nvram + 'static> Ziggurat<P, R,
         self.radio.hw_eui64().await
     }
 
-    /// Reset the radio. A running stack reprograms it.
+    /// Reset the radio. A running stack programs it again, and `run` a capture.
     pub async fn reset_radio(&self) -> Result<(), RadioError> {
         self.radio.reset().await
     }
@@ -528,6 +570,55 @@ const fn capture_config(channel: u8) -> RadioConfig {
         rx_on_when_idle: true,
         frame_pending_short: Vec::new(),
         frame_pending_extended: Vec::new(),
+    }
+}
+
+/// What [`Ziggurat::run`] acts on next.
+enum Wake<P: RadioPhy, R: Runtime> {
+    Command(Command<P, R>),
+    /// A remote device made the running stack leave its network.
+    LeaveRequested,
+    /// The radio is no longer programmed for the capture.
+    CaptureLost,
+}
+
+/// The capture the radio was last programmed for, until a stack takes the radio over.
+struct Capture<P: RadioPhy, R: Runtime> {
+    channel: u8,
+    resets: P::ResetStream,
+    /// The radio did not take the capture after a reset: when to try again.
+    retry_at: Option<R::Instant>,
+}
+
+impl<P: RadioPhy, R: Runtime> Capture<P, R> {
+    /// Wait until the radio has to be programmed again.
+    async fn lost(&mut self) {
+        let reset = match self.retry_at {
+            Some(at) => {
+                let wait = at.saturating_duration_since(R::now());
+                match R::timeout(wait, self.resets.recv()).await {
+                    Ok(reset) => reset,
+                    Err(_) => return,
+                }
+            }
+            None => self.resets.recv().await,
+        };
+
+        match reset {
+            Some(event) => tracing::warn!("The radio reset during a capture: {}", event.reason),
+            // The link ended for good
+            None => pending().await,
+        }
+    }
+
+    async fn program(&mut self, radio: &P) {
+        let programmed = radio.reconfigure(&capture_config(self.channel)).await;
+        self.retry_at = programmed
+            .is_err()
+            .then(|| R::now() + CAPTURE_RETRY_INTERVAL);
+        if let Err(e) = programmed {
+            tracing::warn!("Failed to program the capture again: {e}");
+        }
     }
 }
 
