@@ -137,19 +137,15 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
     /// its broadcasts to every neighbor, so a relayed copy says nothing about it.
     pub(super) fn forget_child_announced_elsewhere(&self, eui64: Eui64) {
         let mut core = self.core();
-        let neighbors = &mut core.nib.neighbors;
-        if neighbors.end_device_child_nwk(eui64).is_none() {
+        let Some(nwk) = core.nib.neighbors.end_device_child_nwk(eui64) else {
             return;
-        }
-        let removed = neighbors.take_child(eui64);
+        };
+        core.nib.neighbors.take_child(eui64);
+        core.nib.routing.remove_route(nwk);
         drop(core);
 
-        if let Some(nwk) = removed {
-            tracing::info!("Child {eui64:?} ({nwk:?}) has a new parent");
-
-            self.drop_indirect_transactions(Some(eui64), nwk);
-            self.core().nib.routing.remove_route(nwk);
-        }
+        tracing::info!("Child {eui64:?} ({nwk:?}) has a new parent");
+        self.drop_indirect_transactions(Some(eui64), nwk);
     }
 
     pub(super) fn maybe_age_neighbors(&self) {

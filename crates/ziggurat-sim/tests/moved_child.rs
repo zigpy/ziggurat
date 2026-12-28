@@ -298,9 +298,10 @@ fn child_address(node: &SimNode) -> Option<Nwk> {
         .map(|entry| entry.network_address)
 }
 
-/// The coordinator, the old parent and the new parent in a row, and a sleepy child of
-/// the old parent that reaches both parents.
-async fn setup() -> (Network, [NodeId; 3], Device) {
+/// The coordinator, the old parent and the new parent in a row, and a child of the old
+/// parent that reaches both parents. An end device child is sleepy.
+async fn setup(device_type: NwkDeviceType) -> (Network, [NodeId; 3], Device) {
+    let is_router = device_type == NwkDeviceType::Router;
     let mut network = Network::new(Params::default());
     let coordinator = network.add_coordinator("coordinator");
     let old_parent = network.add_router("old-parent", OLD_PARENT);
@@ -318,9 +319,9 @@ async fn setup() -> (Network, [NodeId; 3], Device) {
         .write(Persisted::Child {
             ieee: DEVICE_EUI64,
             nwk: DEVICE_NWK,
-            device_type: NwkDeviceType::EndDevice,
-            rx_on_when_idle: false,
-            timeout: Some(TIMEOUT),
+            device_type,
+            rx_on_when_idle: is_router,
+            timeout: (!is_router).then_some(TIMEOUT),
         })
         .await
         .expect("no network runs yet");
@@ -333,7 +334,8 @@ async fn setup() -> (Network, [NodeId; 3], Device) {
 
 /// Move the device to the new parent, where it asks for `nwk`.
 async fn move_device(nwk: Nwk) {
-    let (network, [coordinator, old_parent, new_parent], mut device) = setup().await;
+    let (network, [coordinator, old_parent, new_parent], mut device) =
+        setup(NwkDeviceType::EndDevice).await;
     let coordinator = &network[coordinator];
     assert!(device.receives_from(coordinator, OLD_PARENT).await);
 
@@ -368,7 +370,8 @@ fn test_moved_child_stays_with_restarted_parent() {
     init_logging();
 
     Sim::new(SEED).block_on(async {
-        let (network, [_, old_parent, new_parent], mut device) = setup().await;
+        let (network, [_, old_parent, new_parent], mut device) =
+            setup(NwkDeviceType::EndDevice).await;
 
         // A parent only claims a child that has polled it
         device.poll(OLD_PARENT).await;
@@ -391,7 +394,8 @@ fn test_child_announcing_new_address_stays() {
     init_logging();
 
     Sim::new(SEED).block_on(async {
-        let (network, [coordinator, old_parent, _], mut device) = setup().await;
+        let (network, [coordinator, old_parent, _], mut device) =
+            setup(NwkDeviceType::EndDevice).await;
 
         device.set_address(OTHER_NWK).await;
         device.announce(OLD_PARENT).await;
@@ -403,5 +407,21 @@ fn test_child_announcing_new_address_stays() {
                 .receives_from(&network[coordinator], OLD_PARENT)
                 .await
         );
+    });
+}
+
+/// All neighbors hear the broadcasts of a router, so a copy that another router relayed
+/// can reach its parent first.
+#[test]
+fn test_router_child_with_relayed_announcement_stays() {
+    init_logging();
+
+    Sim::new(SEED).block_on(async {
+        let (network, [_, old_parent, _], mut device) = setup(NwkDeviceType::Router).await;
+
+        device.announce(NEW_PARENT).await;
+        SimRuntime::sleep(SETTLE).await;
+
+        assert_eq!(child_address(&network[old_parent]), Some(DEVICE_NWK));
     });
 }
