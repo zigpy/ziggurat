@@ -512,6 +512,19 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
         self.core().nib.routing.invalidate_via(next_hop);
     }
 
+    /// `next_hop` did not ACK any attempt at a frame. The source routes that start with it
+    /// win over the routing table, so each would lose a frame of its own.
+    pub(super) fn drop_source_routes_via(&self, next_hop: Nwk) {
+        let removed = self.core().nib.routing.remove_route_records_via(next_hop);
+
+        for destination in removed {
+            tracing::info!(
+                "Removed source route to {destination:?} via unreachable next hop {next_hop:?}"
+            );
+            self.mark_dirty(PersistedKey::SourceRoute(destination));
+        }
+    }
+
     /// Zigbee spec 3.6.4.8.1: another router could not deliver a frame we originated;
     /// drop the route so the next transmission performs a fresh discovery.
     pub(super) fn handle_network_status(

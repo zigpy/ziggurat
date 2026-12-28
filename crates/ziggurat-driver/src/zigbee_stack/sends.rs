@@ -175,6 +175,10 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
                  after all attempts",
                 failed.destination
             );
+            // A busy channel or a failing radio does not show that the next hop is gone
+            if matches!(result, Err(DeliveryError::NwkNoAck { .. })) {
+                self.drop_source_routes_via(next_hop);
+            }
             self.handle_unicast_send_failure(failed, next_hop);
             self.send_watches.settled(id, result);
         }
