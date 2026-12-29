@@ -34,6 +34,12 @@ pub fn energy_detect_value(rssi_dbm: i8) -> u8 {
 /// The payload of one 802.15.4 frame.
 pub type Msdu = heapless::Vec<u8, MAX_MAC_PAYLOAD_SIZE>;
 
+/// The pending address list of a beacon, as it is on the wire.
+///
+/// Its two counts have three bits each: up to seven short and seven extended addresses.
+/// 7.3.1.6 allows seven in all, but a MAC may apply that limit to each kind.
+pub type PendingAddresses = heapless::Vec<u8, { 7 * 2 + 7 * 8 }>;
+
 /// The frame does not fit in the room its layer has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("frame is too long")]
@@ -266,6 +272,7 @@ pub struct Ieee802154BeaconFrame {
     pub superframe_specification: SuperframeSpecification,
     pub gts_specification: u8,
     pub pending_address_specification: u8,
+    pub pending_addresses: PendingAddresses,
     pub beacon_payload: Msdu,
     pub fcs: u16,
 }
@@ -595,15 +602,32 @@ impl<'a> Ieee802154Frame<&'a [u8]> {
                 let superframe_specification =
                     SuperframeSpecification::from_abstract_bytes(&remaining[..4])?;
                 let gts_specification = remaining[2];
+                // Zigbee does not use GTS (R23.2 D.7)
+                if gts_specification & 0b0000_0111 != 0 {
+                    return Err(ParseError::Unsupported("Beacon frame with GTS descriptors"));
+                }
+
+                // 7.3.1.6: short addresses in bits 0-2, extended addresses in bits 4-6.
+                // A parent with messages waiting for its children can list them here
                 let pending_address_specification = remaining[3];
+                let pending_addresses_size = usize::from(pending_address_specification & 0b111) * 2
+                    + usize::from((pending_address_specification >> 4) & 0b111) * 8;
+                let (pending_addresses, beacon_payload) = remaining[4..]
+                    .split_at_checked(pending_addresses_size)
+                    .ok_or(ParseError::UnexpectedEnd {
+                        ty: "Ieee802154 pending addresses",
+                    })?;
+                let pending_addresses = PendingAddresses::from_slice(pending_addresses)
+                    .expect("the counts have three bits each");
                 let beacon_payload =
-                    Msdu::from_slice(&remaining[4..]).expect("the frame length was checked");
+                    Msdu::from_slice(beacon_payload).expect("the frame length was checked");
 
                 Ok(Self::Beacon(Ieee802154BeaconFrame {
                     header,
                     superframe_specification,
                     gts_specification,
                     pending_address_specification,
+                    pending_addresses,
                     beacon_payload,
                     fcs,
                 }))
@@ -670,6 +694,7 @@ impl<P: FramePayload> Ieee802154Frame<P> {
                 writer.bits(&frame.superframe_specification)?;
                 writer.push(frame.gts_specification)?;
                 writer.push(frame.pending_address_specification)?;
+                writer.extend(&frame.pending_addresses)?;
                 writer.extend(&frame.beacon_payload)
             }
             Self::Data(frame) => frame
@@ -1025,6 +1050,77 @@ mod test {
 
         assert_eq!(frame, expected_frame);
         assert_eq!(frame.to_bytes_without_fcs(), bytes);
+    }
+
+    #[test]
+    fn test_beacon_with_pending_addresses() {
+        // 0x1234 and an extended address have messages pending
+        let bytes =
+            hex!("0080a134120000ffcf0011341288776655443322110022840102030405060708ffffff00");
+        let frame = Ieee802154Frame::from_bytes_without_fcs(&bytes).unwrap();
+
+        let Ieee802154Frame::Beacon(beacon) = &frame else {
+            panic!("Expected Beacon frame");
+        };
+        assert_eq!(beacon.pending_addresses, hex!("34128877665544332211"));
+        assert_eq!(
+            beacon.beacon_payload,
+            hex!("0022840102030405060708ffffff00")
+        );
+        assert_eq!(frame.to_bytes_without_fcs(), bytes);
+
+        // Only 0x1234: unequal counts show which one is for the short addresses
+        let short_only = hex!("0080a134120000ffcf000134120022840102030405060708ffffff00");
+        let frame = Ieee802154Frame::from_bytes_without_fcs(&short_only).unwrap();
+        let Ieee802154Frame::Beacon(beacon) = &frame else {
+            panic!("Expected Beacon frame");
+        };
+        assert_eq!(beacon.pending_addresses, hex!("3412"));
+        assert_eq!(
+            beacon.beacon_payload,
+            hex!("0022840102030405060708ffffff00")
+        );
+
+        // The address list is cut short
+        assert_eq!(
+            Ieee802154Frame::from_bytes_without_fcs(&bytes[..20]),
+            Err(ParseError::UnexpectedEnd {
+                ty: "Ieee802154 pending addresses",
+            })
+        );
+    }
+
+    #[test]
+    fn test_beacon_with_most_pending_addresses() {
+        // Seven short and seven extended addresses
+        let mut bytes = Psdu::from_slice(&hex!("0080a134120000ffcf0077")).unwrap();
+        bytes.extend([0xAA; 7 * 2 + 7 * 8]);
+        bytes.extend(hex!("0022840102030405060708ffffff00"));
+        let frame = Ieee802154Frame::from_bytes_without_fcs(&bytes).unwrap();
+        assert_eq!(frame.to_bytes_without_fcs(), bytes);
+    }
+
+    #[test]
+    fn test_beacon_ignores_gts_permit_and_reserved_bits() {
+        // GTS Permit without descriptors, and the reserved bits of both counts
+        let bytes = hex!("0080a134120000ffcff8880022840102030405060708ffffff00");
+        let frame = Ieee802154Frame::from_bytes_without_fcs(&bytes).unwrap();
+
+        let Ieee802154Frame::Beacon(beacon) = &frame else {
+            panic!("Expected Beacon frame");
+        };
+        assert!(beacon.pending_addresses.is_empty());
+        assert_eq!(frame.to_bytes_without_fcs(), bytes);
+    }
+
+    #[test]
+    fn test_beacon_with_gts_descriptors() {
+        // One GTS descriptor, for 0x1234
+        let bytes = hex!("0080a134120000ffcf010034121f000022840102030405060708ffffff00");
+        assert_eq!(
+            Ieee802154Frame::from_bytes_without_fcs(&bytes),
+            Err(ParseError::Unsupported("Beacon frame with GTS descriptors"))
+        );
     }
 
     #[test]

@@ -111,6 +111,7 @@ impl<P: RadioPhy, R: Runtime> ZigbeeStack<P, R> {
             .expect("a beacon payload is frame-bounded"),
             gts_specification: 0x00,
             pending_address_specification: 0x00,
+            pending_addresses: ziggurat_ieee_802154::PendingAddresses::new(),
             fcs: 0x0000,
         });
 
