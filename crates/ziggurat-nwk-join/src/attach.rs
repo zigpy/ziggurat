@@ -22,6 +22,8 @@ use ziggurat_zigbee::nwk::frame::{
 use crate::discovery::PotentialParent;
 use crate::{APS_SECURITY_TIMEOUT, Action, Joined, NO_SHORT_ADDRESS, RadioSetup};
 
+const BROADCAST_PAN_ID: PanId = PanId(0xFFFF);
+
 /// Why an attempt failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachError {
@@ -279,7 +281,8 @@ impl Attach {
 
 /// The address we are given, the parent's extended address and the status, from an
 /// association response addressed to us on `pan_id`. 802.15.4 7.5.3 sends it from the
-/// parent's extended address.
+/// parent's extended address. Zigbee R23.2 Table D-3 also allows the broadcast PAN ID as
+/// the destination, with the parent's PAN ID as the source PAN ID or none.
 fn association_response(
     frame: &Ieee802154Frame<&[u8]>,
     ieee_address: Eui64,
@@ -288,9 +291,13 @@ fn association_response(
     let Ieee802154Frame::Command(command_frame) = frame else {
         return None;
     };
-    if command_frame.header.dest_address != Some(Ieee802154Address::Eui64(ieee_address))
-        || command_frame.header.dest_pan_id != Some(pan_id)
-    {
+    let header = &command_frame.header;
+    // With PAN ID compression, the source PAN ID is left out: the frame doesn't say which
+    // network it is from
+    let is_from_pan = header.dest_pan_id == Some(pan_id)
+        || (header.dest_pan_id == Some(BROADCAST_PAN_ID)
+            && (header.frame_control.pan_id_compression || header.src_pan_id == Some(pan_id)));
+    if header.dest_address != Some(Ieee802154Address::Eui64(ieee_address)) || !is_from_pan {
         return None;
     }
     let Ieee802154CommandPayload::AssociationResponse(response) = &command_frame.command_payload
@@ -574,6 +581,45 @@ mod tests {
         );
         assert_eq!(handle(&mut attach, now, &response, &mut actions), None);
         assert_eq!(take(&mut actions), [associated_radio()]);
+    }
+
+    /// Zigbee R23.2 Table D-3: the destination PAN ID may be the broadcast PAN ID.
+    #[test]
+    fn response_to_the_broadcast_pan_is_accepted() {
+        let now = Instant::from_micros(0);
+
+        // The source PAN ID is the parent's, or left out
+        for src_pan_id in [Some(PAN_ID), None] {
+            let (mut attach, mut actions) = attach_polled(now);
+            let mut response = association_response(
+                BROADCAST_PAN_ID,
+                ADDRESS,
+                Ieee802154AssociationStatus::AssociationSuccessful,
+            );
+            let header = response.header_mut();
+            header.frame_control.pan_id_compression = src_pan_id.is_none();
+            header.src_pan_id = src_pan_id;
+
+            let psdu = response.to_bytes_without_fcs();
+            let response = Ieee802154Frame::from_bytes_without_fcs(&psdu).unwrap();
+            assert_eq!(handle(&mut attach, now, &response, &mut actions), None);
+            assert_eq!(take(&mut actions), [associated_radio()]);
+        }
+
+        // Another network's response, and one with a source PAN ID that is no network's
+        for src_pan_id in [PanId(0x9999), BROADCAST_PAN_ID] {
+            let (mut attach, mut actions) = attach_polled(now);
+            let mut response = association_response(
+                BROADCAST_PAN_ID,
+                ADDRESS,
+                Ieee802154AssociationStatus::AssociationSuccessful,
+            );
+            let header = response.header_mut();
+            header.frame_control.pan_id_compression = false;
+            header.src_pan_id = Some(src_pan_id);
+            assert_eq!(handle(&mut attach, now, &response, &mut actions), None);
+            assert!(actions.is_empty());
+        }
     }
 
     #[test]
