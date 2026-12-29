@@ -1069,6 +1069,18 @@ mod test {
         );
         assert_eq!(frame.to_bytes_without_fcs(), bytes);
 
+        // Only 0x1234: unequal counts show which one is for the short addresses
+        let short_only = hex!("0080a134120000ffcf000134120022840102030405060708ffffff00");
+        let frame = Ieee802154Frame::from_bytes_without_fcs(&short_only).unwrap();
+        let Ieee802154Frame::Beacon(beacon) = &frame else {
+            panic!("Expected Beacon frame");
+        };
+        assert_eq!(beacon.pending_addresses, hex!("3412"));
+        assert_eq!(
+            beacon.beacon_payload,
+            hex!("0022840102030405060708ffffff00")
+        );
+
         // The address list is cut short
         assert_eq!(
             Ieee802154Frame::from_bytes_without_fcs(&bytes[..20]),
